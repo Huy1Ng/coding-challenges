@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use quote_engine::run::Engine;
+use quote_engine::service::{Engine, store::Store};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -30,7 +30,7 @@ fn worked_examples() {
     let mut wrong = Vec::new();
     let mut fixed = Vec::new();
     for block in &blocks {
-        let mut engine = Engine::load(&root.join("../coding-challenge-4/data")).unwrap();
+        let mut engine = Engine::load(&root.join("../coding-challenge-4/data"), Store::in_memory().unwrap()).unwrap();
         let mut diffs = Vec::new();
         for (order, expected) in block.orders.iter().zip(&block.expected) {
             let mut out = Vec::new();

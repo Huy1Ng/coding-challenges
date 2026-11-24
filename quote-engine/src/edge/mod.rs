@@ -3,5 +3,6 @@
 pub mod build;
 pub mod gazetteer;
 pub mod name;
+pub mod output;
 pub mod raw;
 pub mod text;

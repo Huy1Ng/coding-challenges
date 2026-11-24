@@ -4,9 +4,10 @@ use std::collections::HashMap;
 
 use super::Rejection;
 use super::calendar::{Day, Timeline};
+use super::geo::Km;
 use super::geo::{Lane, ProvinceId, RegionId};
+use super::pricing::{Dong, Grams};
 use super::pricing::{Priced, Total, Vehicle};
-use super::units::{Dong, Grams, Km};
 
 /// A motorbike hub is a province, a truck hub is a region.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -109,7 +110,7 @@ impl Ledger {
             let hub = hubs.hub_on(p.vehicle, p.origin, day);
             let taken = self.taken.entry((hub, day)).or_default();
             if *taken + p.chargeable <= hubs.room(hub, day) {
-                *taken = *taken + p.chargeable;
+                *taken += p.chargeable;
                 return Quote::new(p, day);
             }
             day = day.next();
@@ -140,7 +141,7 @@ impl Quote {
             total: p.total,
             distance: p.routing.km(),
             pickup,
-            promised: pickup + p.transit,
+            promised: pickup.plus(p.transit),
         }
     }
 

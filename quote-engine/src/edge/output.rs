@@ -1,57 +1,10 @@
-//! What a line answers, and how it is printed.
+//! The output line (spec 2.7): fixed key order, one line per order.
 
 use std::fmt::Display;
 use std::io::{self, Write};
 
-use crate::core::Rejection;
-use crate::core::dispatch::Quote;
-use crate::edge::text::Ymd;
-
-/// All nine reasons, in spec check order.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Reason {
-    NoPriceBoard,
-    UnknownProvince,
-    MissingDistrict,
-    BadWeight,
-    BadDimensions,
-    UnknownWard,
-    UnknownNewAddress,
-    NoRoute,
-    TooHeavy,
-}
-
-impl Reason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Reason::NoPriceBoard => "NO_PRICE_BOARD",
-            Reason::UnknownProvince => "UNKNOWN_PROVINCE",
-            Reason::MissingDistrict => "MISSING_DISTRICT",
-            Reason::BadWeight => "BAD_WEIGHT",
-            Reason::BadDimensions => "BAD_DIMENSIONS",
-            Reason::UnknownWard => "UNKNOWN_WARD",
-            Reason::UnknownNewAddress => "UNKNOWN_NEW_ADDRESS",
-            Reason::NoRoute => "NO_ROUTE",
-            Reason::TooHeavy => "TOO_HEAVY",
-        }
-    }
-}
-
-impl From<Rejection> for Reason {
-    fn from(r: Rejection) -> Reason {
-        match r {
-            Rejection::NoPriceBoard => Reason::NoPriceBoard,
-            Rejection::NoRoute => Reason::NoRoute,
-            Rejection::TooHeavy => Reason::TooHeavy,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Outcome {
-    Quoted(Quote),
-    Rejected(Reason),
-}
+use super::text::Ymd;
+use crate::core::outcome::Outcome;
 
 /// One JSON line, keys in the spec's order.
 pub fn write(out: &mut Vec<u8>, id: &str, outcome: &Outcome, duplicate: bool) -> io::Result<()> {
@@ -67,7 +20,7 @@ pub fn write(out: &mut Vec<u8>, id: &str, outcome: &Outcome, duplicate: bool) ->
             q.chargeable(),
             q.base(),
             q.surcharge(),
-            q.total(),
+            q.total().get(),
             OrNull(q.distance()),
             Ymd(q.pickup()),
             Ymd(q.promised()),
@@ -80,6 +33,17 @@ pub fn write(out: &mut Vec<u8>, id: &str, outcome: &Outcome, duplicate: bool) ->
             r.as_str(),
         ),
     }
+}
+
+/// `first` is a line from `write` without its newline. A replay prints it again with `duplicate: true`. The key comes
+/// after `order_id`, whose quotes are escaped, so the last match is the key.
+pub fn replay(out: &mut Vec<u8>, first: &str) {
+    const FRESH: &str = "\"duplicate\": false";
+    let at = first.rfind(FRESH).expect("a stored line has a duplicate key");
+    out.extend_from_slice(&first.as_bytes()[..at]);
+    out.extend_from_slice(b"\"duplicate\": true");
+    out.extend_from_slice(&first.as_bytes()[at + FRESH.len()..]);
+    out.push(b'\n');
 }
 
 struct OrNull<T>(Option<T>);

@@ -3,17 +3,23 @@
 use std::num::NonZeroU64;
 
 use super::Rejection;
-use super::calendar::Day;
-use super::calendar::{Days, Routing, Shipment};
+use super::calendar::{Day, Routing, Shipment};
 use super::geo::{Geo, Lane, ProvinceId, Scheme, lane};
-use super::units::{Dong, Grams, Percent, Rounded};
+
+// Quantities are named, not wrapped: the spec has one currency and one unit per
+// quantity. Money stays in whole dong and saturates instead of overflowing:
+// only an absurd parcel gets near `u64::MAX`, and TOO_HEAVY rejects it right
+// after pricing, so a saturated amount is never printed.
+pub type Grams = u64;
+pub type Dong = u64;
+pub type Percent = u32;
 
 /// cm³ per gram of volume weight (spec 2.2 step 2).
 const VOLUMETRIC_DIVISOR: u128 = 5;
 /// Spec 2.2 step 3: a step is each full 1,000 VND above the reference price.
-const FUEL_STEP: Dong = Dong(1_000);
+const FUEL_STEP: Dong = 1_000;
 /// Spec 2.2 step 4: the total is rounded to the nearest 1,000 VND, half up.
-const TOTAL_STEP: Dong = Dong(1_000);
+const TOTAL_STEP: Dong = 1_000;
 
 // ---- Fees (fees.json) and fuel prices (fuel-prices.json)
 
@@ -53,7 +59,7 @@ pub struct Blocks {
 
 impl Blocks {
     pub fn new(first: Grams, extra: Grams) -> Option<Self> {
-        (extra.0 > 0).then_some(Blocks { first, extra })
+        (extra > 0).then_some(Blocks { first, extra })
     }
 }
 
@@ -61,7 +67,7 @@ pub struct LaneFee {
     pub first_block: Dong,
     pub per_extra_block: Dong,
     pub vehicle: Vehicle,
-    pub transit: Days,
+    pub transit: u32, // days
 }
 
 pub struct FuelRule {
@@ -119,30 +125,44 @@ impl Dims {
 /// The larger of actual and volume weight (l × w × h / 5, rounded up).
 /// Saturates instead of overflowing, so an absurd parcel is simply too heavy.
 pub fn chargeable(p: &Parcel) -> Grams {
-    let weight = Grams(p.weight.get());
+    let weight = p.weight.get();
     let Some(Dims(dims)) = p.dims else { return weight };
     let [l, w, h] = dims.map(|x| u128::from(x.get()));
     let cm3 = l.checked_mul(w).and_then(|lw| lw.checked_mul(h)).unwrap_or(u128::MAX);
-    weight.max(Grams(u64::try_from(cm3.div_ceil(VOLUMETRIC_DIVISOR)).unwrap_or(u64::MAX)))
+    weight.max(u64::try_from(cm3.div_ceil(VOLUMETRIC_DIVISOR)).unwrap_or(u64::MAX))
 }
 
 /// First block, plus one `per_extra_block` for every started extra block.
 pub fn base_fee(fee: &LaneFee, blocks: &Blocks, g: Grams) -> Dong {
-    let extra_blocks = g.0.saturating_sub(blocks.first.0).div_ceil(blocks.extra.0);
-    fee.first_block + fee.per_extra_block * extra_blocks
+    let extra_blocks = g.saturating_sub(blocks.first).div_ceil(blocks.extra);
+    fee.first_block.saturating_add(fee.per_extra_block.saturating_mul(extra_blocks))
 }
 
 /// `per_step` percent of the base per full step above the reference, capped, rounded down.
 pub fn surcharge(base: Dong, price: Dong, rule: &FuelRule, s: &SurchargeRule) -> Dong {
-    let steps = price.0.saturating_sub(rule.reference.0) / FUEL_STEP.0;
-    let percent = steps.saturating_mul(u64::from(s.per_step.0)).min(u64::from(s.cap.0));
-    base * Percent(percent as u32)
+    let steps = price.saturating_sub(rule.reference) / FUEL_STEP;
+    let percent = steps.saturating_mul(u64::from(s.per_step)).min(u64::from(s.cap));
+    let share = u128::from(base) * u128::from(percent) / 100;
+    u64::try_from(share).unwrap_or(u64::MAX)
+}
+
+/// An amount that went through rounding. The field is private and only `total`
+/// makes one, so code that takes a `Rounded<M>` cannot be handed an unrounded value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Rounded<M>(M);
+
+impl<M: Copy> Rounded<M> {
+    pub fn get(self) -> M {
+        self.0
+    }
 }
 
 pub type Total = Rounded<Dong>;
 
+/// Base plus surcharge, to the nearest 1,000 dong, half up.
 pub fn total(base: Dong, surcharge: Dong) -> Total {
-    (base + surcharge).round_half_up(TOTAL_STEP)
+    let sum = base.saturating_add(surcharge);
+    Rounded(sum.saturating_add(TOTAL_STEP / 2) / TOTAL_STEP * TOTAL_STEP)
 }
 
 /// Everything an order needs before it takes capacity. Only `price` builds one.
@@ -157,7 +177,7 @@ pub struct Priced {
     pub(super) base: Dong,
     pub(super) surcharge: Dong,
     pub(super) total: Total,
-    pub(super) transit: Days, // lane transit plus extra days for distance
+    pub(super) transit: u32, // days: lane transit plus extra days for distance
 }
 
 /// Pure: reads only `Fees` and `Geo`. Rejects with NO_ROUTE; TOO_HEAVY is the
@@ -195,47 +215,47 @@ mod tests {
     }
 
     fn fee(first: u64, extra: u64) -> LaneFee {
-        LaneFee { first_block: Dong(first), per_extra_block: Dong(extra), vehicle: Vehicle::Truck, transit: Days(2) }
+        LaneFee { first_block: first, per_extra_block: extra, vehicle: Vehicle::Truck, transit: 2 }
     }
 
     #[test]
     fn chargeable_is_the_larger_weight() {
-        assert_eq!(chargeable(&Parcel::new(n(800), Some(Dims::new(n(30), n(20), n(20))))), Grams(2400));
-        assert_eq!(chargeable(&Parcel::new(n(800), Some(Dims::new(n(1), n(1), n(6))))), Grams(800));
-        assert_eq!(chargeable(&Parcel::new(n(1), Some(Dims::new(n(1), n(1), n(6))))), Grams(2)); // 6 / 5 rounds up
-        assert_eq!(chargeable(&Parcel::new(n(1500), None)), Grams(1500));
+        assert_eq!(chargeable(&Parcel::new(n(800), Some(Dims::new(n(30), n(20), n(20))))), 2400);
+        assert_eq!(chargeable(&Parcel::new(n(800), Some(Dims::new(n(1), n(1), n(6))))), 800);
+        assert_eq!(chargeable(&Parcel::new(n(1), Some(Dims::new(n(1), n(1), n(6))))), 2); // 6 / 5 rounds up
+        assert_eq!(chargeable(&Parcel::new(n(1500), None)), 1500);
         let huge = n(u64::MAX);
-        assert_eq!(chargeable(&Parcel::new(n(1), Some(Dims::new(huge, huge, huge)))), Grams(u64::MAX));
+        assert_eq!(chargeable(&Parcel::new(n(1), Some(Dims::new(huge, huge, huge)))), u64::MAX);
     }
 
     #[test]
     fn base_fee_counts_started_blocks() {
-        let blocks = Blocks::new(Grams(1000), Grams(500)).unwrap();
+        let blocks = Blocks::new(1000, 500).unwrap();
         let f = fee(30_000, 5_000);
-        assert_eq!(base_fee(&f, &blocks, Grams(800)), Dong(30_000));
-        assert_eq!(base_fee(&f, &blocks, Grams(1000)), Dong(30_000));
-        assert_eq!(base_fee(&f, &blocks, Grams(1001)), Dong(35_000));
-        assert_eq!(base_fee(&f, &blocks, Grams(1500)), Dong(35_000));
-        assert_eq!(base_fee(&fee(22_000, 4_000), &blocks, Grams(2200)), Dong(34_000)); // spec 2.2: three started blocks
-        assert_eq!(base_fee(&f, &blocks, Grams(u64::MAX)), Dong(u64::MAX)); // saturates; TOO_HEAVY follows
+        assert_eq!(base_fee(&f, &blocks, 800), 30_000);
+        assert_eq!(base_fee(&f, &blocks, 1000), 30_000);
+        assert_eq!(base_fee(&f, &blocks, 1001), 35_000);
+        assert_eq!(base_fee(&f, &blocks, 1500), 35_000);
+        assert_eq!(base_fee(&fee(22_000, 4_000), &blocks, 2200), 34_000); // spec 2.2: three started blocks
+        assert_eq!(base_fee(&f, &blocks, u64::MAX), u64::MAX); // saturates; TOO_HEAVY follows
     }
 
     #[test]
     fn surcharge_counts_full_steps_rounds_down_and_caps() {
-        let diesel = FuelRule { fuel: Fuel::Diesel, reference: Dong(18_000) };
-        let s = SurchargeRule { per_step: Percent(3), cap: Percent(15) };
-        assert_eq!(surcharge(Dong(35_000), Dong(19_707), &diesel, &s), Dong(1_050)); // order-0001
-        assert_eq!(surcharge(Dong(35_000), Dong(17_000), &diesel, &s), Dong(0)); // below the reference
-        assert_eq!(surcharge(Dong(35_000), Dong(18_999), &diesel, &s), Dong(0)); // no full step
-        assert_eq!(surcharge(Dong(35_000), Dong(99_000), &diesel, &s), Dong(5_250)); // capped at 15%
-        assert_eq!(surcharge(Dong(33_333), Dong(19_000), &diesel, &s), Dong(999)); // 999.99 rounds down
+        let diesel = FuelRule { fuel: Fuel::Diesel, reference: 18_000 };
+        let s = SurchargeRule { per_step: 3, cap: 15 };
+        assert_eq!(surcharge(35_000, 19_707, &diesel, &s), 1_050); // order-0001
+        assert_eq!(surcharge(35_000, 17_000, &diesel, &s), 0); // below the reference
+        assert_eq!(surcharge(35_000, 18_999, &diesel, &s), 0); // no full step
+        assert_eq!(surcharge(35_000, 99_000, &diesel, &s), 5_250); // capped at 15%
+        assert_eq!(surcharge(33_333, 19_000, &diesel, &s), 999); // 999.99 rounds down
     }
 
     #[test]
     fn total_rounds_half_up_to_1000() {
-        assert_eq!(total(Dong(35_000), Dong(1_050)).get(), Dong(36_000));
-        assert_eq!(total(Dong(15_000), Dong(450)).get(), Dong(15_000));
-        assert_eq!(total(Dong(15_000), Dong(500)).get(), Dong(16_000));
-        assert_eq!(total(Dong(15_000), Dong(499)).get(), Dong(15_000));
+        assert_eq!(total(35_000, 1_050).get(), 36_000);
+        assert_eq!(total(15_000, 450).get(), 15_000);
+        assert_eq!(total(15_000, 500).get(), 16_000);
+        assert_eq!(total(15_000, 499).get(), 15_000);
     }
 }

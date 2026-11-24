@@ -18,7 +18,7 @@ Status: core implemented (build steps 1–6, naive ledger, exact-match names). S
 
 **[decided]** A *run* is one invocation of `run.sh`: it starts from empty state and ends at EOF. State never carries over between runs. A restart is a new run, and recovery means replaying the input from line 1, which gives identical output.
 
-**[decided]** Single process. All mutable state lives in one in-process component, `Dispatch` (section 10), created at the start of the run and dropped at the end.
+**[decided]** Single process. All mutable state lives in one in-process component, the service `Engine` (section 10), created at the start of the run and dropped at the end.
 
 ### Beyond the spec
 
@@ -29,7 +29,7 @@ The spec asks for correct quotes, the listed tests, under 60 s for 1M orders, an
 | Parse, don't validate | every check is a constructor that returns a more precise type (section 8) |
 | Invalid states are unrepresentable | the type table in section 8; a wrong combination does not compile |
 | Functional core | the core does no IO: every function completes from its arguments, without files, stdin, network or clock. Mutation inside the core is fine (`Ledger::book(&mut self)`). CI greps for `std::fs`, `std::io` and `std::time` |
-| One owner of state | `Dispatch` is the only mutable state; recording and booking happen in one method |
+| One owner of state | the service `Engine` owns the ledger and the store; booking and recording happen in one method |
 | Deterministic speed | shown and explained, not tested: bounded work per order (O(log D) booking, O(1) distance), timed on the 1M file |
 | Deterministic memory | shown and explained, not tested: preallocated budget, no allocation per order in steady state, peak RSS on the 1M file |
 | Types without the usual trade-off | readable, fast and not verbose at the same time; see section 2.1 |
@@ -43,10 +43,10 @@ The spec asks for correct quotes, the listed tests, under 60 s for 1M orders, an
 3. **Functional core, edge at the boundary.** "Functional" means no IO, not no `mut`: a core function depends only on its arguments, so it needs no external component to complete. The core works only on resolved domain values: ids, grams, days. Names, JSON and numbers from input are handled at the edge.
 4. **Everything dated comes from data.** Fuel boards, capacity boards, the merger date and the roads date all come from files.
 5. **Integers only.** Grams and dong are `u64`. Rounding happens only in the three places the spec names.
-6. **One owner of state.** Dedupe and the ledger are the only mutable state, and both live in `Dispatch`.
+6. **One owner of state.** Dedupe (the store) and the ledger are the only mutable state, and both are owned by the service `Engine`.
 7. **Data that varies is a struct. Behaviour that varies is a trait.** Traits only where two real implementations exist (`Scheme`, storage).
 
-8. **A type earns its place.** Add a type only when it removes a bug we can name or a check that would otherwise repeat. Otherwise a plain function or field is enough.
+8. **A type earns its place.** Add a type only when it removes a bug we can name or a check that would otherwise repeat. Naming a quantity is not enough: that is a type alias. Otherwise a plain function or field is enough.
 
 Section 8 maps each principle to the types that uphold it, and lists the gaps.
 
@@ -54,8 +54,8 @@ Section 8 maps each principle to the types that uphold it, and lists the gaps.
 
 A common belief is that strong typing costs verbosity, and that fast code costs readability. This design claims that in Rust, with a careful domain model, neither trade-off is large:
 
-- **No runtime cost.** Newtypes (`Grams`, `ProvinceId`), enums (`Lane`, `Routing`), `PhantomData` labels and generics compile away. Types often make the code faster: dense integer ids instead of strings, small `Copy` values, and no repeated validation downstream.
-- **Readable.** Types are spec words (`Lane`, `Era`, `Routing`, `Shipment`, `Dispatch`), and the composer reads like spec section 2.2, one line per step.
+- **No runtime cost.** Newtypes (`ProvinceId`, `Rounded`), enums (`Lane`, `Routing`), `PhantomData` labels and generics compile away. Types often make the code faster: dense integer ids instead of strings, small `Copy` values, and no repeated validation downstream.
+- **Readable.** Types are spec words (`Lane`, `Era`, `Routing`, `Shipment`, `Fits`), and the composer reads like spec section 2.2, one line per step.
 - **Not verbose.** Verbosity is the real cost of this style: newtype constructors and accessors, trait bounds, wrapper structs. Principle 8 keeps it in check. For example, the edge has no typestate struct per check; it is one function whose steps are ordered by data dependency, and the order inside a step is covered by tests.
 
 How it is shown: side-by-side snippets in the README (one function with raw strings and `Option`s next to the typed version), the size of the core in lines, and the 1M timing.
@@ -63,7 +63,7 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
 ## 3. Architecture
 
 ```
- line ─▶ Dispatch::submit(order_id, work)
+ line ─▶ Engine::handle: store.first_line(order_id)
            │
            ├─ id seen ──────────────────────────────────────────────▶ Replay(first outcome)  duplicate: true
            │
@@ -78,7 +78,7 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
                                                                                        │
            ┌───────────────────────────────────────────────────────────────────────────┘
            ▼
-         Dispatch: Ok(Priced) → Ledger::book (cannot fail) → Quoted;  Err(Reason) → Rejected
+         Engine: Ok(Fits) → Ledger::book (cannot fail) → Quoted;  Err(Reason) → Rejected
                    record outcome by id ─▶ Fresh(outcome)  duplicate: false
                                                    │
                                                    ▼
@@ -93,13 +93,13 @@ Module layout (one binary crate):
 quote-engine/src/          (repo root: ../quote-engine)
   main.rs          shell: args, file reading, stdin/stdout loop, flush policy
   core/
-    units.rs       Grams, Km, Dong (saturating), Percent, Rounded<M>
-    calendar.rs    time and what applies on a date (spec 2.4, 2.5): Day, Days, Timeline<T>,
+    calendar.rs    time and what applies on a date (spec 2.4, 2.5): Day, Timeline<T>,
                    Calendar → in_effect, Era<L>, Routing, RoadRules, Shipment<L>, AnyShipment
     geo.rs         where things are: ProvinceId, RegionId, Scheme/Legacy/Merged, Lane + lane(),
                    Geo { regions, distances }, shortest_km (Dijkstra)
+    outcome.rs     Outcome, Reason (all nine), From<Rejection>
     pricing.rs     spec 2.2: Fees and friends, FuelBoard, Vehicle, Parcel, chargeable, base_fee,
-                   surcharge, total, price() → Priced
+                   surcharge, total, Rounded<M>, price() → Priced; aliases Grams, Dong, Percent
     dispatch.rs    spec 2.3: Hubs (capacity boards + hub per province), fits() → Fits (TOO_HEAVY),
                    Ledger::book → Quote
   edge/
@@ -108,11 +108,10 @@ quote-engine/src/          (repo root: ../quote-engine)
     text.rs        the date wire format: parse and print YYYY-MM-DD
     gazetteer.rs   name → id tables, mapping indexes A and B
     build.rs       RawOrder → AnyShipment (locate, measure, resolve)
-  run/
-    outcome.rs     Outcome, Reason, output writer
-    dispatch.rs    Dispatch { seen, ledger }, submit, Reply
-    seen.rs        SeenIndex: order_id arena, HashTable, packed outcomes
-    event.rs       EventSink, JsonlSink, NullSink
+    output.rs      the output line: write, replay (duplicate: true)
+  service/         application layer, between edge and core (spec 2.8)
+    mod.rs         Engine { data, ledger, store }: dedupe → evaluate → book → record
+    store.rs       SQLite: orders (order_id UNIQUE, ask, quote as JSON text; rowid = arrival order)
 ```
 
 ## 4. Reference data, one part per concern
@@ -360,7 +359,7 @@ Three kinds of "not ok" are kept apart:
 | bad reference data | `LoadError` | engine refuses to start, exit 1 |
 | IO fault | `io::Error` | run stops, exit 1 |
 
-`Dispatch` converts the result once into `Outcome::{Quoted, Rejected}`, which it stores by `order_id` and the writer prints.
+The service converts the result once into `Outcome::{Quoted, Rejected}` (core), which the writer prints and the store records by `order_id`.
 
 ## 7. Edge
 
@@ -379,7 +378,7 @@ fn parcel(raw: &RawOrder) -> Result<Parcel, Reason>;   // Grams::parse, Dims::pa
 
 `Grams::parse(&RawValue)` is the only code that knows `1500` and `1500.0` are fine and `1.5`, `"1500"`, `true`, `null`, `1e400`, negatives and missing values are not.
 
-`Dispatch::submit` checks the `order_id` before any of this runs. A duplicate never reaches the edge, so `RawOrder` must never fail on the body: only `order_id` is needed to decide.
+The service checks the `order_id` before any of this runs. A duplicate never reaches the edge, so `RawOrder` must never fail on the body: only `order_id` is needed to decide.
 
 The pipeline short-circuits on the first failure. Collecting every error was rejected: later steps depend on earlier results, booking is a side effect, and the mapping group's priority is by address, not by reason, so a `min(Reason)` gets it wrong.
 
@@ -416,7 +415,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | Invalid state | Ruled out by |
 | --- | --- |
 | one or two dimensions | `Parcel { weight: Grams, dims: Option<Dims> }`, `Dims` needs all three |
-| zero, negative or fractional weight | `Grams(NonZeroU64)`, private |
+| zero, negative or fractional weight | `Parcel` holds a `NonZeroU64`, private |
 | `from` and `to` in different schemes | `Shipment<L>`: one `L` for both |
 | a scheme that does not match the date | `Era<L>` only from `in_effect`; `Shipment<L>` only from `Era<L>` |
 | comparing a district with a ward | `L::Locality` is one type per scheme |
@@ -426,7 +425,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | unrounded total printed | `Total` only from `Total::round` |
 | quote without capacity taken | `Quote` only from `Ledger::book` |
 | booking a parcel that never fits | `book` takes `Fits`, only from `Hubs::fits`, which rejects TOO_HEAVY |
-| booked but not recorded, or recorded but not booked | both happen inside `Dispatch::submit`, the only path |
+| booked but not recorded, or recorded but not booked | both happen inside `Engine::handle`, the only path |
 | duplicate taking capacity | `submit` returns the stored outcome without running the work |
 | half-filled quote | `Outcome::{Quoted, Rejected}` |
 | stored outcome marked duplicate | `duplicate` is a write-time flag |
@@ -454,50 +453,46 @@ For a `Merged` origin, `successor` is identity, so the same rule covers both sch
 - The hub can change during a search at the merger date (Bình Dương → Hồ Chí Minh). `hub_on` is constant within each era, so a search covers at most two trees.
 - Termination: capacity never decreases and TOO_HEAVY rules out `g > cap(order day)`, so a day with room always exists. The horizon is at most `order day + n` days.
 
-## 10. Dispatch: dedupe and ledger together
+## 10. Service: dedupe, ledger and store together
 
-Dedupe and the ledger share one invariant, so they have one owner:
+Dedupe is a business rule (AC-08), but its store is IO, so it lives in the application layer, `service/`, between the edge and the core. `Engine` owns the run's state: the in-memory `Ledger` (core) and the `Store` (SQLite). They share one invariant:
 
-> Each `order_id` maps to exactly one outcome, and capacity is taken if and only if that first outcome is a quote.
+> Each `order_id` has exactly one outcome, and capacity is taken if and only if that first outcome is a quote.
 
-Split across two components, this could break (booked but not recorded, so a later duplicate books again). In one method it holds by construction. The stored answer is also what booking produced, so the two are views of one history, which matches the event log in section 11.
-
-```rust
-pub struct Dispatch {            // the only mutable state in the program
-    seen:   SeenIndex,           // order_id → first Outcome
-    ledger: Ledger,              // per-hub segment trees
-}
-
-pub enum Reply<'a> { Fresh(&'a Outcome), Replay(&'a Outcome) }   // Replay prints duplicate: true
-
-impl Dispatch {
-    pub fn submit(&mut self, hubs: &Hubs, id: &str,
-                  work: impl FnOnce() -> Result<Priced, Reason>) -> Reply<'_> {
-        // id seen → Replay(stored); `work` never runs: no parsing, no pricing, no capacity
-        // new id  → Ok(priced) → ledger.book → Outcome::Quoted
-        //           Err(reason)              → Outcome::Rejected
-        //           store under id → Fresh
-    }
-}
+```
+line → serde (order_id) → store.first_line(id)? ──hit──▶ record_duplicate, replay(first line)  duplicate: true
+                                               └─miss─▶ evaluate (edge checks, price, fits; pure)
+                                                        → ledger.book (if Fits) → write line → store.record
 ```
 
-The closure serves both execution modes. Single-threaded, `work` does the parsing and pricing lazily, so duplicates skip it. In the parallel pipeline (section 13), `work` returns a result a worker already computed.
+- Dedupe runs after the JSON parse (it needs `order_id`) and before the edge checks: a duplicate replays its first line even if its body is now invalid or different, and takes no capacity.
+- Replay cannot be recomputed (the ledger has moved since), so the first output line is stored verbatim; `edge::output::replay` flips `duplicate` to `true`.
+- The ledger stays in memory in the core: its first-fit search probes days per order and is worth testing purely. Each booking's result lands in `orders`, so analytics sees all capacity use.
 
-- Spec: a repeated `order_id` in the same run replays its first line with `duplicate: true`. Rejected orders count. Duplicates take no capacity, even if the rest of the order differs.
-- Replay cannot be recomputed, because the ledger has moved since. The first outcome must be stored.
-- Exact dedupe needs Ω(n) memory (membership lower bound). Constant memory with exact answers is impossible in RAM.
+### Store **[decided]: SQLite** (`rusqlite`, bundled)
 
-This only works in one process. At scale, dedupe partitions by `order_id` and the ledger by hub component, and a duplicate with a different body can belong to a different hub. The two must then split into stages (section 14).
+| Option | Dedupe (point lookup + insert per order) | Analytics | Verdict |
+| --- | --- | --- | --- |
+| SQLite | B-tree on the key | SQL, any tool | **chosen** |
+| DuckDB | columnar, slow single-row lookups | best OLAP | can query the SQLite file later (`sqlite` extension) |
+| redb / fjall | fastest | no SQL | rejected |
 
-`SeenIndex` **[decided]**:
+```sql
+CREATE TABLE orders (           -- rowid: arrival order (rows are never deleted)
+    order_id TEXT NOT NULL UNIQUE,  -- the dedupe key
+    ask      TEXT NOT NULL,         -- the order line, as received
+    quote    TEXT NOT NULL          -- the line printed first (quoted or rejected)
+);
+```
 
-| Part | Layout | Size |
-| --- | --- | --- |
-| ids | one `String` arena | about 12 B per id |
-| index | `hashbrown::HashTable<u32>`, fixed-seed hasher | about 5 B per id |
-| outcomes | packed `Outcome` | about 28 B per id |
-
-That is about 45 MB per 1M orders. It is preallocated from a budget (`--max-orders`). **[open]** Past the budget: grow with a warning on stderr (preferred), or fail.
+- **One row per order.** A repeat is not a new order: the service replays the stored quote with `duplicate: true` and writes nothing. Nothing is ever updated. Repeats are not kept, because the spec needs only the first outcome and a replay is derived from it; an audit log of repeats can be added if ever needed.
+- **No `seq` column.** Nothing looks it up; arrival order, which the ledger depends on, is the implicit `rowid` (assigned in insert order, never reused since rows are never deleted). `ORDER BY rowid` replays the run.
+- **`ask` is kept [decided]**, for audit only: it is always the *first* ask, the one the stored quote answers, so the pair never contradicts itself and every quote can be explained. A repeat with a different body still gets the first quote (AC-08: the `order_id` is an idempotency key, the first answer is final, rejections included), and that repeat is not stored.
+- **Options not taken [open]:** dropping `ask` (about 300 MB smaller, quotes no longer explainable); an `events` log of every message, repeats included (`events(order_id, received_at, ask, quote)`, rowid = sequence, `orders` as a projection of the first row per id), which would show ids reused with a different body; a stderr warning on such a mismatch. A `received_at` would come from an upstream message envelope, never from SQLite's clock: a local stamp breaks "nothing reads the system clock" and makes the store differ between runs of the same input.
+- **Shaped by lookups, not by the domain.** Columns exist only for what the service must look back up: the key and the first quote. Everything else stays JSON text, so the store does not change when the quote does. Queries use SQLite's JSON functions, e.g. `SELECT quote ->> '$.pickup_date', count(*) FROM orders GROUP BY 1` (1M rows in about 1.5 s); add an expression index if one becomes hot.
+- **Structural integrity only** (keys, NOT NULL, UNIQUE). Rules such as "quoted ⇔ no reason" are the application's promise and are not re-checked by the database.
+- One run, one store: a temp file by default (deleted at exit), `--db <file>` to keep it (must not exist), `Store::in_memory()` for tests. `journal_mode=OFF`, `synchronous=OFF`, a transaction per 10,000 rows: a crashed run is rerun from line 1.
+- Measurements: section 13, performance log.
 
 ## 11. Persistence (beyond spec)
 
@@ -507,7 +502,7 @@ The engine owns the ledger (single writer; the in-memory segment tree is the aut
 
 | Tier | Dedupe | Ledger | Persistence | Memory | Status |
 | --- | --- | --- | --- | --- | --- |
-| A | `SeenIndex` | in memory | append-only `events.jsonl`, one event per `submit` (seq, raw line, outcome, hub, pickup) | O(n) dedupe | **[decided]** build first |
+| A | SQLite `orders` | in memory | append-only `events.jsonl`, one event per `submit` (seq, raw line, outcome, hub, pickup) | O(n) dedupe | **[decided]** build first |
 | B | fjall (LSM: memtable, Bloom filters, block cache) | in memory, mirrored to fjall | keyspaces `events`, `dedupe`, `ledger`, `meta`; one atomic batch per order; group commit about every 10K | bounded | **[open]** spike: 1M ids, time and peak RSS |
 
 `meta` holds the data folder hash, input hash and engine version. It holds no timestamp, because the engine does not read the clock.
@@ -544,13 +539,28 @@ Goal: zero allocation in steady state, and no user-space copies of input bytes b
 | Copies in the hot path | borrowed JSON fields and iterator normalisation; see "Copies per line" in section 12 |
 | Hashing | fixed-seed hasher, never `RandomState` |
 | Distances | precomputed matrix, O(1) per order |
-| Dispatch | O(log D) per order |
+| Dispatch | O(log D) per order (after the segment tree) |
 | Overflow | `checked_*` / `u128` on untrusted arithmetic, so huge input becomes TOO_HEAVY. `overflow-checks = true` in release |
 | Panics | `panic = "abort"`. No `unwrap` on input-derived values |
 | Measurement | shown, not tested: wall-clock time and peak RSS (`/usr/bin/time -l`) for the 1M file, written up in the README |
 | Unsafe | `#![forbid(unsafe_code)]` |
 
 Estimate: 1M lines (about 250 MB of JSON) in 1 to 2 s single-threaded.
+
+### Performance log
+
+Changes that materially move time or memory. 1M load file, release build, `/usr/bin/time -l`, input from a file, output to a file, median of 3 runs. Output byte-identical across all rows.
+
+| Change | Wall | Peak RSS | Why |
+| --- | --- | --- | --- |
+| first cut: `HashMap<String, Outcome>` dedupe, `HashMap` ledger | 1.1 s | 358 MB | every id and full `Quote` on the heap |
+| SQLite store, in memory | 2.1 s | 473 MB | a lookup and an insert per order; rows and B-tree pages on the heap |
+| SQLite store, temp file (**default**) | 2.6 s | 6.6 MB | pages live in the OS page cache, not the process; +0.5 s of file writes |
+| JSON-shaped schema (4 columns), plus input lines | 2.6 s | 6.6 MB | less CPU (no per-field binding), more bytes written (database 363 → 568 MB); a wash |
+| one `orders` table, repeats not stored | 2.5 s | 6.6 MB | 50K fewer inserts; database 555 MB; within noise |
+
+Not material (same within noise): `time::Date` instead of the hand-rolled calendar; the module regroup; saturating money.
+Measurement trap: piping output into `cmp` added about 4 s of wall time; compare files afterwards instead.
 
 ### Parallelism in one process **[open: after measuring]**
 
@@ -563,24 +573,24 @@ Both pieces of state are **write-heavy and order-dependent**:
 So locks on shared state are the wrong tool. Instead, the state gets a single owner and only the pure work runs in parallel:
 
 ```
-reader ──(seq, batch of ~4K lines)──▶ worker pool ──(seq, Priced | Reason)──▶ reorder buffer ──▶ Dispatch ──▶ writer
+reader ──(seq, batch of ~4K lines)──▶ worker pool ──(seq, Priced | Reason)──▶ reorder buffer ──▶ service ──▶ writer
          assigns seq                   parse, edge, in_effect,                releases batches    submit(id, || result)
                                        route, price, fits (pure, & parts)     in seq order        (one owner, no locks)
 ```
 
 - The data parts are shared read-only (`Arc` or a scoped borrow). Workers take no locks at all; channels are the only synchronisation.
-- Workers price duplicates speculatively, and `Dispatch` ignores those results. That wastes about 5% of the work.
+- Workers price duplicates speculatively, and the service ignores those results. That wastes about 5% of the work.
 - The reorder buffer makes output byte-identical for any thread count. Channel capacity bounds the number of batches in flight, so memory stays bounded.
 - Expected gain (Amdahl): the stateful part is about 100 ns per order (about 0.1 s per 1M) and the pure part dominates, so 8 cores give roughly 3 to 5 times, taking an estimated 1 to 2 s down to about 0.3 to 0.5 s.
 - Cost: thread scheduling adds timing jitter, which works against deterministic speed. Threads, not processes: processes would need IPC and serialisation of every `Priced`.
 
-Decision: build single-threaded first and profile. Add `--threads N` only if the pure stage dominates. It lives entirely in `run/`; the core does not change.
+Decision: build single-threaded first and profile. Add `--threads N` only if the pure stage dominates. It lives entirely in `service/`; the core does not change.
 
 ## 14. Scale answer (20M orders, several machines)
 
 - **Parallel:** everything up to pricing. Pure, stateless workers.
 - **Ordered:** dedupe (per `order_id`) and dispatch (per **hub component**, in global arrival order). A hub component is an old hub joined with the hub it merges into, for example {Bình Dương, Hồ Chí Minh}, plus one per truck region.
-- **`Dispatch` splits in two.** In one process it owns both, but across machines the partition keys differ: a duplicate may carry a different body and so a different hub. Stage 1 partitions by `order_id` and decides first-seen. Stage 2 partitions by hub component and books. Replays join back to stage 2's outcome.
+- **The service splits in two.** In one process it owns both, but across machines the partition keys differ: a duplicate may carry a different body and so a different hub. Stage 1 partitions by `order_id` and decides first-seen. Stage 2 partitions by hub component and books. Replays join back to stage 2's outcome.
 - **State:** a partitioned log with a materialised view per partition. Ingestion assigns `seq`, which is itself state.
 - **Why coordination remains:** capacity is non-monotonic (CALM theorem), so it cannot be coordination-free and exact.
 - **Bottleneck:** the Hồ Chí Minh component. Stay exact with speculative prefix sums per hub-day (commit everything before the first overflow in parallel), or relax to capacity quotas per worker if the business accepts approximate first-fit.
@@ -598,7 +608,7 @@ Each step ends with green tests.
 | 5 | `InEffect`, `Era`, `Shipment`, `price`, `Quote` | worked examples as hand-built typed shipments, no JSON |
 | 6 | thin edge: JSON with strict integers, identity names, mapping lookup | worked examples end to end: 21/22 |
 | 7 | real normaliser, `RawValue` number parser, all reasons in order | 22/22, edge-case tables |
-| 8 | `Dispatch` + `SeenIndex`, IO loop, segment tree, events.jsonl | 1M load under 60 s, determinism |
+| 8 | service + SQLite store, IO loop, segment tree | 1M load under 60 s, determinism |
 
 ## 16. Testing
 
@@ -630,19 +640,19 @@ Each step ends with green tests.
 
 ## 18. Implementation notes (first cut)
 
-What exists, all in `quote-engine/` at the repo root: `src/core` (all of section 6), a thin `src/edge` (exact-match names, strict numbers), `src/run` (`Dispatch` with a plain `HashMap`, writer), `src/load.rs` (the shell that reads the data folder; the core stays free of `std::fs`). `../quote-engine/run.sh`, unit tests, and `cargo test --test worked_examples` (run in `quote-engine/`) (21/22; order-0002 waits for the normaliser and is listed as pending, so the test fails once it starts passing).
+What exists, all in `quote-engine/` at the repo root: `src/core` (all of section 6), a thin `src/edge` (exact-match names, strict numbers), `src/service` (dedupe, booking, SQLite store; section 10), `src/load.rs` (the shell that reads the data folder; the core stays free of `std::fs`). `../quote-engine/run.sh`, unit tests, and `cargo test --test worked_examples` (run in `quote-engine/`) (21/22; order-0002 waits for the normaliser and is listed as pending, so the test fails once it starts passing).
 
-First measurement, 1M load file: 1.6 s wall, 358 MB peak RSS (`/usr/bin/time -l`). Memory is the plain `HashMap<String, Outcome>` and the per-(hub, day) `HashMap` ledger; step 8 replaces both.
+Measurements: section 13, performance log. Current default (SQLite temp file): 2.6 s, 6.6 MB peak RSS. The ledger is still a per-(hub, day) `HashMap`; the segment tree comes in step 8.
 
 ### Units and money **[decided]**
 
-- Own newtypes: `Grams(u64)`, `Km(u32)`, `Dong(u64)`, `Percent(u32)`, `Day(i32)`, `Days(u32)`. `uom` was rejected because its integer storage truncates (1,500 g stored as 1 kg).
-- A unit says what a number counts, not that it is valid, so unit fields are public. Proofs live in the types that need them: `Parcel` holds a `NonZeroU64` weight and `Dims` holds three.
-- `Base` and `Surcharge` merged into `Dong`. Operators only where the spec does arithmetic: `Dong * u64` (blocks), `Dong * Percent` (rounds down), `Day + Days`.
-- `Rounded<M>` with a private field, built only by `Dong::round_half_up(step)`; `type Total = Rounded<Dong>`. It is a wrapper, not a trait, because "rounded" is a fact about a value, and any type could implement a trait.
+- Quantities are **named, not wrapped**: `type Grams = u64`, `type Dong = u64`, `type Percent = u32` (pricing.rs), `type Km = u32` (geo.rs); days are plain `u32` (`day.plus(n)`). The spec has one currency and one unit per quantity, so there is nothing to convert between. Newtypes protected little: the one swap that matters, fuel price vs base in `surcharge`, is dong against dong and compiles either way. They cost a `units.rs` of operator impls and `.0` everywhere. Aliases keep signatures readable at zero cost; they are names, not checks.
+- `uom` was rejected: integer storage keeps SI base units, so grams and cm truncate (1,500 g stored as 1 kg, 30 cm as 0 m); `f64` storage breaks "integers only"; it has no currency; and l × w × h / 5 → grams needs a density, which no longer reads like the spec.
+- Money saturates instead of overflowing, visibly at the call sites in `pricing.rs` (`saturating_add`, `saturating_mul`, `u128` for the percentage).
+- Newtypes remain only where they prove something: `Rounded<M>` (only `total` makes one, so an unrounded total cannot be printed; a wrapper, not a trait, because "rounded" is a fact about a value), `Day` (wraps `time::Date`), ids, `Parcel` (positive weight, all dims or none), `Fits`.
 - The volumetric divisor `5`, the fuel step `1,000` and the total step `1,000` are named constants: the spec fixes them and the data files do not hold them.
 - `Day` wraps `time::Date` (4 bytes, `Copy`), built with `default-features = false`: no `std`, so no `now()` to call, and the spec's "nothing reads the system clock" holds by construction. Hand-rolled calendar math was dropped: the engine needs only parse, format, next and add, and a well-used crate is cheaper to trust than our own algorithm. `jiff` was rejected because its day arithmetic goes through spans; `time` gives Julian day numbers, which the segment tree can use as indexes. Known leniency: `time` accepts `+2025-06-30`; harmless, since the spec promises real `YYYY-MM-DD` dates.
-- No reference-data bundle in the core (section 4). Files follow the spec's sections: `calendar.rs` (time and dated rules), `geo.rs`, `pricing.rs`, `dispatch.rs`, `units.rs`.
+- No reference-data bundle in the core (section 4). Files follow the spec's sections: `calendar.rs` (time and dated rules), `geo.rs`, `pricing.rs`, `dispatch.rs`.
 - TOO_HEAVY is its own step, `Hubs::fits` → `Fits`; `book` takes `Fits` and returns the `Quote` (no `Booking` type).
 - `Day` has no text. `YYYY-MM-DD` is a wire format, so parsing and printing live in `edge::text` (used by the edge, the loader and the writer). The core only compares, steps and adds. Core tests use `time::macros::date!`, which checks dates at compile time.
 

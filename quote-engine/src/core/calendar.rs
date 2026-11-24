@@ -2,14 +2,12 @@
 //! No text: the wire format lives in `edge::text`.
 
 use std::marker::PhantomData;
-use std::ops::Add;
 
 use time::{Date, Duration};
 
 use super::Rejection;
-use super::geo::{Geo, Legacy, Merged, Scheme};
+use super::geo::{Geo, Km, Legacy, Merged, Scheme};
 use super::pricing::{Fees, FuelBoard, Parcel, Priced, Vehicle, price};
-use super::units::Km;
 
 // ---- Days
 
@@ -17,10 +15,6 @@ use super::units::Km;
 /// arithmetic; nothing here can ask what day it is today.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Day(Date);
-
-/// A count of days, added to a `Day`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
-pub struct Days(pub u32);
 
 impl From<Date> for Day {
     fn from(d: Date) -> Day {
@@ -37,19 +31,9 @@ impl Day {
     pub fn next(self) -> Day {
         Day(self.0.next_day().expect("dates stay before year 9999"))
     }
-}
 
-impl Add<Days> for Day {
-    type Output = Day;
-    fn add(self, d: Days) -> Day {
-        Day(self.0.checked_add(Duration::days(d.0.into())).expect("dates stay before year 9999"))
-    }
-}
-
-impl Add for Days {
-    type Output = Days;
-    fn add(self, d: Days) -> Days {
-        Days(self.0 + d.0)
+    pub fn plus(self, days: u32) -> Day {
+        Day(self.0.checked_add(Duration::days(days.into())).expect("dates stay before year 9999"))
     }
 }
 
@@ -89,7 +73,7 @@ pub struct RoadRules {
 
 impl RoadRules {
     pub fn new(motorbike_max: Km, extra_day: Km) -> Option<Self> {
-        (extra_day.0 > 0).then_some(RoadRules { motorbike_max, extra_day })
+        (extra_day > 0).then_some(RoadRules { motorbike_max, extra_day })
     }
 }
 
@@ -193,10 +177,10 @@ impl Routing {
     }
 
     /// One day per full `extra_day_km`.
-    pub fn extra_days(&self) -> Days {
+    pub fn extra_days(&self) -> u32 {
         match self.0 {
-            Mode::ByLane => Days(0),
-            Mode::ByRoad { km, rules } => Days(km.0 / rules.extra_day.0),
+            Mode::ByLane => 0,
+            Mode::ByRoad { km, rules } => km / rules.extra_day,
         }
     }
 }
@@ -250,8 +234,8 @@ mod tests {
     fn arithmetic_crosses_months_and_years() {
         assert_eq!(Day::from(date!(2025 - 06 - 30)).next(), Day::from(date!(2025 - 07 - 01)));
         assert_eq!(Day::from(date!(2025 - 12 - 31)).next(), Day::from(date!(2026 - 01 - 01)));
-        assert_eq!(Day::from(date!(2025 - 09 - 08)) + Days(6), Day::from(date!(2025 - 09 - 14)));
-        assert_eq!(Day::from(date!(2024 - 02 - 28)) + Days(1), Day::from(date!(2024 - 02 - 29)));
+        assert_eq!(Day::from(date!(2025 - 09 - 08)).plus(6), Day::from(date!(2025 - 09 - 14)));
+        assert_eq!(Day::from(date!(2024 - 02 - 28)).plus(1), Day::from(date!(2024 - 02 - 29)));
     }
 
     #[test]

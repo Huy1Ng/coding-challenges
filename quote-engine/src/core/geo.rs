@@ -5,7 +5,8 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
 
-use super::units::Km;
+/// Road distance; whole kilometres, as in roads.json.
+pub type Km = u32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ProvinceId(u16);
@@ -62,7 +63,7 @@ impl Geo {
 /// Dijkstra from `src` over an adjacency list. The same depot is 0 km.
 pub fn shortest_km(adj: &[Vec<(usize, Km)>], src: usize) -> Vec<Option<Km>> {
     let mut dist = vec![None; adj.len()];
-    let mut heap = BinaryHeap::from([Reverse((Km(0), src))]);
+    let mut heap = BinaryHeap::from([Reverse((0, src))]);
     while let Some(Reverse((d, u))) = heap.pop() {
         if dist[u].is_some() {
             continue;
@@ -204,11 +205,11 @@ mod tests {
     fn takes_the_shortest_route_not_the_direct_road() {
         // Bình Phước = 0, Đồng Nai = 1, Bình Dương = 2, an island = 3
         let p = ProvinceId::new;
-        let roads = [(p(0), p(1), Km(120)), (p(0), p(2), Km(85)), (p(2), p(1), Km(25))];
+        let roads = [(p(0), p(1), 120), (p(0), p(2), 85), (p(2), p(1), 25)];
         let m = Geo::new(vec![RegionId::new(0); 4], &roads);
-        assert_eq!(m.km(p(0), p(1)), Some(Km(110)));
-        assert_eq!(m.km(p(1), p(0)), Some(Km(110)));
-        assert_eq!(m.km(p(3), p(3)), Some(Km(0)));
+        assert_eq!(m.km(p(0), p(1)), Some(110));
+        assert_eq!(m.km(p(1), p(0)), Some(110));
+        assert_eq!(m.km(p(3), p(3)), Some(0));
         assert_eq!(m.km(p(3), p(0)), None);
     }
 }

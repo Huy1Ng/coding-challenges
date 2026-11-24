@@ -11,11 +11,12 @@ use std::{fmt, fs};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::core::calendar::{Calendar, Day, Days, RoadRules, Timeline};
+use crate::core::calendar::{Calendar, Day, RoadRules, Timeline};
 use crate::core::dispatch::{HubRoom, Hubs};
+use crate::core::geo::Km;
 use crate::core::geo::{Geo, Lane, Merged, ProvinceId, RegionId, Scheme, WardId};
+use crate::core::pricing::Grams;
 use crate::core::pricing::{Blocks, Fees, Fuel, FuelBoard, FuelRule, LaneFee, SurchargeRule, Vehicle};
-use crate::core::units::{Dong, Grams, Km, Percent};
 use crate::edge::gazetteer::Gazetteer;
 use crate::edge::name::normalise;
 
@@ -94,7 +95,7 @@ fn day(s: &str) -> Result<Day> {
 }
 
 fn kg(kg: u64) -> Result<Grams> {
-    kg.checked_mul(1000).map(Grams).ok_or_else(|| LoadError(format!("{kg} kg is too large")))
+    kg.checked_mul(1000).ok_or_else(|| LoadError(format!("{kg} kg is too large")))
 }
 
 /// Region ids in the order of provinces.json, so ids do not depend on hashing.
@@ -142,10 +143,10 @@ fn fees(f: FeesFile) -> Result<Fees> {
             return fail(format!("fees.json: no lane {}", l.as_str()));
         };
         Ok(LaneFee {
-            first_block: Dong(x.first_block),
-            per_extra_block: Dong(x.per_extra_block),
+            first_block: x.first_block,
+            per_extra_block: x.per_extra_block,
             vehicle: vehicle(&x.vehicle)?,
-            transit: Days(x.transit_days),
+            transit: x.transit_days,
         })
     };
     let fuel = |v: &str| -> Result<FuelRule> {
@@ -157,16 +158,16 @@ fn fees(f: FeesFile) -> Result<Fees> {
             "diesel" => Fuel::Diesel,
             other => return fail(format!("fees.json: unknown fuel {other}")),
         };
-        Ok(FuelRule { fuel, reference: Dong(x.reference_price) })
+        Ok(FuelRule { fuel, reference: x.reference_price })
     };
-    let Some(blocks) = Blocks::new(Grams(f.first_block_g), Grams(f.extra_block_g)) else {
+    let Some(blocks) = Blocks::new(f.first_block_g, f.extra_block_g) else {
         return fail("fees.json: extra_block_g must be positive");
     };
     Ok(Fees {
         blocks,
         lanes: [lane(Lane::Local)?, lane(Lane::SameProvince)?, lane(Lane::SameRegion)?, lane(Lane::CrossRegion)?],
         fuel: [fuel("motorbike")?, fuel("truck")?],
-        surcharge: SurchargeRule { per_step: Percent(f.surcharge_percent_per_step), cap: Percent(f.cap_percent) },
+        surcharge: SurchargeRule { per_step: f.surcharge_percent_per_step, cap: f.cap_percent },
     })
 }
 
@@ -188,7 +189,7 @@ struct FuelBoardFile {
 fn fuel_boards(boards: Vec<FuelBoardFile>) -> Result<Timeline<FuelBoard>> {
     let boards = boards
         .into_iter()
-        .map(|b| Ok((day(&b.effective_from)?, FuelBoard { petrol: Dong(b.petrol), diesel: Dong(b.diesel) })))
+        .map(|b| Ok((day(&b.effective_from)?, FuelBoard { petrol: b.petrol, diesel: b.diesel })))
         .collect::<Result<_>>()?;
     Timeline::new(boards).ok_or_else(|| LoadError("fuel-prices.json: no boards, or two on one day".into()))
 }
@@ -319,9 +320,9 @@ fn roads(f: RoadsFile, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result
         if !pairs.insert((a.index().min(b.index()), a.index().max(b.index()))) {
             return fail(format!("roads.json: two roads join {} and {}", r.from, r.to));
         }
-        edges.push((a, b, Km(r.km)));
+        edges.push((a, b, r.km));
     }
-    let Some(rules) = RoadRules::new(Km(f.motorbike_max_km), Km(f.extra_day_km)) else {
+    let Some(rules) = RoadRules::new(f.motorbike_max_km, f.extra_day_km) else {
         return fail("roads.json: extra_day_km must be positive");
     };
     Ok(Roads { from: day(&f.effective_from)?, rules, edges })

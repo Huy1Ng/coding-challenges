@@ -5,8 +5,8 @@
 pub mod calendar;
 pub mod dispatch;
 pub mod geo;
+pub mod outcome;
 pub mod pricing;
-pub mod units;
 
 /// What the core can reject. A business answer, not a failure: it becomes an output line.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

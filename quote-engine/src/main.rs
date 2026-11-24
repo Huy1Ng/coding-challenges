@@ -1,11 +1,12 @@
-//! `run.sh [data-dir]`: JSONL orders on stdin, JSONL quotes on stdout.
+//! `run.sh [data-dir] [--db file]`: JSONL orders on stdin, JSONL quotes on stdout.
+//! Without `--db` the store is a temp file, deleted at exit.
 
 use std::error::Error;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use quote_engine::run::Engine;
+use quote_engine::service::{Engine, store::Store};
 
 fn main() -> ExitCode {
     match run() {
@@ -18,8 +19,22 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let dir = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "./data".into()));
-    let mut engine = Engine::load(&dir)?;
+    let (mut dir, mut db) = (PathBuf::from("./data"), None);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--db" => db = Some(PathBuf::from(args.next().ok_or("--db needs a file")?)),
+            _ => dir = PathBuf::from(arg),
+        }
+    }
+    let store = match db {
+        Some(path) if path.exists() => {
+            return Err(format!("{}: exists; a run starts from an empty store", path.display()).into());
+        }
+        Some(path) => Store::create(&path)?,
+        None => Store::temp()?,
+    };
+    let mut engine = Engine::load(&dir, store)?;
 
     let mut input = io::stdin().lock();
     let mut output = BufWriter::new(io::stdout().lock());
@@ -35,5 +50,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         line.clear();
     }
     output.flush()?;
+    engine.finish()?;
     Ok(())
 }
