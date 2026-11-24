@@ -1,0 +1,49 @@
+//! `cargo test --test worked_examples`: every block of examples/worked-examples.json,
+//! each from empty hubs, compared line by line.
+
+use std::fs;
+use std::path::Path;
+
+use quote_engine::run::Engine;
+use serde::Deserialize;
+use serde_json::Value;
+
+/// Blocks that need the real name normaliser (DESIGN §7). This test fails if one
+/// of them starts passing, so the list cannot go stale.
+const PENDING: &[&str] = &["order-0002"];
+
+#[derive(Deserialize)]
+struct Block {
+    name: String,
+    orders: Vec<Value>,
+    expected: Vec<Value>,
+}
+
+#[test]
+fn worked_examples() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let blocks: Vec<Block> =
+        serde_json::from_str(&fs::read_to_string(root.join("../coding-challenge-4/examples/worked-examples.json")).unwrap()).unwrap();
+
+    let mut wrong = Vec::new();
+    let mut fixed = Vec::new();
+    for block in &blocks {
+        let mut engine = Engine::load(&root.join("../coding-challenge-4/data")).unwrap();
+        let mut diffs = Vec::new();
+        for (order, expected) in block.orders.iter().zip(&block.expected) {
+            let mut out = Vec::new();
+            engine.handle(&order.to_string(), &mut out).unwrap();
+            let got: Value = serde_json::from_slice(&out).unwrap();
+            if &got != expected {
+                diffs.push(format!("  expected {expected}\n  got      {got}"));
+            }
+        }
+        match (diffs.is_empty(), PENDING.contains(&block.name.as_str())) {
+            (false, false) => wrong.push(format!("{}\n{}", block.name, diffs.join("\n"))),
+            (true, true) => fixed.push(block.name.clone()),
+            _ => {}
+        }
+    }
+    assert!(wrong.is_empty(), "wrong blocks:\n{}", wrong.join("\n"));
+    assert!(fixed.is_empty(), "now passing, remove from PENDING: {fixed:?}");
+}

@@ -90,7 +90,7 @@ All nine rejections come from pure code. The core keeps the reasons that are **b
 Module layout (one binary crate):
 
 ```
-src/
+quote-engine/src/          (repo root: ../quote-engine)
   main.rs          shell: args, file reading, stdin/stdout loop, flush policy
   core/
     day.rs         Day, civil date parse/format, Timeline<T>
@@ -625,7 +625,7 @@ Each step ends with green tests.
 
 ## 18. Implementation notes (first cut)
 
-What exists: `src/core` (all of section 6), a thin `src/edge` (exact-match names, strict numbers), `src/run` (`Dispatch` with a plain `HashMap`, writer), `src/load.rs` (the shell that reads the data folder; the core stays free of `std::fs`). `run.sh`, unit tests, and `cargo test --test worked_examples` (21/22; order-0002 waits for the normaliser and is listed as pending, so the test fails once it starts passing).
+What exists, all in `quote-engine/` at the repo root: `src/core` (all of section 6), a thin `src/edge` (exact-match names, strict numbers), `src/run` (`Dispatch` with a plain `HashMap`, writer), `src/load.rs` (the shell that reads the data folder; the core stays free of `std::fs`). `../quote-engine/run.sh`, unit tests, and `cargo test --test worked_examples` (run in `quote-engine/`) (21/22; order-0002 waits for the normaliser and is listed as pending, so the test fails once it starts passing).
 
 First measurement, 1M load file: 1.6 s wall, 358 MB peak RSS (`/usr/bin/time -l`). Memory is the plain `HashMap<String, Outcome>` and the per-(hub, day) `HashMap` ledger; step 8 replaces both.
 
