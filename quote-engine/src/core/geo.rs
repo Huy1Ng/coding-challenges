@@ -42,36 +42,45 @@ impl Geo {
     /// One shortest-path search per depot, at load time. Roads go both ways.
     pub(crate) fn new(region_of: Vec<RegionId>, roads: &[(ProvinceId, ProvinceId, Km)]) -> Self {
         let n = region_of.len();
-        let mut adj = vec![Vec::new(); n];
-        for &(a, b, km) in roads {
-            adj[a.index()].push((b.index(), km));
-            adj[b.index()].push((a.index(), km));
-        }
+        let adj: Vec<Vec<(usize, Km)>> = (0..n)
+            .map(|p| {
+                roads
+                    .iter()
+                    .filter_map(|&(a, b, km)| match (a.index() == p, b.index() == p) {
+                        (true, _) => Some((b.index(), km)),
+                        (_, true) => Some((a.index(), km)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
         let km = (0..n).flat_map(|src| shortest_km(&adj, src)).collect();
         Geo { region_of, km }
     }
 
-    pub fn region(&self, p: ProvinceId) -> RegionId {
-        self.region_of[p.index()]
+    /// `None` only for an id from another data folder.
+    pub fn region(&self, p: ProvinceId) -> Option<RegionId> {
+        self.region_of.get(p.index()).copied()
     }
 
     pub fn km(&self, a: ProvinceId, b: ProvinceId) -> Option<Km> {
-        self.km[a.index() * self.region_of.len() + b.index()]
+        let at = a.index().checked_mul(self.region_of.len())?.checked_add(b.index())?;
+        self.km.get(at).copied().flatten()
     }
 }
 
 /// Dijkstra from `src` over an adjacency list. The same depot is 0 km.
 pub fn shortest_km(adj: &[Vec<(usize, Km)>], src: usize) -> Vec<Option<Km>> {
-    let mut dist = vec![None; adj.len()];
+    let mut dist: Vec<Option<Km>> = vec![None; adj.len()];
     let mut heap = BinaryHeap::from([Reverse((0, src))]);
     while let Some(Reverse((d, u))) = heap.pop() {
-        if dist[u].is_some() {
-            continue;
+        match dist.get_mut(u) {
+            Some(slot @ None) => *slot = Some(d),
+            _ => continue, // settled already, or out of range
         }
-        dist[u] = Some(d);
-        for &(v, w) in &adj[u] {
-            if dist[v].is_none() {
-                heap.push(Reverse((d + w, v)));
+        for &(v, w) in adj.get(u).into_iter().flatten() {
+            if matches!(dist.get(v), Some(None)) {
+                heap.push(Reverse((d.saturating_add(w), v)));
             }
         }
     }

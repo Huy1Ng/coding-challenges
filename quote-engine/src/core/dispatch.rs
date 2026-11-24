@@ -25,7 +25,8 @@ pub struct HubRoom {
 /// The hubs that serve one origin province.
 #[derive(Clone, Copy)]
 struct Served {
-    motorbike: [Hub; 2], // before the merger, from the merger
+    motorbike_before: Hub, // before the merger: its own province
+    motorbike_after: Hub,  // from the merger: its new province
     truck: Hub,
 }
 
@@ -40,51 +41,78 @@ impl Hubs {
     /// Hubs follow provinces: from the merger a motorbike order uses the hub of
     /// its new province (`successor`), even when the order itself is older.
     /// Truck hubs never change.
+    ///
+    /// Checks the spec's promise that a hub never gets smaller on a later day
+    /// (2.1), along the hubs that serve each province: whenever a board or the
+    /// merger changes what serves it, the room does not shrink. `Ledger::book`
+    /// relies on it to end.
     pub(crate) fn new(
         boards: Timeline<HubRoom>,
         merger: Day,
         successor: &[ProvinceId],
         region_of: &[RegionId],
-    ) -> Self {
-        let served = (0..successor.len())
-            .map(|i| Served {
-                motorbike: [Hub::Province(ProvinceId::new(i)), Hub::Province(successor[i])],
-                truck: Hub::Region(region_of[i]),
+    ) -> Result<Self, String> {
+        let served = successor
+            .iter()
+            .zip(region_of)
+            .enumerate()
+            .map(|(p, (&next, &region))| Served {
+                motorbike_before: Hub::Province(ProvinceId::new(p)),
+                motorbike_after: Hub::Province(next),
+                truck: Hub::Region(region),
             })
             .collect();
-        Hubs { boards, merger, served }
+        let hubs = Hubs { boards, merger, served };
+        hubs.check_never_shrinks()?;
+        Ok(hubs)
     }
 
-    pub fn first_day(&self) -> Day {
+    pub fn first_day(&self) -> Option<Day> {
         self.boards.first_day()
     }
 
-    fn hub_on(&self, vehicle: Vehicle, origin: ProvinceId, day: Day) -> Hub {
-        let s = self.served[origin.index()];
-        match vehicle {
-            Vehicle::Motorbike => s.motorbike[usize::from(day >= self.merger)],
+    fn hub_on(&self, vehicle: Vehicle, origin: ProvinceId, day: Day) -> Option<Hub> {
+        let s = self.served.get(origin.index())?;
+        Some(match vehicle {
+            Vehicle::Motorbike if day >= self.merger => s.motorbike_after,
+            Vehicle::Motorbike => s.motorbike_before,
             Vehicle::Truck => s.truck,
+        })
+    }
+
+    /// Daily room of `hub` on `day`. `None` when the hub is not on the board.
+    fn room(&self, hub: Hub, day: Day) -> Option<Grams> {
+        let board = self.boards.at(day)?;
+        match hub {
+            Hub::Province(p) => board.motorbike.get(p.index()).copied().flatten(),
+            Hub::Region(r) => board.truck.get(r.index()).copied().flatten(),
         }
     }
 
-    /// Daily room of `hub` on `day`.
-    ///
-    /// Panics if the data breaks its promises (spec 2.1): the first capacity
-    /// board is no later than the first fuel board, and orders only use hubs
-    /// that are on the board.
-    fn room(&self, hub: Hub, day: Day) -> Grams {
-        let board = self.boards.at(day).expect("data promise: a capacity board covers every priced day");
-        let room = match hub {
-            Hub::Province(p) => board.motorbike[p.index()],
-            Hub::Region(r) => board.truck[r.index()],
-        };
-        room.expect("data promise: orders only use hubs that are on the board")
+    /// Room of the hub that serves `origin` by `vehicle` on `day`. A hub that is
+    /// not on the board has no room.
+    fn room_for(&self, vehicle: Vehicle, origin: ProvinceId, day: Day) -> Grams {
+        self.hub_on(vehicle, origin, day).and_then(|hub| self.room(hub, day)).unwrap_or(0)
+    }
+
+    fn check_never_shrinks(&self) -> Result<(), String> {
+        let mut changes: Vec<Day> = self.boards.days().chain([self.merger]).collect();
+        changes.sort();
+        changes.dedup();
+        for p in (0..self.served.len()).map(ProvinceId::new) {
+            for vehicle in [Vehicle::Motorbike, Vehicle::Truck] {
+                let rooms: Vec<Grams> = changes.iter().map(|&d| self.room_for(vehicle, p, d)).collect();
+                if rooms.windows(2).any(|w| matches!(w, [a, b] if b < a)) {
+                    return Err(format!("capacity.json: the {vehicle:?} hub of province #{} shrinks", p.index()));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// TOO_HEAVY, the last check: heavier than the daily room of its hub on the order day.
     pub fn fits(&self, p: Priced) -> Result<Fits, Rejection> {
-        let room = self.room(self.hub_on(p.vehicle, p.origin, p.day), p.day);
-        if p.chargeable > room { Err(Rejection::TooHeavy) } else { Ok(Fits(p)) }
+        if p.chargeable > self.room_for(p.vehicle, p.origin, p.day) { Err(Rejection::TooHeavy) } else { Ok(Fits(p)) }
     }
 }
 
@@ -101,17 +129,19 @@ pub struct Ledger {
 
 impl Ledger {
     /// Cannot fail. `Fits` proves the parcel fits its hub on the order day, and
-    /// a hub never gets smaller on a later day (spec 2.1), so some day ahead has
-    /// room. The only way to make a `Quote`, so every quote has taken capacity.
+    /// `Hubs::new` proved the room never shrinks on later days, so some day
+    /// ahead has room. The only way to make a `Quote`, so every quote has taken
+    /// capacity.
     pub fn book(&mut self, hubs: &Hubs, f: &Fits) -> Quote {
         let p = &f.0;
         let mut day = p.day;
         loop {
-            let hub = hubs.hub_on(p.vehicle, p.origin, day);
-            let taken = self.taken.entry((hub, day)).or_default();
-            if *taken + p.chargeable <= hubs.room(hub, day) {
-                *taken += p.chargeable;
-                return Quote::new(p, day);
+            if let Some(hub) = hubs.hub_on(p.vehicle, p.origin, day) {
+                let taken = self.taken.entry((hub, day)).or_default();
+                if taken.saturating_add(p.chargeable) <= hubs.room_for(p.vehicle, p.origin, day) {
+                    *taken = taken.saturating_add(p.chargeable);
+                    return Quote::new(p, day);
+                }
             }
             day = day.next();
         }

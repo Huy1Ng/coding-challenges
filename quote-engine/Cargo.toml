@@ -14,3 +14,13 @@ time = { version = "0.3", default-features = false, features = ["parsing", "macr
 [profile.release]
 overflow-checks = true
 panic = "abort"
+
+# No panics: failures are values (`Result`, `Option`), never a crash.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

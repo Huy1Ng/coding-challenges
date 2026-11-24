@@ -37,13 +37,11 @@ pub fn write(out: &mut Vec<u8>, id: &str, outcome: &Outcome, duplicate: bool) ->
 
 /// `first` is a line from `write` without its newline. A replay prints it again with `duplicate: true`. The key comes
 /// after `order_id`, whose quotes are escaped, so the last match is the key.
-pub fn replay(out: &mut Vec<u8>, first: &str) {
-    const FRESH: &str = "\"duplicate\": false";
-    let at = first.rfind(FRESH).expect("a stored line has a duplicate key");
-    out.extend_from_slice(&first.as_bytes()[..at]);
-    out.extend_from_slice(b"\"duplicate\": true");
-    out.extend_from_slice(&first.as_bytes()[at + FRESH.len()..]);
-    out.push(b'\n');
+pub fn replay(out: &mut Vec<u8>, first: &str) -> io::Result<()> {
+    let (before, after) = first
+        .rsplit_once("\"duplicate\": false")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a stored quote has no duplicate key"))?;
+    writeln!(out, "{before}\"duplicate\": true{after}")
 }
 
 struct OrNull<T>(Option<T>);

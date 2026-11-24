@@ -75,11 +75,16 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     gaz.new_wards = new_wards;
     Ok(DataFolder {
         calendar: Calendar::new(fuel, merger, roads.from, roads.rules),
-        hubs: Hubs::new(capacity, merger, &successor, &region_of),
+        hubs: Hubs::new(capacity, merger, &successor, &region_of).map_err(LoadError)?,
         geo: Geo::new(region_of, &roads.edges),
         fees,
         gazetteer: gaz,
     })
+}
+
+/// The entry for an id this loader made; out of range only through a loader bug.
+fn slot<T>(v: &mut [T], i: usize) -> Result<&mut T> {
+    v.get_mut(i).ok_or_else(|| LoadError(format!("id {i} out of range")))
 }
 
 fn read(dir: &Path, file: &str) -> Result<String> {
@@ -211,10 +216,10 @@ fn capacity(
     let board = |b: CapacityFile| -> Result<(Day, HubRoom)> {
         let mut room = HubRoom { motorbike: vec![None; provinces], truck: vec![None; regions] };
         for (name, n) in b.motorbike_kg_per_day {
-            room.motorbike[province(&name)?.index()] = Some(kg(n)?);
+            *slot(&mut room.motorbike, province(&name)?.index())? = Some(kg(n)?);
         }
         for (name, n) in b.truck_kg_per_day {
-            room.truck[region(&name)?.index()] = Some(kg(n)?);
+            *slot(&mut room.truck, region(&name)?.index())? = Some(kg(n)?);
         }
         Ok((day(&b.effective_from)?, room))
     };
@@ -257,26 +262,28 @@ fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<Provi
         if f.len() != header.len() {
             return fail(format!("mapping.csv: bad row {line}"));
         }
-        let (old_p, new_p, date) = (province(f[op])?, province(f[np])?, day(f[eff])?);
+        let field = |i: usize| f.get(i).copied().ok_or_else(|| LoadError(format!("mapping.csv: bad row {line}")));
+        let [op, od, ow, np, nw, eff] = [field(op)?, field(od)?, field(ow)?, field(np)?, field(nw)?, field(eff)?];
+        let (old_p, new_p, date) = (province(op)?, province(np)?, day(eff)?);
         if *merger.get_or_insert(date) != date {
             return fail("mapping.csv: two merger dates");
         }
         if *successor.entry(old_p).or_insert(new_p) != new_p {
-            return fail(format!("mapping.csv: {} goes to two provinces", f[op]));
+            return fail(format!("mapping.csv: {op} goes to two provinces"));
         }
-        let ward = *new_wards.entry(new_p).or_default().entry(normalise(f[nw]).to_owned()).or_insert_with(|| {
+        let ward = *new_wards.entry(new_p).or_default().entry(normalise(nw).to_owned()).or_insert_with(|| {
             ward_count += 1;
             Merged::new(new_p, WardId::new(ward_count - 1), old_p)
         });
         if ward.depot() != old_p {
-            return fail(format!("mapping.csv: new ward {} comes from two old provinces", f[nw]));
+            return fail(format!("mapping.csv: new ward {nw} comes from two old provinces"));
         }
         old_wards
             .entry(old_p)
             .or_default()
-            .entry(normalise(f[od]).to_owned())
+            .entry(normalise(od).to_owned())
             .or_default()
-            .insert(normalise(f[ow]).to_owned(), ward);
+            .insert(normalise(ow).to_owned(), ward);
     }
 
     let Some(merger) = merger else {
@@ -284,7 +291,7 @@ fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<Provi
     };
     let mut succ: Vec<ProvinceId> = (0..provinces).map(ProvinceId::new).collect();
     for (old, new) in successor {
-        succ[old.index()] = new;
+        *slot(&mut succ, old.index())? = new;
     }
     Ok(Mapping { merger, successor: succ, old_wards, new_wards })
 }

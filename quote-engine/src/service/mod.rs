@@ -40,8 +40,7 @@ impl Engine {
     pub fn handle(&mut self, line: &str, out: &mut Vec<u8>) -> io::Result<()> {
         let raw: RawOrder = serde_json::from_str(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if let Some(first) = self.store.quote(&raw.order_id).map_err(io::Error::other)? {
-            output::replay(out, &first);
-            return Ok(());
+            return output::replay(out, &first);
         }
         let outcome = match evaluate(&self.data, &raw) {
             Ok(fits) => Outcome::Quoted(self.ledger.book(&self.data.hubs, &fits)),
@@ -49,8 +48,11 @@ impl Engine {
         };
         let start = out.len();
         output::write(out, &raw.order_id, &outcome, false)?;
-        let written = std::str::from_utf8(&out[start..]).expect("the writer writes UTF-8");
-        self.store.record(&raw.order_id, line, written.trim_end()).map_err(io::Error::other)
+        let quote = out
+            .get(start..)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the quote line is not UTF-8"))?;
+        self.store.record(&raw.order_id, line, quote.trim_end()).map_err(io::Error::other)
     }
 
     /// Commits the store. Call once after the last line.

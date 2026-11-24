@@ -48,6 +48,8 @@ The spec asks for correct quotes, the listed tests, under 60 s for 1M orders, an
 
 8. **A type earns its place.** Add a type only when it removes a bug we can name or a check that would otherwise repeat. Naming a quantity is not enough: that is a type alias. Otherwise a plain function or field is enough.
 
+9. **No panics.** Failures are values (`Result`, `Option`), never a crash. Enforced crate-wide by `[lints.clippy]` in `Cargo.toml`: `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented`, `indexing_slicing` are `deny` (tests exempt via `clippy.toml`). Divisors are `NonZero` types, so division cannot fail; arithmetic on untrusted sizes saturates.
+
 Section 8 maps each principle to the types that uphold it, and lists the gaps.
 
 ### 2.1 Readable, fast and not verbose
@@ -159,7 +161,7 @@ The edge keeps its own tables (`Gazetteer`: name → id, mapping indexes). The c
 The spec's data promises are parsed once, so a bad data folder stops the engine at startup instead of producing wrong quotes:
 
 - boards sorted and non-empty, one merger date on every mapping row
-- capacity never decreases per hub; a merged hub is at least as large as each hub it absorbs
+- capacity never shrinks along the hubs that serve a province, across boards and the merger (`Hubs::new`); so a merged hub is at least as large as each hub it absorbs, and `Ledger::book` always ends
 - after the merger, every successor hub is on the capacity board
 - one depot per new ward (no split ward); no two roads join the same pair
 - first capacity board is no later than the first fuel board
@@ -432,7 +434,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 
 ### Gaps
 
-1. Some guarantees are runtime invariants: infallible booking (capacity never decreases, plus the TOO_HEAVY check in `Hubs::fits`) and successor hubs being on the board. They are parsed once at load, and the code relies on them with `expect("data promise: …")`.
+1. Some guarantees are load-time invariants, not types: booking ends because room never shrinks (checked in `Hubs::new`) and the parcel fit on the order day (`Hubs::fits`). Code that cannot fail by those invariants still has no panic path: a hub missing from a board has room 0 (TOO_HEAVY), and an id out of range reads as "none".
 2. Order *within* a step is discipline: both addresses per input check, `from` before `to` in the mapping group. Covered by one test per adjacent reason pair.
 3. Ids from two loaded data folders could be mixed. There is one per process, so ids are not branded.
 4. Names are an identity stub until normalisation is designed.
@@ -541,7 +543,7 @@ Goal: zero allocation in steady state, and no user-space copies of input bytes b
 | Distances | precomputed matrix, O(1) per order |
 | Dispatch | O(log D) per order (after the segment tree) |
 | Overflow | `checked_*` / `u128` on untrusted arithmetic, so huge input becomes TOO_HEAVY. `overflow-checks = true` in release |
-| Panics | `panic = "abort"`. No `unwrap` on input-derived values |
+| Panics | none: clippy lints deny `unwrap`, `expect`, `panic!`, indexing (principle 9). `panic = "abort"` stays as a backstop. `Day` is an `i64` Julian day, so date arithmetic cannot overflow; only printing past year 9999 fails, as an error at the edge |
 | Measurement | shown, not tested: wall-clock time and peak RSS (`/usr/bin/time -l`) for the 1M file, written up in the README |
 | Unsafe | `#![forbid(unsafe_code)]` |
 
@@ -558,6 +560,7 @@ Changes that materially move time or memory. 1M load file, release build, `/usr/
 | SQLite store, temp file (**default**) | 2.6 s | 6.6 MB | pages live in the OS page cache, not the process; +0.5 s of file writes |
 | JSON-shaped schema (4 columns), plus input lines | 2.6 s | 6.6 MB | less CPU (no per-field binding), more bytes written (database 363 → 568 MB); a wash |
 | one `orders` table, repeats not stored | 2.5 s | 6.6 MB | 50K fewer inserts; database 555 MB; within noise |
+| no panics (lints, `.get()`, saturating, `Day` as `i64`) | 2.5 s | 6.6 MB | within noise. A first version allocated a `String` per quote to avoid a slice index: +0.2 s CPU; reading the written bytes back with `.get(start..)` removed it |
 
 Not material (same within noise): `time::Date` instead of the hand-rolled calendar; the module regroup; saturating money.
 Measurement trap: piping output into `cmp` added about 4 s of wall time; compare files afterwards instead.
@@ -671,5 +674,5 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 
 - Names: identity stub (section 7).
 - serde rejects numbers beyond `f64` (`1e400`) as a malformed line, which ends the run. Planned fix: `&RawValue` (step 7).
-- Load-time checks still missing: capacity monotonic per hub, merged hub ≥ absorbed hubs, successor hubs on the post-merger board. Today a hub missing from a board panics with a "data promise" message.
+- Load-time checks still missing: successor hubs on the post-merger board are not required (a missing hub reads as room 0, so TOO_HEAVY).
 - `mapping.csv` is split on commas, without CSV quoting.

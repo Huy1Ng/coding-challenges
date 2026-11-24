@@ -2,8 +2,9 @@
 //! No text: the wire format lives in `edge::text`.
 
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 
-use time::{Date, Duration};
+use time::Date;
 
 use super::Rejection;
 use super::geo::{Geo, Km, Legacy, Merged, Scheme};
@@ -13,27 +14,30 @@ use super::pricing::{Fees, FuelBoard, Parcel, Priced, Vehicle, price};
 
 /// A civil date: no time of day, no time zone. Made from a `Date` or by
 /// arithmetic; nothing here can ask what day it is today.
+///
+/// Stored as a Julian day number in an `i64`, so arithmetic cannot fail: a
+/// `Date` ends at year 9999, a `Day` does not. Only printing needs a `Date`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct Day(Date);
+pub struct Day(i64);
 
 impl From<Date> for Day {
     fn from(d: Date) -> Day {
-        Day(d)
+        Day(i64::from(d.to_julian_day()))
     }
 }
 
 impl Day {
-    /// Year, month and day, for whoever prints it.
-    pub fn date(self) -> Date {
-        self.0
+    /// Year, month and day, for whoever prints it. `None` past year 9999.
+    pub fn date(self) -> Option<Date> {
+        Date::from_julian_day(i32::try_from(self.0).ok()?).ok()
     }
 
     pub fn next(self) -> Day {
-        Day(self.0.next_day().expect("dates stay before year 9999"))
+        self.plus(1)
     }
 
     pub fn plus(self, days: u32) -> Day {
-        Day(self.0.checked_add(Duration::days(days.into())).expect("dates stay before year 9999"))
+        Day(self.0.saturating_add(i64::from(days)))
     }
 }
 
@@ -47,18 +51,23 @@ impl<T> Timeline<T> {
     /// Sorts the boards; fails if there are none or two share a day.
     pub fn new(mut boards: Vec<(Day, T)>) -> Option<Self> {
         boards.sort_by_key(|(d, _)| *d);
-        let ok = !boards.is_empty() && boards.windows(2).all(|w| w[0].0 < w[1].0);
-        ok.then_some(Timeline { boards })
+        let increasing = boards.windows(2).all(|w| matches!(w, [(a, _), (b, _)] if a < b));
+        (!boards.is_empty() && increasing).then_some(Timeline { boards })
     }
 
-    pub fn first_day(&self) -> Day {
-        self.boards[0].0
+    pub fn first_day(&self) -> Option<Day> {
+        self.boards.first().map(|(d, _)| *d)
+    }
+
+    /// The start day of every board, in order.
+    pub fn days(&self) -> impl Iterator<Item = Day> + '_ {
+        self.boards.iter().map(|(d, _)| *d)
     }
 
     /// The latest board on or before `day`. The one lookup behind fuel and capacity.
     pub fn at(&self, day: Day) -> Option<&T> {
         let after = self.boards.partition_point(|(d, _)| *d <= day);
-        after.checked_sub(1).map(|i| &self.boards[i].1)
+        after.checked_sub(1).and_then(|i| self.boards.get(i)).map(|(_, t)| t)
     }
 }
 
@@ -68,12 +77,12 @@ impl<T> Timeline<T> {
 #[derive(Clone, Copy, Debug)]
 pub struct RoadRules {
     motorbike_max: Km,
-    extra_day: Km, // positive: it divides
+    extra_day: NonZeroU32, // km; it divides
 }
 
 impl RoadRules {
     pub fn new(motorbike_max: Km, extra_day: Km) -> Option<Self> {
-        (extra_day > 0).then_some(RoadRules { motorbike_max, extra_day })
+        Some(RoadRules { motorbike_max, extra_day: NonZeroU32::new(extra_day)? })
     }
 }
 
@@ -180,7 +189,7 @@ impl Routing {
     pub fn extra_days(&self) -> u32 {
         match self.0 {
             Mode::ByLane => 0,
-            Mode::ByRoad { km, rules } => km / rules.extra_day,
+            Mode::ByRoad { km, rules } => km / rules.extra_day, // by a non-zero: cannot fail
         }
     }
 }

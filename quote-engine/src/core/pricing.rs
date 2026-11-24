@@ -37,29 +37,39 @@ pub enum Fuel {
 
 pub struct Fees {
     pub blocks: Blocks,
-    pub lanes: [LaneFee; 4], // by `Lane`
-    pub fuel: [FuelRule; 2], // by `Vehicle`
+    pub lanes: [LaneFee; 4], // Local, SameProvince, SameRegion, CrossRegion
+    pub fuel: [FuelRule; 2], // Motorbike, Truck
     pub surcharge: SurchargeRule,
 }
 
 impl Fees {
     pub fn lane(&self, l: Lane) -> &LaneFee {
-        &self.lanes[l as usize]
+        let [local, same_province, same_region, cross_region] = &self.lanes;
+        match l {
+            Lane::Local => local,
+            Lane::SameProvince => same_province,
+            Lane::SameRegion => same_region,
+            Lane::CrossRegion => cross_region,
+        }
     }
     pub fn fuel(&self, v: Vehicle) -> &FuelRule {
-        &self.fuel[v as usize]
+        let [motorbike, truck] = &self.fuel;
+        match v {
+            Vehicle::Motorbike => motorbike,
+            Vehicle::Truck => truck,
+        }
     }
 }
 
 /// The first block and the size of every extra block.
 pub struct Blocks {
     first: Grams,
-    extra: Grams, // positive: it divides
+    extra: NonZeroU64, // grams; it divides
 }
 
 impl Blocks {
     pub fn new(first: Grams, extra: Grams) -> Option<Self> {
-        (extra > 0).then_some(Blocks { first, extra })
+        Some(Blocks { first, extra: NonZeroU64::new(extra)? })
     }
 }
 
@@ -134,7 +144,8 @@ pub fn chargeable(p: &Parcel) -> Grams {
 
 /// First block, plus one `per_extra_block` for every started extra block.
 pub fn base_fee(fee: &LaneFee, blocks: &Blocks, g: Grams) -> Dong {
-    let extra_blocks = g.saturating_sub(blocks.first).div_ceil(blocks.extra);
+    let over = g.saturating_sub(blocks.first);
+    let extra_blocks = over / blocks.extra + u64::from(over % blocks.extra != 0); // started blocks; cannot overflow
     fee.first_block.saturating_add(fee.per_extra_block.saturating_mul(extra_blocks))
 }
 
@@ -202,7 +213,7 @@ pub fn price<L: Scheme>(fees: &Fees, geo: &Geo, s: &Shipment<L>) -> Result<Price
         base,
         surcharge,
         total: total(base, surcharge),
-        transit: fee.transit + routing.extra_days(),
+        transit: fee.transit.saturating_add(routing.extra_days()),
     })
 }
 

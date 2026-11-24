@@ -12,12 +12,12 @@ pub fn day(s: &str) -> Option<Day> {
     Date::parse(s, format_description!("[year]-[month]-[day]")).ok().map(Day::from)
 }
 
-/// Prints a `Day` as `YYYY-MM-DD`.
+/// Prints a `Day` as `YYYY-MM-DD`. Fails past year 9999, which the format cannot hold.
 pub struct Ymd(pub Day);
 
 impl fmt::Display for Ymd {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let d = self.0.date();
+        let d = self.0.date().ok_or(fmt::Error)?;
         write!(f, "{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
     }
 }
