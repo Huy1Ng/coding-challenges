@@ -1,5 +1,4 @@
-//! `run.sh [data-dir] [--db file]`: JSONL orders on stdin, JSONL quotes on stdout.
-//! Without `--db` the store is a temp file, deleted at exit.
+//! `run.sh [data-dir] [--db file]`: JSONL orders on stdin, JSONL quotes on stdout. Without `--db` the store is a temp file, deleted at exit.
 
 use std::error::Error;
 use std::io::{self, BufRead, BufWriter, Write};

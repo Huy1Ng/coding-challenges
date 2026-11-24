@@ -1,5 +1,4 @@
-//! Where things are: provinces, regions, the two address schemes, how two
-//! addresses relate (the lane), and road distances between depots.
+//! Where things are: provinces, regions, the two address schemes, how two addresses relate (the lane), and road distances between depots.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -98,10 +97,7 @@ pub trait Scheme: Copy + Debug {
     fn depot(&self) -> ProvinceId;
 }
 
-/// A district, meaningful only inside one order: the edge numbers the two
-/// districts of `from` and `to` so that equal names get equal ids. Districts are
-/// not in the data (only presence is checked before the merger), so there is no
-/// global table to intern them in.
+/// A district, meaningful only inside one order: the edge numbers the two districts of `from` and `to` so that equal names get equal ids. Districts are not in the data (only presence is checked before the merger), so there is no global table to intern them in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DistrictId(u8);
 
@@ -121,8 +117,7 @@ impl WardId {
     }
 }
 
-/// Before the merger: old province and district. No ward field, so pre-merger
-/// code cannot read one.
+/// Before the merger: old province and district. No ward field, so pre-merger code cannot read one.
 #[derive(Clone, Copy, Debug)]
 pub struct Legacy {
     province: ProvinceId,

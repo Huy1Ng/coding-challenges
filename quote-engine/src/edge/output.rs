@@ -35,8 +35,7 @@ pub fn write(out: &mut Vec<u8>, id: &str, outcome: &Outcome, duplicate: bool) ->
     }
 }
 
-/// `first` is a line from `write` without its newline. A replay prints it again with `duplicate: true`. The key comes
-/// after `order_id`, whose quotes are escaped, so the last match is the key.
+/// `first` is a line from `write` without its newline. A replay prints it again with `duplicate: true`. The key comes after `order_id`, whose quotes are escaped, so the last match is the key.
 pub fn replay(out: &mut Vec<u8>, first: &str) -> io::Result<()> {
     let (before, after) = first
         .rsplit_once("\"duplicate\": false")

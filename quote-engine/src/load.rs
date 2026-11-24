@@ -1,8 +1,7 @@
-//! The shell that reads the data folder once and compiles it into one part per
-//! core concern (ids only) and a `Gazetteer` (names, for the edge).
-//!
-//! A data folder that breaks the spec's promises stops the engine here, before
-//! the first order.
+/*! The shell that reads the data folder once and compiles it into one part per core concern (ids only) and a `Gazetteer` (names, for the edge).
+
+A data folder that breaks the spec's promises stops the engine here, before the first order.
+*/
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -37,8 +36,7 @@ fn fail<T>(msg: impl Into<String>) -> Result<T> {
     Err(LoadError(msg.into()))
 }
 
-/// Everything in the data folder, compiled: one part per core concern, plus the
-/// edge's names. The core never sees this bundle, only its parts.
+/// Everything in the data folder, compiled: one part per core concern, plus the edge's names. The core never sees this bundle, only its parts.
 pub struct DataFolder {
     pub calendar: Calendar,
     pub geo: Geo,
@@ -234,8 +232,7 @@ struct Mapping {
     new_wards: HashMap<ProvinceId, HashMap<String, Merged>>,
 }
 
-/// mapping.csv: one merger date on every row; all wards of an old province go
-/// to one new province; all old wards of a new ward come from one old province.
+/// mapping.csv: one merger date on every row; all wards of an old province go to one new province; all old wards of a new ward come from one old province.
 fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<Mapping> {
     let mut lines = csv.lines().filter(|l| !l.trim().is_empty());
     let header: Vec<&str> = lines.next().unwrap_or_default().split(',').map(str::trim).collect();

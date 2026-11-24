@@ -7,9 +7,7 @@ use crate::core::geo::{DistrictId, Legacy, Merged, ProvinceId};
 use crate::core::outcome::Reason;
 use crate::core::pricing::{Dims, Parcel};
 
-/// NO_PRICE_BOARD, UNKNOWN_PROVINCE, MISSING_DISTRICT, BAD_WEIGHT,
-/// BAD_DIMENSIONS, then UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS for `from`, then `to`.
-/// Each check looks at both addresses before the next one runs.
+/// NO_PRICE_BOARD, UNKNOWN_PROVINCE, MISSING_DISTRICT, BAD_WEIGHT, BAD_DIMENSIONS, then UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS for `from`, then `to`. Each check looks at both addresses before the next one runs.
 pub fn shipment(calendar: &Calendar, gaz: &Gazetteer, raw: &RawOrder) -> Result<AnyShipment, Reason> {
     let era = calendar.in_effect(raw.created_at)?;
     let (Some(from_p), Some(to_p)) = (gaz.province(&raw.from.province), gaz.province(&raw.to.province)) else {
@@ -52,8 +50,7 @@ fn districts(from: &str, to: &str) -> (DistrictId, DistrictId) {
     (DistrictId::new(0), DistrictId::new(if same { 0 } else { 1 }))
 }
 
-/// With a district: old format, must be a mapping row. Without: new format,
-/// must be a new address of the mapping.
+/// With a district: old format, must be a mapping row. Without: new format, must be a new address of the mapping.
 fn merged(gaz: &Gazetteer, province: ProvinceId, a: &RawAddress) -> Result<Merged, Reason> {
     match a.district() {
         Some(d) => a.ward().and_then(|w| gaz.old_address(province, d, w)).ok_or(Reason::UnknownWard),

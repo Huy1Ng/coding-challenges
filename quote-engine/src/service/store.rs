@@ -1,12 +1,7 @@
-//! The run's record of every order, in SQLite: the dedupe key, and the ask and
-//! the quote as JSON text, for replays and short-term audit.
-//!
-//! One row per order. A repeat is not a new order: the service replays the
-//! first quote and stores nothing. The table is shaped by what the service must
-//! look back up (the key, the first quote), not by the domain: the rest stays
-//! JSON, queried with SQLite's JSON functions (`quote ->> '$.pickup_date'`). It
-//! holds structural integrity only (keys, NOT NULL, UNIQUE); what a valid line
-//! looks like is the application's promise, not re-checked here.
+/*! The run's record of every order, in SQLite: the dedupe key, and the ask and the quote as JSON text, for replays and short-term audit.
+
+One row per order. A repeat is not a new order: the service replays the first quote and stores nothing. The table is shaped by what the service must look back up (the key, the first quote), not by the domain: the rest stays JSON, queried with SQLite's JSON functions (`quote ->> '$.pickup_date'`). It holds structural integrity only (keys, NOT NULL, UNIQUE); what a valid line looks like is the application's promise, not re-checked here.
+*/
 
 use std::path::Path;
 
@@ -33,17 +28,14 @@ impl Store {
         Store::init(Connection::open_in_memory()?, None)
     }
 
-    /// A file in the system temp folder, deleted when the store is dropped. The
-    /// default: as private to the run as `in_memory`, but the data sits in the
-    /// page cache instead of the heap.
+    /// A file in the system temp folder, deleted when the store is dropped. The default: as private to the run as `in_memory`, but the data sits in the page cache instead of the heap.
     pub fn temp() -> std::io::Result<Store> {
         let file = tempfile::Builder::new().prefix("quote-engine-").suffix(".db").tempfile()?;
         let conn = Connection::open(file.path()).map_err(std::io::Error::other)?;
         Store::init(conn, Some(file)).map_err(std::io::Error::other)
     }
 
-    /// A new database file. An existing file is refused: a run starts from
-    /// empty state and never reads an earlier run.
+    /// A new database file. An existing file is refused: a run starts from empty state and never reads an earlier run.
     pub fn create(path: &Path) -> Result<Store> {
         let conn = Connection::open_with_flags(
             path,
@@ -56,8 +48,7 @@ impl Store {
         Store::init(conn, None)
     }
 
-    /// The store lives for one run, and a crashed run is rerun from line 1, so
-    /// it needs no journal and no fsync.
+    /// The store lives for one run, and a crashed run is rerun from line 1, so it needs no journal and no fsync.
     fn init(conn: Connection, temp: Option<tempfile::NamedTempFile>) -> Result<Store> {
         conn.execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;")?;
         conn.execute_batch(SCHEMA)?;

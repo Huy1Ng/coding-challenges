@@ -38,14 +38,10 @@ pub struct Hubs {
 }
 
 impl Hubs {
-    /// Hubs follow provinces: from the merger a motorbike order uses the hub of
-    /// its new province (`successor`), even when the order itself is older.
-    /// Truck hubs never change.
-    ///
-    /// Checks the spec's promise that a hub never gets smaller on a later day
-    /// (2.1), along the hubs that serve each province: whenever a board or the
-    /// merger changes what serves it, the room does not shrink. `Ledger::book`
-    /// relies on it to end.
+    /** Hubs follow provinces: from the merger a motorbike order uses the hub of its new province (`successor`), even when the order itself is older. Truck hubs never change.
+
+    Checks the spec's promise that a hub never gets smaller on a later day (2.1), along the hubs that serve each province: whenever a board or the merger changes what serves it, the room does not shrink. `Ledger::book` relies on it to end.
+    */
     pub(crate) fn new(
         boards: Timeline<HubRoom>,
         merger: Day,
@@ -89,8 +85,7 @@ impl Hubs {
         }
     }
 
-    /// Room of the hub that serves `origin` by `vehicle` on `day`. A hub that is
-    /// not on the board has no room.
+    /// Room of the hub that serves `origin` by `vehicle` on `day`. A hub that is not on the board has no room.
     fn room_for(&self, vehicle: Vehicle, origin: ProvinceId, day: Day) -> Grams {
         self.hub_on(vehicle, origin, day).and_then(|hub| self.room(hub, day)).unwrap_or(0)
     }
@@ -120,18 +115,14 @@ impl Hubs {
 #[derive(Clone, Copy, Debug)]
 pub struct Fits(Priced);
 
-/// Room taken per hub and day. Naive first-fit scan for now; the segment tree
-/// of DESIGN §9 replaces it behind the same `book`.
+/// Room taken per hub and day. Naive first-fit scan for now; the segment tree of DESIGN §9 replaces it behind the same `book`.
 #[derive(Default)]
 pub struct Ledger {
     taken: HashMap<(Hub, Day), Grams>,
 }
 
 impl Ledger {
-    /// Cannot fail. `Fits` proves the parcel fits its hub on the order day, and
-    /// `Hubs::new` proved the room never shrinks on later days, so some day
-    /// ahead has room. The only way to make a `Quote`, so every quote has taken
-    /// capacity.
+    /// Cannot fail. `Fits` proves the parcel fits its hub on the order day, and `Hubs::new` proved the room never shrinks on later days, so some day ahead has room. The only way to make a `Quote`, so every quote has taken capacity.
     pub fn book(&mut self, hubs: &Hubs, f: &Fits) -> Quote {
         let p = &f.0;
         let mut day = p.day;

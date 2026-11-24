@@ -50,9 +50,7 @@ impl RawAddress<'_> {
     }
 }
 
-/// A positive whole number (spec 2.7). `1500` and `1500.0` pass. `1.5`,
-/// `"1500"`, `true`, `null`, `0`, negatives and a missing key do not. A whole
-/// number too big for `u64` saturates, so it becomes TOO_HEAVY later.
+/// A positive whole number (spec 2.7). `1500` and `1500.0` pass. `1.5`, `"1500"`, `true`, `null`, `0`, negatives and a missing key do not. A whole number too big for `u64` saturates, so it becomes TOO_HEAVY later.
 pub fn positive_whole(v: Option<&Value>) -> Option<NonZeroU64> {
     let Value::Number(n) = v? else { return None };
     let whole = n.as_u64().or_else(|| {

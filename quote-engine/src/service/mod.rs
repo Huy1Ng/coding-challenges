@@ -1,9 +1,7 @@
-//! The application layer (spec 2.8, "Running as a Service"): between the edge
-//! and the core. It owns the run's state, the ledger and the store, and keeps
-//! their invariant:
-//!
-//! Each `order_id` has exactly one outcome, and capacity is taken if and only
-//! if that first outcome is a quote.
+/*! The application layer (spec 2.8, "Running as a Service"): between the edge and the core. It owns the run's state, the ledger and the store, and keeps their invariant:
+
+Each `order_id` has exactly one outcome, and capacity is taken if and only if that first outcome is a quote.
+*/
 
 pub mod store;
 
@@ -28,15 +26,12 @@ impl Engine {
         Ok(Engine { data: load::load(dir)?, ledger: Ledger::default(), store })
     }
 
-    /// One input line in, one output line appended to `out`.
-    ///
-    /// A seen `order_id` replays its first quote and is not stored again: the
-    /// body is not even checked, so a duplicate takes no capacity. A new id runs the checks, books a
-    /// quote, and is recorded.
-    ///
-    /// Errs when the line breaks a spec promise (valid JSON, right keys, a real
-    /// `created_at`) or the store fails. A bad weight or an unknown ward is a
-    /// rejected quote, not an error.
+    /** One input line in, one output line appended to `out`.
+
+    A seen `order_id` replays its first quote and is not stored again: the body is not even checked, so a duplicate takes no capacity. A new id runs the checks, books a quote, and is recorded.
+
+    Errs when the line breaks a spec promise (valid JSON, right keys, a real `created_at`) or the store fails. A bad weight or an unknown ward is a rejected quote, not an error.
+    */
     pub fn handle(&mut self, line: &str, out: &mut Vec<u8>) -> io::Result<()> {
         let raw: RawOrder = serde_json::from_str(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if let Some(first) = self.store.quote(&raw.order_id).map_err(io::Error::other)? {

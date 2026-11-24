@@ -1,5 +1,4 @@
-//! Time: days, dated boards, and what applies on an order date (spec 2.4, 2.5).
-//! No text: the wire format lives in `edge::text`.
+//! Time: days, dated boards, and what applies on an order date (spec 2.4, 2.5). No text: the wire format lives in `edge::text`.
 
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -12,11 +11,9 @@ use super::pricing::{Fees, FuelBoard, Parcel, Priced, Vehicle, price};
 
 // ---- Days
 
-/// A civil date: no time of day, no time zone. Made from a `Date` or by
-/// arithmetic; nothing here can ask what day it is today.
-///
-/// Stored as a Julian day number in an `i64`, so arithmetic cannot fail: a
-/// `Date` ends at year 9999, a `Day` does not. Only printing needs a `Date`.
+/* A civil date: no time of day, no time zone. Made from a `Date` or by arithmetic; nothing here can ask what day it is today.
+Stored as a Julian day number in an `i64`, so arithmetic cannot fail: a `Date` ends at year 9999, a `Day` does not. Only printing needs a `Date`.
+*/
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Day(i64);
 
@@ -86,8 +83,7 @@ impl RoadRules {
     }
 }
 
-/// Every dated rule change, each with its date from the data: fuel boards, the
-/// merger, the distance rule.
+/// Every dated rule change, each with its date from the data: fuel boards, the merger, the distance rule.
 pub struct Calendar {
     fuel: Timeline<FuelBoard>,
     merger: Day,
@@ -118,10 +114,10 @@ impl Calendar {
     }
 }
 
-/// One day and what applies on it. `L` is a label only.
-///
-/// The fields are private and only `Calendar::in_effect` builds an era, choosing
-/// `L` from the date. So an `Era<Legacy>` dated after the merger cannot exist.
+/** One day and what applies on it. `L` is a label only.
+
+The fields are private and only `Calendar::in_effect` builds an era, choosing `L` from the date. So an `Era<Legacy>` dated after the merger cannot exist.
+*/
 #[derive(Clone, Copy)]
 pub struct Era<L: Scheme> {
     day: Day,
@@ -156,9 +152,7 @@ impl<L: Scheme> Era<L> {
     }
 }
 
-/// How the vehicle is chosen. The field is private, so only `Era::route` can
-/// make one, and it picks the mode from the era. Code outside this file cannot
-/// write "by lane" for an order dated after the roads date.
+/// How the vehicle is chosen. The field is private, so only `Era::route` can make one, and it picks the mode from the era. Code outside this file cannot write "by lane" for an order dated after the roads date.
 #[derive(Clone, Copy, Debug)]
 pub struct Routing(Mode);
 

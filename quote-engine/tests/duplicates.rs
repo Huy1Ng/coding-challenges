@@ -1,5 +1,4 @@
-//! Spec 2.8 (AC-08): a repeated `order_id` replays its first line with
-//! `duplicate: true`, even if the rest differs, and takes no capacity.
+//! Spec 2.8 (AC-08): a repeated `order_id` replays its first line with `duplicate: true`, even if the rest differs, and takes no capacity.
 
 use std::path::Path;
 
@@ -35,8 +34,7 @@ fn a_duplicate_replays_the_first_line_and_takes_no_capacity() {
     expected["duplicate"] = json!(true);
     assert_eq!(again, expected);
 
-    // HCM motorbike hub has 60 kg on 06-28: "a" took 25, the replay took nothing,
-    // so the next 25 kg order still fits the same day.
+    // HCM motorbike hub has 60 kg on 06-28: "a" took 25, the replay took nothing, so the next 25 kg order still fits the same day.
     let b = send(&mut e, &order("b", json!(25000)));
     assert_eq!(b["pickup_date"], first["pickup_date"]);
 }

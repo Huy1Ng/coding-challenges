@@ -1,5 +1,4 @@
-//! `cargo test --test worked_examples`: every block of examples/worked-examples.json,
-//! each from empty hubs, compared line by line.
+//! `cargo test --test worked_examples`: every block of examples/worked-examples.json, each from empty hubs, compared line by line.
 
 use std::fs;
 use std::path::Path;
@@ -8,8 +7,7 @@ use quote_engine::service::{Engine, store::Store};
 use serde::Deserialize;
 use serde_json::Value;
 
-/// Blocks that need the real name normaliser (DESIGN §7). This test fails if one
-/// of them starts passing, so the list cannot go stale.
+/// Blocks that need the real name normaliser (DESIGN §7). This test fails if one of them starts passing, so the list cannot go stale.
 const PENDING: &[&str] = &["order-0002"];
 
 #[derive(Deserialize)]

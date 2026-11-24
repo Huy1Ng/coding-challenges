@@ -6,10 +6,7 @@ use super::Rejection;
 use super::calendar::{Day, Routing, Shipment};
 use super::geo::{Geo, Lane, ProvinceId, Scheme, lane};
 
-// Quantities are named, not wrapped: the spec has one currency and one unit per
-// quantity. Money stays in whole dong and saturates instead of overflowing:
-// only an absurd parcel gets near `u64::MAX`, and TOO_HEAVY rejects it right
-// after pricing, so a saturated amount is never printed.
+// Quantities are named, not wrapped: the spec has one currency and one unit per quantity. Money stays in whole dong and saturates instead of overflowing: only an absurd parcel gets near `u64::MAX`, and TOO_HEAVY rejects it right after pricing, so a saturated amount is never printed.
 pub type Grams = u64;
 pub type Dong = u64;
 pub type Percent = u32;
@@ -132,8 +129,7 @@ impl Dims {
 
 // ---- The steps
 
-/// The larger of actual and volume weight (l × w × h / 5, rounded up).
-/// Saturates instead of overflowing, so an absurd parcel is simply too heavy.
+/// The larger of actual and volume weight (l × w × h / 5, rounded up). Saturates instead of overflowing, so an absurd parcel is simply too heavy.
 pub fn chargeable(p: &Parcel) -> Grams {
     let weight = p.weight.get();
     let Some(Dims(dims)) = p.dims else { return weight };
@@ -157,8 +153,7 @@ pub fn surcharge(base: Dong, price: Dong, rule: &FuelRule, s: &SurchargeRule) ->
     u64::try_from(share).unwrap_or(u64::MAX)
 }
 
-/// An amount that went through rounding. The field is private and only `total`
-/// makes one, so code that takes a `Rounded<M>` cannot be handed an unrounded value.
+/// An amount that went through rounding. The field is private and only `total` makes one, so code that takes a `Rounded<M>` cannot be handed an unrounded value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rounded<M>(M);
 
@@ -191,8 +186,7 @@ pub struct Priced {
     pub(super) transit: u32, // days: lane transit plus extra days for distance
 }
 
-/// Pure: reads only `Fees` and `Geo`. Rejects with NO_ROUTE; TOO_HEAVY is the
-/// next step (`Hubs::fits`).
+/// Pure: reads only `Fees` and `Geo`. Rejects with NO_ROUTE; TOO_HEAVY is the next step (`Hubs::fits`).
 pub fn price<L: Scheme>(fees: &Fees, geo: &Geo, s: &Shipment<L>) -> Result<Priced, Rejection> {
     let (era, from, to) = (s.era(), s.from(), s.to());
     let lane = lane(geo, from, to);
