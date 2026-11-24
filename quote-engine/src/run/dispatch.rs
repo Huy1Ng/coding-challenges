@@ -6,10 +6,7 @@
 use std::collections::HashMap;
 
 use super::outcome::{Outcome, Reason};
-use crate::core::ledger::Ledger;
-use crate::core::price::Priced;
-use crate::core::quote::Quote;
-use crate::core::ref_data::RefData;
+use crate::core::dispatch::{Fits, Hubs, Ledger};
 
 #[derive(Default)]
 pub struct Dispatch {
@@ -26,12 +23,12 @@ impl Dispatch {
     /// A seen id replays its first outcome and `work` never runs: no parsing,
     /// no pricing, no capacity. A new id runs `work`, books a quote, and stores
     /// the outcome.
-    pub fn submit(&mut self, rd: &RefData, id: &str, work: impl FnOnce() -> Result<Priced, Reason>) -> Reply<'_> {
+    pub fn submit(&mut self, hubs: &Hubs, id: &str, work: impl FnOnce() -> Result<Fits, Reason>) -> Reply<'_> {
         if self.seen.contains_key(id) {
             return Reply::Replay(&self.seen[id]);
         }
         let outcome = match work() {
-            Ok(p) => Outcome::Quoted(Quote::new(&p, self.ledger.book(rd, &p))),
+            Ok(f) => Outcome::Quoted(self.ledger.book(hubs, &f)),
             Err(r) => Outcome::Rejected(r),
         };
         Reply::Fresh(self.seen.entry(id.to_owned()).or_insert(outcome))

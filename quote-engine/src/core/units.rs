@@ -3,6 +3,10 @@
 //! A unit says what a number counts, not that it is valid: `Grams(0)` is a fine
 //! amount of free room. Proofs such as "a positive weight" live in the types that
 //! need them (`Parcel`).
+//!
+//! Money saturates instead of overflowing. Only an absurd parcel gets near
+//! `u64::MAX` dong, and TOO_HEAVY rejects it right after pricing, so a
+//! saturated amount is never printed.
 
 use std::fmt;
 use std::ops::{Add, Mul};
@@ -36,7 +40,7 @@ impl Add for Km {
 impl Add for Dong {
     type Output = Dong;
     fn add(self, d: Dong) -> Dong {
-        Dong(self.0 + d.0)
+        Dong(self.0.saturating_add(d.0))
     }
 }
 
@@ -44,7 +48,7 @@ impl Add for Dong {
 impl Mul<u64> for Dong {
     type Output = Dong;
     fn mul(self, n: u64) -> Dong {
-        Dong(self.0 * n)
+        Dong(self.0.saturating_mul(n))
     }
 }
 
@@ -52,7 +56,8 @@ impl Mul<u64> for Dong {
 impl Mul<Percent> for Dong {
     type Output = Dong;
     fn mul(self, p: Percent) -> Dong {
-        Dong(self.0 * u64::from(p.0) / 100)
+        let share = u128::from(self.0) * u128::from(p.0) / 100;
+        Dong(u64::try_from(share).unwrap_or(u64::MAX))
     }
 }
 
@@ -71,7 +76,7 @@ impl<M: Copy> Rounded<M> {
 impl Dong {
     /// To the nearest multiple of `step`, half up. `step` must be positive.
     pub fn round_half_up(self, step: Dong) -> Rounded<Dong> {
-        Rounded(Dong((self.0 + step.0 / 2) / step.0 * step.0))
+        Rounded(Dong(self.0.saturating_add(step.0 / 2) / step.0 * step.0))
     }
 }
 

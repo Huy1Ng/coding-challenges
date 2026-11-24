@@ -22,8 +22,10 @@ struct Block {
 #[test]
 fn worked_examples() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let blocks: Vec<Block> =
-        serde_json::from_str(&fs::read_to_string(root.join("../coding-challenge-4/examples/worked-examples.json")).unwrap()).unwrap();
+    let blocks: Vec<Block> = serde_json::from_str(
+        &fs::read_to_string(root.join("../coding-challenge-4/examples/worked-examples.json")).unwrap(),
+    )
+    .unwrap();
 
     let mut wrong = Vec::new();
     let mut fixed = Vec::new();

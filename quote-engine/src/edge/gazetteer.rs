@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 
 use super::name::normalise;
-use crate::core::ref_data::ProvinceId;
-use crate::core::scheme::Merged;
+use crate::core::geo::{Merged, ProvinceId};
 
 /// Keys are normalised names. Nested maps let a lookup borrow `&str` keys.
 #[derive(Default)]

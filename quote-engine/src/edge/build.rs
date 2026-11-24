@@ -2,17 +2,16 @@
 
 use super::gazetteer::Gazetteer;
 use super::raw::{RawAddress, RawOrder, positive_whole};
-use crate::core::era::{AnyShipment, InEffect};
-use crate::core::parcel::{Dims, Parcel};
-use crate::core::ref_data::{ProvinceId, RefData};
-use crate::core::scheme::{DistrictId, Legacy, Merged};
+use crate::core::calendar::{AnyShipment, Calendar, InEffect};
+use crate::core::geo::{DistrictId, Legacy, Merged, ProvinceId};
+use crate::core::pricing::{Dims, Parcel};
 use crate::run::outcome::Reason;
 
 /// NO_PRICE_BOARD, UNKNOWN_PROVINCE, MISSING_DISTRICT, BAD_WEIGHT,
 /// BAD_DIMENSIONS, then UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS for `from`, then `to`.
 /// Each check looks at both addresses before the next one runs.
-pub fn shipment(rd: &RefData, gaz: &Gazetteer, raw: &RawOrder) -> Result<AnyShipment, Reason> {
-    let era = rd.in_effect(raw.created_at)?;
+pub fn shipment(calendar: &Calendar, gaz: &Gazetteer, raw: &RawOrder) -> Result<AnyShipment, Reason> {
+    let era = calendar.in_effect(raw.created_at)?;
     let (Some(from_p), Some(to_p)) = (gaz.province(&raw.from.province), gaz.province(&raw.to.province)) else {
         return Err(Reason::UnknownProvince);
     };

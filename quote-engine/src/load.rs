@@ -1,5 +1,5 @@
-//! The shell that reads the data folder once and compiles it into `RefData`
-//! (ids, for the core) and a `Gazetteer` (names, for the edge).
+//! The shell that reads the data folder once and compiles it into one part per
+//! core concern (ids only) and a `Gazetteer` (names, for the edge).
 //!
 //! A data folder that breaks the spec's promises stops the engine here, before
 //! the first order.
@@ -11,14 +11,10 @@ use std::{fmt, fs};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::core::day::{Day, Days, Timeline};
-use crate::core::lane::Lane;
-use crate::core::ref_data::{
-    Blocks, Capacity, Fees, Fuel, FuelBoard, FuelRule, Geo, HubRoom, LaneFee, ProvinceId, RefData, RegionId,
-    SurchargeRule, Vehicle,
-};
-use crate::core::route::{DistanceMatrix, RoadRules, Roads};
-use crate::core::scheme::{Merged, Scheme, WardId};
+use crate::core::calendar::{Calendar, Day, Days, RoadRules, Timeline};
+use crate::core::dispatch::{HubRoom, Hubs};
+use crate::core::geo::{Geo, Lane, Merged, ProvinceId, RegionId, Scheme, WardId};
+use crate::core::pricing::{Blocks, Fees, Fuel, FuelBoard, FuelRule, LaneFee, SurchargeRule, Vehicle};
 use crate::core::units::{Dong, Grams, Km, Percent};
 use crate::edge::gazetteer::Gazetteer;
 use crate::edge::name::normalise;
@@ -40,7 +36,17 @@ fn fail<T>(msg: impl Into<String>) -> Result<T> {
     Err(LoadError(msg.into()))
 }
 
-pub fn load(dir: &Path) -> Result<(RefData, Gazetteer)> {
+/// Everything in the data folder, compiled: one part per core concern, plus the
+/// edge's names. The core never sees this bundle, only its parts.
+pub struct DataFolder {
+    pub calendar: Calendar,
+    pub geo: Geo,
+    pub fees: Fees,
+    pub hubs: Hubs,
+    pub gazetteer: Gazetteer,
+}
+
+pub fn load(dir: &Path) -> Result<DataFolder> {
     let names: Vec<String> = json(dir, "provinces.json")?;
     let mut gaz = Gazetteer::default();
     for (i, name) in names.iter().enumerate() {
@@ -57,7 +63,7 @@ pub fn load(dir: &Path) -> Result<(RefData, Gazetteer)> {
     let fuel = fuel_boards(json(dir, "fuel-prices.json")?)?;
     let mapping = mapping(&read(dir, "mapping.csv")?, names.len(), &province)?;
     let capacity = capacity(json(dir, "capacity.json")?, names.len(), regions.len(), &province, &region)?;
-    let roads = roads(json(dir, "roads.json")?, names.len(), &province)?;
+    let roads = roads(json(dir, "roads.json")?, &province)?;
 
     if capacity.first_day() > fuel.first_day() {
         return fail("the first capacity board is later than the first fuel board");
@@ -66,8 +72,13 @@ pub fn load(dir: &Path) -> Result<(RefData, Gazetteer)> {
     let Mapping { merger, successor, old_wards, new_wards } = mapping;
     gaz.old_wards = old_wards;
     gaz.new_wards = new_wards;
-    let geo = Geo::new(region_of, successor);
-    Ok((RefData { fees, geo, fuel, capacity, merger, roads }, gaz))
+    Ok(DataFolder {
+        calendar: Calendar::new(fuel, merger, roads.from, roads.rules),
+        hubs: Hubs::new(capacity, merger, &successor, &region_of),
+        geo: Geo::new(region_of, &roads.edges),
+        fees,
+        gazetteer: gaz,
+    })
 }
 
 fn read(dir: &Path, file: &str) -> Result<String> {
@@ -79,7 +90,7 @@ fn json<T: DeserializeOwned>(dir: &Path, file: &str) -> Result<T> {
 }
 
 fn day(s: &str) -> Result<Day> {
-    Day::parse(s).ok_or_else(|| LoadError(format!("not a date: {s}")))
+    crate::edge::text::day(s).ok_or_else(|| LoadError(format!("not a date: {s}")))
 }
 
 fn kg(kg: u64) -> Result<Grams> {
@@ -91,7 +102,9 @@ fn regions(provinces: &[String], of: HashMap<String, String>) -> Result<(Vec<Reg
     let mut ids = HashMap::new();
     let mut region_of = Vec::with_capacity(provinces.len());
     for p in provinces {
-        let Some(r) = of.get(p) else { return fail(format!("regions.json: no region for {p}")) };
+        let Some(r) = of.get(p) else {
+            return fail(format!("regions.json: no region for {p}"));
+        };
         let next = RegionId::new(ids.len());
         region_of.push(*ids.entry(r.clone()).or_insert(next));
     }
@@ -125,7 +138,9 @@ struct FuelFile {
 
 fn fees(f: FeesFile) -> Result<Fees> {
     let lane = |l: Lane| -> Result<LaneFee> {
-        let Some(x) = f.lanes.get(l.as_str()) else { return fail(format!("fees.json: no lane {}", l.as_str())) };
+        let Some(x) = f.lanes.get(l.as_str()) else {
+            return fail(format!("fees.json: no lane {}", l.as_str()));
+        };
         Ok(LaneFee {
             first_block: Dong(x.first_block),
             per_extra_block: Dong(x.per_extra_block),
@@ -134,7 +149,9 @@ fn fees(f: FeesFile) -> Result<Fees> {
         })
     };
     let fuel = |v: &str| -> Result<FuelRule> {
-        let Some(x) = f.fuel.get(v) else { return fail(format!("fees.json: no fuel for {v}")) };
+        let Some(x) = f.fuel.get(v) else {
+            return fail(format!("fees.json: no fuel for {v}"));
+        };
         let fuel = match x.fuel.as_str() {
             "petrol" => Fuel::Petrol,
             "diesel" => Fuel::Diesel,
@@ -189,7 +206,7 @@ fn capacity(
     regions: usize,
     province: &impl Fn(&str) -> Result<ProvinceId>,
     region: &impl Fn(&str) -> Result<RegionId>,
-) -> Result<Capacity> {
+) -> Result<Timeline<HubRoom>> {
     let board = |b: CapacityFile| -> Result<(Day, HubRoom)> {
         let mut room = HubRoom { motorbike: vec![None; provinces], truck: vec![None; regions] };
         for (name, n) in b.motorbike_kg_per_day {
@@ -201,8 +218,7 @@ fn capacity(
         Ok((day(&b.effective_from)?, room))
     };
     let boards = boards.into_iter().map(board).collect::<Result<_>>()?;
-    let boards = Timeline::new(boards).ok_or_else(|| LoadError("capacity.json: no boards, or two on one day".into()))?;
-    Ok(Capacity::new(boards))
+    Timeline::new(boards).ok_or_else(|| LoadError("capacity.json: no boards, or two on one day".into()))
 }
 
 struct Mapping {
@@ -217,7 +233,9 @@ struct Mapping {
 fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<Mapping> {
     let mut lines = csv.lines().filter(|l| !l.trim().is_empty());
     let header: Vec<&str> = lines.next().unwrap_or_default().split(',').map(str::trim).collect();
-    let col = |name: &str| header.iter().position(|h| *h == name).ok_or_else(|| LoadError(format!("mapping.csv: no column {name}")));
+    let col = |name: &str| {
+        header.iter().position(|h| *h == name).ok_or_else(|| LoadError(format!("mapping.csv: no column {name}")))
+    };
     let [op, od, ow, np, nw, eff] = [
         col("old_province")?,
         col("old_district")?,
@@ -260,7 +278,9 @@ fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<Provi
             .insert(normalise(f[ow]).to_owned(), ward);
     }
 
-    let Some(merger) = merger else { return fail("mapping.csv: no rows, so no merger date") };
+    let Some(merger) = merger else {
+        return fail("mapping.csv: no rows, so no merger date");
+    };
     let mut succ: Vec<ProvinceId> = (0..provinces).map(ProvinceId::new).collect();
     for (old, new) in successor {
         succ[old.index()] = new;
@@ -283,8 +303,15 @@ struct RoadFile {
     km: u32,
 }
 
+/// roads.json splits in two: the date and rules go to `Calendar`, the roads to `Geo`.
+struct Roads {
+    from: Day,
+    rules: RoadRules,
+    edges: Vec<(ProvinceId, ProvinceId, Km)>,
+}
+
 /// No two roads join the same pair (spec 2.1).
-fn roads(f: RoadsFile, provinces: usize, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<Roads> {
+fn roads(f: RoadsFile, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<Roads> {
     let mut edges = Vec::with_capacity(f.roads.len());
     let mut pairs = std::collections::HashSet::new();
     for r in &f.roads {
@@ -297,5 +324,5 @@ fn roads(f: RoadsFile, provinces: usize, province: &impl Fn(&str) -> Result<Prov
     let Some(rules) = RoadRules::new(Km(f.motorbike_max_km), Km(f.extra_day_km)) else {
         return fail("roads.json: extra_day_km must be positive");
     };
-    Ok(Roads { from: day(&f.effective_from)?, rules, matrix: DistanceMatrix::build(provinces, &edges) })
+    Ok(Roads { from: day(&f.effective_from)?, rules, edges })
 }

@@ -28,7 +28,7 @@ The spec asks for correct quotes, the listed tests, under 60 s for 1M orders, an
 | --- | --- |
 | Parse, don't validate | every check is a constructor that returns a more precise type (section 8) |
 | Invalid states are unrepresentable | the type table in section 8; a wrong combination does not compile |
-| Functional core | the core does no IO, reads no clock and holds no mutable state; CI greps for `std::fs` and `std::time` |
+| Functional core | the core does no IO: every function completes from its arguments, without files, stdin, network or clock. Mutation inside the core is fine (`Ledger::book(&mut self)`). CI greps for `std::fs`, `std::io` and `std::time` |
 | One owner of state | `Dispatch` is the only mutable state; recording and booking happen in one method |
 | Deterministic speed | shown and explained, not tested: bounded work per order (O(log D) booking, O(1) distance), timed on the 1M file |
 | Deterministic memory | shown and explained, not tested: preallocated budget, no allocation per order in steady state, peak RSS on the 1M file |
@@ -40,7 +40,7 @@ The spec asks for correct quotes, the listed tests, under 60 s for 1M orders, an
 
 1. **Parse, don't validate.** Every check is a constructor that returns a more precise type or a `Reason`. Nothing downstream checks again.
 2. **Make invalid states unrepresentable.** Enums instead of flag and `Option` combinations. Private fields with smart constructors.
-3. **Functional core, edge at the boundary.** The core works only on resolved domain values: ids, grams, days. Names, JSON and numbers from input are handled at the edge.
+3. **Functional core, edge at the boundary.** "Functional" means no IO, not no `mut`: a core function depends only on its arguments, so it needs no external component to complete. The core works only on resolved domain values: ids, grams, days. Names, JSON and numbers from input are handled at the edge.
 4. **Everything dated comes from data.** Fuel boards, capacity boards, the merger date and the roads date all come from files.
 5. **Integers only.** Grams and dong are `u64`. Rounding happens only in the three places the spec names.
 6. **One owner of state.** Dedupe and the ledger are the only mutable state, and both live in `Dispatch`.
@@ -73,7 +73,7 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
                 │ InEffect      core call: NO_PRICE_BOARD        │   │ price: lane, route, vehicle,       │
                 │ locate        UNKNOWN_PROVINCE, MISSING_DISTRICT│─▶│        base, surcharge, total      │
                 │ measure       BAD_WEIGHT, BAD_DIMENSIONS       │   │        NO_ROUTE, TOO_HEAVY         │
-                │ resolve       UNKNOWN_WARD, UNKNOWN_NEW_ADDRESS│   │ = Priced     (RefData, read-only)  │
+                │ resolve       UNKNOWN_WARD, UNKNOWN_NEW_ADDRESS│   │ = Priced, Fits (read-only parts)  │
                 └────────────────────────────────────────────────┘   └─────────────────┬──────────────────┘
                                                                                        │
            ┌───────────────────────────────────────────────────────────────────────────┘
@@ -85,7 +85,7 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
                                        stdout, events.jsonl (optional)
 ```
 
-All nine rejections come from pure code. The core keeps the reasons that are **business rules** (NO_PRICE_BOARD, NO_ROUTE, TOO_HEAVY). The edge owns the reasons about **bad input**. The order of checks is orchestration: the edge calls `RefData::in_effect` first, then runs its own checks, then hands a `Shipment` to the core. `Dispatch` is the only stateful step, and it cannot reject anything.
+All nine rejections come from pure code. The core keeps the reasons that are **business rules** (NO_PRICE_BOARD, NO_ROUTE, TOO_HEAVY). The edge owns the reasons about **bad input**. The order of checks is orchestration: the edge calls `Calendar::in_effect` first, then runs its own checks, then hands a `Shipment` to the core. `Dispatch` is the only stateful step, and it cannot reject anything.
 
 Module layout (one binary crate):
 
@@ -93,18 +93,19 @@ Module layout (one binary crate):
 quote-engine/src/          (repo root: ../quote-engine)
   main.rs          shell: args, file reading, stdin/stdout loop, flush policy
   core/
-    day.rs         Day, civil date parse/format, Timeline<T>
-    ref_data.rs    RefData, Fees, Geo, FuelBoards, Capacity, Roads; load-time checks
-    era.rs         InEffect, Era<L>, Shipment<L>, AnyShipment
-    scheme.rs      Scheme trait, Legacy, Merged
-    lane.rs        lane()
-    route.rs       shortest_km (Dijkstra), DistanceMatrix, Routing
-    price.rs       chargeable, base_fee, surcharge, Total::round; price() composer, Priced
-    ledger.rs      Ledger: per-hub segment tree, hub_on, book (infallible), Booking
-    quote.rs       Quote = Priced + Booking
+    units.rs       Grams, Km, Dong (saturating), Percent, Rounded<M>
+    calendar.rs    time and what applies on a date (spec 2.4, 2.5): Day, Days, Timeline<T>,
+                   Calendar → in_effect, Era<L>, Routing, RoadRules, Shipment<L>, AnyShipment
+    geo.rs         where things are: ProvinceId, RegionId, Scheme/Legacy/Merged, Lane + lane(),
+                   Geo { regions, distances }, shortest_km (Dijkstra)
+    pricing.rs     spec 2.2: Fees and friends, FuelBoard, Vehicle, Parcel, chargeable, base_fee,
+                   surcharge, total, price() → Priced
+    dispatch.rs    spec 2.3: Hubs (capacity boards + hub per province), fits() → Fits (TOO_HEAVY),
+                   Ledger::book → Quote
   edge/
     raw.rs         RawOrder<'a> (serde), number parsing
     name.rs        the one normalise function (identity stub first)
+    text.rs        the date wire format: parse and print YYYY-MM-DD
     gazetteer.rs   name → id tables, mapping indexes A and B
     build.rs       RawOrder → AnyShipment (locate, measure, resolve)
   run/
@@ -114,44 +115,45 @@ quote-engine/src/          (repo root: ../quote-engine)
     event.rs       EventSink, JsonlSink, NullSink
 ```
 
-## 4. Reference data
+## 4. Reference data, one part per concern
 
-`RefData` is the core's compiled, read-only view of the data folder. It holds ids, grams, dong and days, never names. It is built once at startup and passed as `&RefData`.
+The data folder compiles into four parts, each owned by the core module that uses it. There is no bundle in the core: each composer takes the parts it needs. The shell keeps them together in `load::DataFolder`, with the edge's `Gazetteer`.
 
 ```rust
-pub struct RefData {
-    pub fees:     Fees,          // fees.json
-    pub geo:      Geo,           // regions.json, provinces.json, mapping.csv (ids only)
-    pub fuel:     FuelBoards,    // fuel-prices.json, Timeline<FuelBoard>
-    pub capacity: Capacity,      // capacity.json, Timeline per hub
-    pub merger:   Day,           // mapping.csv effective_from
-    pub roads:    Roads,         // roads.json
+pub struct Calendar {             // calendar.rs: every dated rule change, each with its date from the data
+    fuel: Timeline<FuelBoard>,    //   fuel-prices.json
+    merger: Day,                  //   mapping.csv effective_from
+    roads: Day,                   //   roads.json effective_from
+    road_rules: RoadRules,        //   motorbike_max_km, extra_day_km
 }
-
-pub struct Fees {
-    pub blocks:    Blocks,                     // first_block_g, extra_block_g
-    pub lanes:     EnumMap<Lane, LaneFee>,     // first_block, per_extra_block, vehicle, transit_days
-    pub fuel:      EnumMap<Vehicle, FuelRule>, // fuel type, reference_price
-    pub surcharge: SurchargeRule,              // percent_per_step, cap_percent
+pub struct Geo {                  // geo.rs: nothing here changes with the date
+    region_of: Vec<RegionId>,     //   regions.json, by ProvinceId
+    km: Vec<Option<Km>>,          //   roads.json: depot × depot, Dijkstra once per depot
 }
-
-pub struct Geo {
-    region_of: Box<[RegionId]>,    // by ProvinceId
-    successor: Box<[ProvinceId]>,  // old → new province, identity for survivors
+pub struct Fees {                 // pricing.rs: fees.json
+    pub blocks: Blocks, pub lanes: [LaneFee; 4], pub fuel: [FuelRule; 2], pub surcharge: SurchargeRule,
 }
-
-pub struct Roads {
-    pub from:   Day,               // effective_from
-    pub rules:  RoadRules,         // motorbike_max_km, extra_day_km (Copy)
-    pub matrix: DistanceMatrix,    // depot × depot → Option<Km>, Dijkstra once per depot
+pub struct Hubs {                 // dispatch.rs
+    boards: Timeline<HubRoom>,    //   capacity.json
+    merger: Day,
+    served: Vec<Served>,          //   per province: motorbike hub before / from the merger, truck hub
 }
-
-#[derive(Clone, Copy)] pub struct FuelBoard { pub petrol: u32, pub diesel: u32 }
 ```
 
-The edge keeps its own tables (`Gazetteer`: name → id, mapping indexes). They are not in `RefData`, because the core never needs names.
+| Composer | Takes |
+| --- | --- |
+| `calendar.in_effect(day)` | `Calendar` |
+| `price(&fees, &geo, &shipment)` | `Fees`, `Geo` |
+| `hubs.fits(priced)` | `Hubs` |
+| `ledger.book(&hubs, &fits)` | `Hubs` |
 
-Each core function takes the smallest part it needs (`&Fees`, `&Geo`, `&Roads`). Only the composer `price` (and `Ledger::book`) sees the whole `&RefData`. Tests build the small parts by hand.
+Two data files split by use:
+- `mapping.csv`: the date goes to `Calendar` (it picks the scheme); the successor map is compiled into `Hubs` (hubs follow provinces), its only user; ward names go to the `Gazetteer`.
+- `roads.json`: the date and rules go to `Calendar`, the roads to `Geo`.
+
+So both dated rule changes live in `Calendar` and are handled the same way, as spec 3.2 asks.
+
+The edge keeps its own tables (`Gazetteer`: name → id, mapping indexes). The core never needs names.
 
 ### Load-time checks
 
@@ -163,7 +165,7 @@ The spec's data promises are parsed once, so a bad data folder stops the engine 
 - one depot per new ward (no split ward); no two roads join the same pair
 - first capacity board is no later than the first fuel board
 
-## 5. Eras, schemes and shipments
+## 5. Calendar, schemes and shipments
 
 ### 5.1 Two address schemes
 
@@ -222,7 +224,7 @@ pub struct Era<L: Scheme> {
     scheme:  PhantomData<L>,     // a type label only, no data
 }
 
-impl RefData {
+impl Calendar {
     pub fn in_effect(&self, day: Day) -> Result<InEffect, Rejection>;   // NO_PRICE_BOARD
 }
 
@@ -244,7 +246,7 @@ pub enum AnyShipment { Legacy(Shipment<Legacy>), Merged(Shipment<Merged>) }
 Without this, the bug compiles:
 
 ```rust
-let rules = ref_data.rules_for(day_07_07);              // says "merged"
+let rules = calendar.rules_for(day_07_07);                  // says "merged"
 let s = Shipment::<Legacy> { from: bd, to: hcm, .. };   // built separately, old scheme
 price(&rules, &s);   // prices Bình Dương → Hồ Chí Minh as SAME_REGION on 07-07: wrong
 ```
@@ -252,7 +254,7 @@ price(&rules, &s);   // prices Bình Dương → Hồ Chí Minh as SAME_REGION o
 With it, the edge can only write:
 
 ```rust
-match ref_data.in_effect(day)? {
+match calendar.in_effect(day)? {
     InEffect::Legacy(era) => AnyShipment::Legacy(era.shipment(legacy(from)?, legacy(to)?, parcel)),
     InEffect::Merged(era) => AnyShipment::Merged(era.shipment(merged(from)?, merged(to)?, parcel)),
 }
@@ -263,7 +265,7 @@ match ref_data.in_effect(day)? {
 ### 5.4 Routing: only the era decides
 
 ```rust
-pub struct Routing(Mode);                // private field: cannot be built outside route.rs
+pub struct Routing(Mode);                // private field: cannot be built outside calendar.rs
 enum Mode { ByLane, ByRoad(Km) }
 
 impl Routing {
@@ -281,58 +283,60 @@ A plain `pub enum Routing { ByLane, ByRoad { km } }` would let any code write `R
 
 ### 5.5 Lifetimes
 
-Core types have **no lifetime parameters**. Everything they hold is owned and small (`Copy` ids, numbers, `FuelBoard`, `RoadRules`). The distance matrix and fee tables are passed as `&RefData` / `&Roads` arguments, not stored in values.
+Core types have **no lifetime parameters**. Everything they hold is owned and small (`Copy` ids, numbers, `FuelBoard`, `RoadRules`). The distance matrix and fee tables are passed as `&Geo` / `&Fees` / `&Hubs` arguments, not stored in values.
 
 Only the edge borrows: `RawOrder<'a>` points into the current input line, so strings are not copied. It lives for one loop iteration and is gone before the core runs, because the core receives ids, not strings.
 
 ## 6. Core
 
 ```rust
-fn lane<L: Scheme>(geo: &Geo, a: &L, b: &L) -> Lane {
-    if a.province() != b.province() {
-        return if geo.region(a.province()) == geo.region(b.province()) { Lane::SameRegion } else { Lane::CrossRegion };
-    }
-    if a.locality() == b.locality() { Lane::Local } else { Lane::SameProvince }
+// geo.rs
+pub fn lane<L: Scheme>(geo: &Geo, a: &L, b: &L) -> Lane;               // province, region, then locality
+
+// pricing.rs: each step its own function
+pub fn chargeable(p: &Parcel) -> Grams;                                 // max(weight, ceil(l*w*h / 5))
+pub fn base_fee(fee: &LaneFee, blocks: &Blocks, g: Grams) -> Dong;      // first + started extra blocks
+pub fn surcharge(base: Dong, price: Dong, rule: &FuelRule, s: &SurchargeRule) -> Dong;  // floor
+pub fn total(base: Dong, surcharge: Dong) -> Total;                     // Rounded<Dong>, half up to 1,000
+
+pub fn price<L: Scheme>(fees: &Fees, geo: &Geo, s: &Shipment<L>) -> Result<Priced, Rejection> {
+    let lane      = lane(geo, from, to);
+    let fee       = fees.lane(lane);
+    let routing   = era.route(geo, from, to)?;                          // NO_ROUTE
+    let vehicle   = routing.vehicle(fee.vehicle);
+    let g         = chargeable(s.parcel());
+    let base      = base_fee(fee, &fees.blocks, g);
+    let fuel      = fees.fuel(vehicle);
+    let surcharge = surcharge(base, era.fuel().price(fuel.fuel), fuel, &fees.surcharge);
+    Ok(Priced { lane, routing, vehicle, origin: from.province(), day: era.day(), chargeable: g,
+                base, surcharge, total: total(base, surcharge), transit: fee.transit + routing.extra_days() })
 }
 
-fn chargeable(p: &Parcel) -> Grams;                                     // max(weight, ceil(l*w*h / 5))
-fn base_fee(fee: &LaneFee, blocks: &Blocks, g: Grams) -> Base;          // first + started extra blocks
-fn surcharge(base: Base, price: u32, rule: &FuelRule, s: &SurchargeRule) -> Surcharge;  // floor
-impl Total { fn round(base: Base, s: Surcharge) -> Total; }             // half up to 1,000
-
-/// Pure: no state. Everything an order needs before it takes capacity.
-pub struct Priced {                     // private fields; only price() builds one
-    lane: Lane, routing: Routing, vehicle: Vehicle, origin_hub: HubOrigin, day: Day,
-    chargeable: Grams, base: Base, surcharge: Surcharge, total: Total, transit_days: u32,
+// dispatch.rs
+impl Hubs {
+    pub fn fits(&self, p: Priced) -> Result<Fits, Rejection>;           // TOO_HEAVY: hub room on the order day
 }
-
-pub fn price<L: Scheme>(rd: &RefData, s: &Shipment<L>) -> Result<Priced, Rejection> {
-    let lane      = lane(&rd.geo, &s.from, &s.to);
-    let routing   = s.era.route(&rd.roads, &s.from, &s.to)?;            // NO_ROUTE
-    let vehicle   = routing.vehicle(lane, &rd.fees, s.era.by_road);
-    let g         = chargeable(&s.parcel);
-    let base      = base_fee(rd.fees.lane(lane), &rd.fees.blocks, g);
-    let surcharge = surcharge(base, s.era.fuel.price(vehicle.fuel()), rd.fees.fuel(vehicle), &rd.fees.surcharge);
-    let total     = Total::round(base, surcharge);
-    let hub       = hub_on(rd, vehicle, &s.from, s.era.day);
-    if g > rd.capacity.at(hub, s.era.day) { return Err(Rejection::TooHeavy); }   // last check
-    Ok(Priced { lane, routing, vehicle, origin_hub: HubOrigin::of(&s.from), day: s.era.day,
-                chargeable: g, base, surcharge, total, transit_days: rd.fees.lane(lane).transit_days })
-}
-
+pub struct Fits(Priced);                                                // private: only fits() makes one
 impl Ledger {
-    /// Cannot fail: `Priced` proves g <= capacity on the order date, and capacity never decreases.
-    pub fn book(&mut self, rd: &RefData, p: &Priced) -> Booking;
-}
-
-impl Quote {
-    pub fn new(p: Priced, b: Booking, rd: &RefData) -> Quote;   // promised = pickup + transit + extra days
+    /// Cannot fail: `Fits` proves g <= room on the order day, and room never decreases.
+    pub fn book(&mut self, hubs: &Hubs, f: &Fits) -> Quote;              // promised = pickup + transit
 }
 ```
 
-Fuel is looked up with the order date (it lives in the era). TOO_HEAVY uses capacity on the order date and needs only `RefData`, so it is pure and sits in `price`, still the last check. The pickup search uses capacity on later days and runs in `book`.
+The run layer chains the steps in spec order:
 
-Because `price` is pure, the whole pipeline up to `Priced` holds no state. `Ledger::book` has no failure mode, so the stateful part of the program cannot reject anything.
+```rust
+let shipment = build::shipment(calendar, gazetteer, &raw)?;   // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
+let priced   = shipment.price(fees, geo)?;                // NO_ROUTE
+let fits     = hubs.fits(priced)?;                        // TOO_HEAVY
+ledger.book(hubs, &fits)                                  // Quote; cannot fail
+```
+
+Fuel is looked up with the order date (it lives in the era). TOO_HEAVY uses room on the order date and needs only `Hubs`, so it is pure and has its own step, the last check. The pickup search uses room on later days and runs in `book`.
+
+The money arithmetic runs before TOO_HEAVY, on a weight with no upper bound, so `Dong` saturates instead of overflowing. Only an absurd parcel gets there, and `fits` rejects it right after, so a saturated amount is never printed.
+
+Everything up to `Fits` is pure. `Ledger::book` has no failure mode, so the stateful part of the program cannot reject anything.
 
 ### Rejections are values, not errors
 
@@ -363,7 +367,7 @@ Three kinds of "not ok" are kept apart:
 | Step | Builds | Fails with |
 | --- | --- | --- |
 | serde | `RawOrder<'a>`; weight and dims kept as `&RawValue` | never (input JSON is valid by spec) |
-| `RefData::in_effect` (core) | `InEffect` | NO_PRICE_BOARD |
+| `Calendar::in_effect` (core) | `InEffect` | NO_PRICE_BOARD |
 | locate (both addresses per check) | `ProvinceId`s; before the merger also `DistrictId`s | UNKNOWN_PROVINCE, then MISSING_DISTRICT |
 | measure | `Parcel` | BAD_WEIGHT, then BAD_DIMENSIONS |
 | resolve (`from`, then `to`) | `Legacy` / `Merged` | UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS |
@@ -395,16 +399,17 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 
 | Where | Parser | Proves afterwards |
 | --- | --- | --- |
-| startup | `RefData::load` | data promises (section 4) |
+| startup | `load::load` | data promises (section 4) |
 | edge | serde → `RawOrder` | JSON shape |
-| core | `RefData::in_effect` → `InEffect` | a fuel board exists, and so a capacity board |
+| core | `Calendar::in_effect` → `InEffect` | a fuel board exists, and so a capacity board |
 | edge | province lookup → `ProvinceId` | province exists |
 | edge | locate → `Legacy` address | district present before the merger |
 | edge | `Grams::parse`, `Dims::parse` → `Parcel` | positive whole numbers, three dims or none |
 | edge | resolve → `Merged` | address is a mapping row |
 | core | `Era::route` → `Routing` | a route exists |
-| core | `price` → `Priced` | parcel fits the hub on the order date, so booking cannot fail |
-| state | `Ledger::book` → `Booking` | capacity was found and taken |
+| core | `price` → `Priced` | lane, route and money are worked out |
+| core | `Hubs::fits` → `Fits` | parcel fits the hub on the order date, so booking cannot fail |
+| state | `Ledger::book` → `Quote` | capacity was found and taken |
 
 ### Invalid states unrepresentable
 
@@ -419,8 +424,8 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | `distance_km` set but vehicle from lane | `Routing` built only by `Era::route` |
 | motorbike on diesel | no fuel field; `Vehicle::fuel()` |
 | unrounded total printed | `Total` only from `Total::round` |
-| quote without capacity taken | `Quote` only from `Priced` + `Booking`; `Booking` only from `Ledger::book` |
-| booking a parcel that never fits | `Priced` only from `price`, which rejects TOO_HEAVY |
+| quote without capacity taken | `Quote` only from `Ledger::book` |
+| booking a parcel that never fits | `book` takes `Fits`, only from `Hubs::fits`, which rejects TOO_HEAVY |
 | booked but not recorded, or recorded but not booked | both happen inside `Dispatch::submit`, the only path |
 | duplicate taking capacity | `submit` returns the stored outcome without running the work |
 | half-filled quote | `Outcome::{Quoted, Rejected}` |
@@ -428,17 +433,17 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 
 ### Gaps
 
-1. Some guarantees are runtime invariants: infallible booking (capacity never decreases, plus the TOO_HEAVY check in `price`) and successor hubs being on the board. They are parsed once in `RefData::load`, and the code relies on them with `expect("guaranteed by RefData::load")`.
+1. Some guarantees are runtime invariants: infallible booking (capacity never decreases, plus the TOO_HEAVY check in `Hubs::fits`) and successor hubs being on the board. They are parsed once at load, and the code relies on them with `expect("data promise: …")`.
 2. Order *within* a step is discipline: both addresses per input check, `from` before `to` in the mapping group. Covered by one test per adjacent reason pair.
-3. Ids from two `RefData` instances could be mixed. There is one per process, so ids are not branded.
+3. Ids from two loaded data folders could be mixed. There is one per process, so ids are not branded.
 4. Names are an identity stub until normalisation is designed.
 
 ## 9. Ledger
 
 ```
-hub_on(day) = motorbike ? (day >= merger ? successor(origin.province) : origin.province)
-            : region(origin.province)
-TOO_HEAVY   if g > capacity(hub_on(order day), order day)      checked in price(), pure
+hub_on(day) = motorbike ? served[origin].motorbike[day >= merger]     (successor compiled in at load)
+            : served[origin].truck                          (region of the origin)
+TOO_HEAVY   if g > capacity(hub_on(order day), order day)      checked in Hubs::fits(), pure
 pickup      = first day d >= order day with remaining(hub_on(d), d) >= g      in book()
 ```
 
@@ -466,7 +471,7 @@ pub struct Dispatch {            // the only mutable state in the program
 pub enum Reply<'a> { Fresh(&'a Outcome), Replay(&'a Outcome) }   // Replay prints duplicate: true
 
 impl Dispatch {
-    pub fn submit(&mut self, rd: &RefData, id: &str,
+    pub fn submit(&mut self, hubs: &Hubs, id: &str,
                   work: impl FnOnce() -> Result<Priced, Reason>) -> Reply<'_> {
         // id seen → Replay(stored); `work` never runs: no parsing, no pricing, no capacity
         // new id  → Ok(priced) → ledger.book → Outcome::Quoted
@@ -560,10 +565,10 @@ So locks on shared state are the wrong tool. Instead, the state gets a single ow
 ```
 reader ──(seq, batch of ~4K lines)──▶ worker pool ──(seq, Priced | Reason)──▶ reorder buffer ──▶ Dispatch ──▶ writer
          assigns seq                   parse, edge, in_effect,                releases batches    submit(id, || result)
-                                       route, price (pure, &RefData)          in seq order        (one owner, no locks)
+                                       route, price, fits (pure, & parts)     in seq order        (one owner, no locks)
 ```
 
-- `RefData` is shared read-only (`Arc` or a scoped borrow). Workers take no locks at all; channels are the only synchronisation.
+- The data parts are shared read-only (`Arc` or a scoped borrow). Workers take no locks at all; channels are the only synchronisation.
 - Workers price duplicates speculatively, and `Dispatch` ignores those results. That wastes about 5% of the work.
 - The reorder buffer makes output byte-identical for any thread count. Channel capacity bounds the number of batches in flight, so memory stays bounded.
 - Expected gain (Amdahl): the stateful part is about 100 ns per order (about 0.1 s per 1M) and the pure part dominates, so 8 cores give roughly 3 to 5 times, taking an estimated 1 to 2 s down to about 0.3 to 0.5 s.
@@ -586,7 +591,7 @@ Each step ends with green tests.
 
 | Step | Build | Verified by |
 | --- | --- | --- |
-| 1 | `Day`, `Timeline`, `RefData` from data files (exact-string interning) | unit tests, load-time checks |
+| 1 | `Day`, `Timeline`, data parts from data files (exact-string interning) | unit tests, load-time checks |
 | 2 | pricing functions | spec 2.2 tables, worked-example numbers |
 | 3 | `lane`, Dijkstra, `DistanceMatrix`, `Routing` | 110 km route, NO_ROUTE |
 | 4 | `Ledger` (naive scan, infallible `book`) and `hub_on` | 60 kg hub; Bình Dương → Hồ Chí Minh slip (0016/0017) |
@@ -636,7 +641,10 @@ First measurement, 1M load file: 1.6 s wall, 358 MB peak RSS (`/usr/bin/time -l`
 - `Base` and `Surcharge` merged into `Dong`. Operators only where the spec does arithmetic: `Dong * u64` (blocks), `Dong * Percent` (rounds down), `Day + Days`.
 - `Rounded<M>` with a private field, built only by `Dong::round_half_up(step)`; `type Total = Rounded<Dong>`. It is a wrapper, not a trait, because "rounded" is a fact about a value, and any type could implement a trait.
 - The volumetric divisor `5`, the fuel step `1,000` and the total step `1,000` are named constants: the spec fixes them and the data files do not hold them.
-- `Day` is hand-rolled (Hinnant's civil algorithms, about 40 lines) rather than `jiff`: the engine only needs parse, format, next and add.
+- `Day` wraps `time::Date` (4 bytes, `Copy`), built with `default-features = false`: no `std`, so no `now()` to call, and the spec's "nothing reads the system clock" holds by construction. Hand-rolled calendar math was dropped: the engine needs only parse, format, next and add, and a well-used crate is cheaper to trust than our own algorithm. `jiff` was rejected because its day arithmetic goes through spans; `time` gives Julian day numbers, which the segment tree can use as indexes. Known leniency: `time` accepts `+2025-06-30`; harmless, since the spec promises real `YYYY-MM-DD` dates.
+- No reference-data bundle in the core (section 4). Files follow the spec's sections: `calendar.rs` (time and dated rules), `geo.rs`, `pricing.rs`, `dispatch.rs`, `units.rs`.
+- TOO_HEAVY is its own step, `Hubs::fits` → `Fits`; `book` takes `Fits` and returns the `Quote` (no `Booking` type).
+- `Day` has no text. `YYYY-MM-DD` is a wire format, so parsing and printing live in `edge::text` (used by the edge, the loader and the writer). The core only compares, steps and adds. Core tests use `time::macros::date!`, which checks dates at compile time.
 
 ### Where the code differs from the draft
 
@@ -644,9 +652,9 @@ First measurement, 1M load file: 1.6 s wall, 358 MB peak RSS (`/usr/bin/time -l`
 | --- | --- | --- |
 | `Vehicle::fuel()` | `FuelRule.fuel`, from `fees.json` | the data file holds the fuel type per vehicle (principle 4) |
 | `Routing::vehicle(lane, fees, rules)` | `Mode::ByRoad { km, rules }`; `vehicle(by_lane)`, `extra_days()` | the rules travel with the mode, so callers cannot pass the wrong ones |
-| `DistrictId` from a table | numbered per order by the edge (equal names → equal ids) | districts are not in the data; a global table would be mutable state |
-| TOO_HEAVY after the fees | checked before the fee arithmetic, still returned last | only NO_ROUTE comes before it in the core, and the fees then work on a weight bounded by capacity, so they cannot overflow |
-| `Priced`, `Booking` private | `pub(super)` fields | the boundary that matters is "only `core` builds them"; `Era`, `Shipment`, `Routing`, `Quote`, `Rounded` stay fully private |
+| `DistrictId` from a table | numbered per order by the edge (equal names → equal ids) | districts are not in the data; a global table would grow with the input |
+| TOO_HEAVY inside `price` | its own step, `Hubs::fits`, after `price` | `price` needs no capacity; money saturates instead (section 6) |
+| `Priced` private | `pub(super)` fields | the boundary that matters is "only `core` builds them"; `Era`, `Shipment`, `Routing`, `Quote`, `Rounded` stay fully private |
 | `RefData::load` in core | `load.rs` shell | keeps file IO out of the core |
 
 ### Known gaps in this cut

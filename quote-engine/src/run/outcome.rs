@@ -4,7 +4,8 @@ use std::fmt::Display;
 use std::io::{self, Write};
 
 use crate::core::Rejection;
-use crate::core::quote::Quote;
+use crate::core::dispatch::Quote;
+use crate::edge::text::Ymd;
 
 /// All nine reasons, in spec check order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,8 +69,8 @@ pub fn write(out: &mut Vec<u8>, id: &str, outcome: &Outcome, duplicate: bool) ->
             q.surcharge(),
             q.total(),
             OrNull(q.distance()),
-            q.pickup(),
-            q.promised(),
+            Ymd(q.pickup()),
+            Ymd(q.promised()),
         ),
         Outcome::Rejected(r) => writeln!(
             out,

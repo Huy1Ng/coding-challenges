@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::core::day::Day;
+use crate::core::calendar::Day;
 
 #[derive(Deserialize)]
 pub struct RawOrder<'a> {
@@ -64,7 +64,7 @@ pub fn positive_whole(v: Option<&Value>) -> Option<NonZeroU64> {
 
 fn day<'de, D: Deserializer<'de>>(d: D) -> Result<Day, D::Error> {
     let s = <Cow<'de, str>>::deserialize(d)?;
-    Day::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("not a date: {s}")))
+    super::text::day(&s).ok_or_else(|| serde::de::Error::custom(format!("not a date: {s}")))
 }
 
 #[cfg(test)]
