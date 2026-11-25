@@ -4,27 +4,39 @@ use std::fmt::Display;
 use std::io::{self, Write};
 
 use super::text::Ymd;
+use crate::core::dispatch::Quote;
 use crate::core::outcome::Outcome;
+use crate::core::pricing::{Distance, Price};
+use crate::core::{Dong, Grams, Km};
 
 /// One JSON line, keys in the spec's order.
 pub fn write(out: &mut Vec<u8>, id: &str, outcome: &Outcome, duplicate: bool) -> io::Result<()> {
     out.extend_from_slice(b"{\"order_id\": ");
     serde_json::to_writer(&mut *out, id)?;
     match outcome {
-        Outcome::Quoted(q) => writeln!(
-            out,
-            ", \"status\": \"quoted\", \"lane\": \"{}\", \"chargeable_g\": {}, \"base\": {}, \"surcharge\": {}, \
+        Outcome::Quoted(q) => {
+            let Quote { lane, chargeable, price, distance, schedule } = *q;
+            let Price { base: Dong(base), surcharge: Dong(surcharge) } = price;
+            let (Grams(g), Dong(total)) = (chargeable.into(), price.total().into());
+            let km = match distance {
+                Distance::ByLane => None, // spec 2.7: null before the roads date
+                Distance::ByRoad(Km(km)) => Some(km),
+            };
+            writeln!(
+                out,
+                ", \"status\": \"quoted\", \"lane\": \"{}\", \"chargeable_g\": {}, \"base\": {}, \"surcharge\": {}, \
              \"total\": {}, \"distance_km\": {}, \"pickup_date\": \"{}\", \"promised_date\": \"{}\", \
              \"duplicate\": {duplicate}, \"reason\": null}}",
-            q.lane().as_str(),
-            q.chargeable(),
-            q.base(),
-            q.surcharge(),
-            q.total().get(),
-            OrNull(q.distance()),
-            Ymd(q.pickup()),
-            Ymd(q.promised()),
-        ),
+                lane.as_str(),
+                g,
+                base,
+                surcharge,
+                total,
+                OrNull(km),
+                Ymd(schedule.pickup),
+                Ymd(schedule.promised()),
+            )
+        }
         Outcome::Rejected(r) => writeln!(
             out,
             ", \"status\": \"rejected\", \"lane\": null, \"chargeable_g\": null, \"base\": null, \"surcharge\": null, \

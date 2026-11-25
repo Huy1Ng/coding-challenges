@@ -41,7 +41,7 @@ impl Engine {
             return output::replay(out, &first);
         }
         let outcome = match evaluate(&self.data, &raw) {
-            Ok(plan) => Outcome::Quoted(self.ledger.book(&self.data.hubs, plan)),
+            Ok(plan) => Outcome::Quoted(core::book(&mut self.ledger, &self.data.hubs, plan)),
             Err(reason) => Outcome::Rejected(reason),
         };
         let start = out.len();
@@ -62,6 +62,6 @@ impl Engine {
 /// Every check, in spec order. Pure: reads only the data folder.
 fn evaluate(data: &DataFolder, raw: &RawOrder) -> Result<Plan, Reason> {
     let DataFolder { calendar, geo, fees, hubs, gazetteer } = data;
-    let shipment = build::shipment(calendar, gazetteer, raw)?; // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
-    Ok(core::plan(fees, geo, hubs, shipment)?) // NO_ROUTE, TOO_HEAVY
+    let (terms, shipment) = build::shipment(calendar, gazetteer, geo, raw)?; // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
+    Ok(core::plan(&terms, fees, geo, hubs, shipment)?) // NO_ROUTE, TOO_HEAVY
 }

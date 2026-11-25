@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use super::calendar::{Day, Timeline};
 use super::geo::{Lane, ProvinceId, RegionId};
-use super::pricing::{Priced, Total};
-use super::{Dong, Grams, Km, Rejection, Vehicle};
+use super::pricing::{ChargeableGrams, Distance, Price, Priced};
+use super::{Grams, Rejection, Vehicle};
 
 /// A motorbike hub is a province, a truck hub is a region.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -85,7 +85,7 @@ impl Hubs {
 
     /// Room of the hub that serves `origin` by `vehicle` on `day`. A hub that is not on the board has no room.
     fn room_for(&self, vehicle: Vehicle, origin: ProvinceId, day: Day) -> Grams {
-        self.hub_on(vehicle, origin, day).and_then(|hub| self.room(hub, day)).unwrap_or(0)
+        self.hub_on(vehicle, origin, day).and_then(|hub| self.room(hub, day)).unwrap_or_default()
     }
 
     fn check_never_shrinks(&self) -> Result<(), String> {
@@ -104,8 +104,12 @@ impl Hubs {
     }
 
     /// TOO_HEAVY, the last check: heavier than the daily room of its hub on the order day.
-    pub fn fits(&self, p: Priced) -> Result<Plan, Rejection> {
-        if p.chargeable > self.room_for(p.vehicle, p.origin, p.day) { Err(Rejection::TooHeavy) } else { Ok(Plan(p)) }
+    pub(super) fn fits(&self, p: Priced) -> Result<Plan, Rejection> {
+        if Grams::from(p.chargeable) > self.room_for(p.vehicle, p.origin, p.day) {
+            Err(Rejection::TooHeavy)
+        } else {
+            Ok(Plan(p))
+        }
     }
 }
 
@@ -121,14 +125,16 @@ pub struct Ledger {
 
 impl Ledger {
     /// Cannot fail. `Plan` proves the parcel fits its hub on the order day, and `Hubs::new` proved the room never shrinks on later days, so some day ahead has room. The only way to make a `Quote`, so every quote has taken capacity.
-    pub fn book(&mut self, hubs: &Hubs, plan: Plan) -> Quote {
+    pub(super) fn book(&mut self, hubs: &Hubs, plan: Plan) -> Quote {
         let p = &plan.0;
+        let Grams(g) = p.chargeable.into();
         let mut day = p.day;
         loop {
             if let Some(hub) = hubs.hub_on(p.vehicle, p.origin, day) {
                 let taken = self.taken.entry((hub, day)).or_default();
-                if taken.saturating_add(p.chargeable) <= hubs.room_for(p.vehicle, p.origin, day) {
-                    *taken = taken.saturating_add(p.chargeable);
+                let after = Grams(taken.0.saturating_add(g));
+                if after <= hubs.room_for(p.vehicle, p.origin, day) {
+                    *taken = after;
                     return Quote::new(p, day);
                 }
             }
@@ -137,17 +143,27 @@ impl Ledger {
     }
 }
 
-/// The answer for a quoted order.
+/// The answer for a quoted order: plain data, the result of `core::book`. Building one by hand takes no capacity, so it cannot corrupt the ledger; the guarantees sit on `Plan` and `Ledger`.
 #[derive(Clone, Copy, Debug)]
 pub struct Quote {
-    lane: Lane,
-    chargeable: Grams,
-    base: Dong,
-    surcharge: Dong,
-    total: Total,
-    distance: Option<Km>,
-    pickup: Day,
-    promised: Day,
+    pub lane: Lane,
+    pub chargeable: ChargeableGrams,
+    pub price: Price,
+    pub distance: Distance,
+    pub schedule: Schedule,
+}
+
+/// When a quoted order moves. The promised day is derived, so it cannot disagree with its parts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Schedule {
+    pub pickup: Day,
+    pub transit: u32, // days: lane transit plus extra days for distance
+}
+
+impl Schedule {
+    pub fn promised(&self) -> Day {
+        self.pickup.plus(self.transit)
+    }
 }
 
 impl Quote {
@@ -155,37 +171,9 @@ impl Quote {
         Quote {
             lane: p.lane,
             chargeable: p.chargeable,
-            base: p.base,
-            surcharge: p.surcharge,
-            total: p.total,
-            distance: p.routing.km(),
-            pickup,
-            promised: pickup.plus(p.transit),
+            price: p.price,
+            distance: p.routing.distance(),
+            schedule: Schedule { pickup, transit: p.transit },
         }
-    }
-
-    pub fn lane(&self) -> Lane {
-        self.lane
-    }
-    pub fn chargeable(&self) -> Grams {
-        self.chargeable
-    }
-    pub fn base(&self) -> Dong {
-        self.base
-    }
-    pub fn surcharge(&self) -> Dong {
-        self.surcharge
-    }
-    pub fn total(&self) -> Total {
-        self.total
-    }
-    pub fn distance(&self) -> Option<Km> {
-        self.distance
-    }
-    pub fn pickup(&self) -> Day {
-        self.pickup
-    }
-    pub fn promised(&self) -> Day {
-        self.promised
     }
 }

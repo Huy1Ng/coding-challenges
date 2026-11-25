@@ -1,11 +1,9 @@
 //! Time: days, dated boards, and what applies on an order date (spec 2.4, 2.5). No text: the wire format lives in `edge::text`.
 
-use std::marker::PhantomData;
 use std::num::NonZeroU32;
 
 use time::Date;
 
-use super::geo::{Legacy, Merged, Scheme};
 use super::{Dong, Km, Rejection, Vehicle};
 
 // ---- Days
@@ -100,7 +98,7 @@ pub struct RoadRules {
 
 impl RoadRules {
     pub fn new(motorbike_max: Km, extra_day: Km) -> Option<Self> {
-        Some(RoadRules { motorbike_max, extra_day: NonZeroU32::new(extra_day)? })
+        Some(RoadRules { motorbike_max, extra_day: NonZeroU32::new(extra_day.0)? })
     }
 
     /// A motorbike up to `motorbike_max_km`, a truck beyond.
@@ -109,7 +107,7 @@ impl RoadRules {
     }
 
     /// One day per full `extra_day_km`.
-    pub fn extra_days(&self, km: Km) -> u32 {
+    pub fn extra_days(&self, Km(km): Km) -> u32 {
         km / self.extra_day // by a non-zero: cannot fail
     }
 }
@@ -122,10 +120,11 @@ pub struct Calendar {
     road_rules: RoadRules,
 }
 
-/// The rules in effect on one day. The variant is the scheme.
-pub enum InEffect {
-    Legacy(Era<Legacy>), // day < merger
-    Merged(Era<Merged>), // day >= merger
+/// Which address form an order date reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AddressForm {
+    Old, // before the merger: province and district
+    New, // from the merger: province and ward
 }
 
 impl Calendar {
@@ -133,35 +132,27 @@ impl Calendar {
         Calendar { fuel, merger, roads, road_rules }
     }
 
-    /// The only way to obtain an `Era`, so its scheme always matches its date.
-    pub fn in_effect(&self, day: Day) -> Result<InEffect, Rejection> {
+    /// The only way to obtain `Terms`. NO_PRICE_BOARD when no fuel board is in force yet.
+    pub fn terms(&self, day: Day) -> Result<Terms, Rejection> {
         let fuel = *self.fuel.at(day).ok_or(Rejection::NoPriceBoard)?;
         let by_road = (day >= self.roads).then_some(self.road_rules);
-        Ok(if day < self.merger {
-            InEffect::Legacy(Era::new(day, fuel, by_road))
-        } else {
-            InEffect::Merged(Era::new(day, fuel, by_road))
-        })
+        Ok(Terms { day, fuel, by_road })
+    }
+
+    pub fn address_form(&self, day: Day) -> AddressForm {
+        if day < self.merger { AddressForm::Old } else { AddressForm::New }
     }
 }
 
-/** One day and what applies on it. `L` is a label only.
-
-The fields are private and only `Calendar::in_effect` builds an era, choosing `L` from the date. So an `Era<Legacy>` dated after the merger cannot exist.
-*/
+/// The pricing rules in force on one order day. The fields are private and only `Calendar::terms` builds one.
 #[derive(Clone, Copy)]
-pub struct Era<L: Scheme> {
+pub struct Terms {
     day: Day,
     fuel: FuelBoard,
     by_road: Option<RoadRules>, // Some from the roads date
-    scheme: PhantomData<L>,
 }
 
-impl<L: Scheme> Era<L> {
-    fn new(day: Day, fuel: FuelBoard, by_road: Option<RoadRules>) -> Self {
-        Era { day, fuel, by_road, scheme: PhantomData }
-    }
-
+impl Terms {
     pub fn day(&self) -> Day {
         self.day
     }
