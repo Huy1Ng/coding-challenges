@@ -119,7 +119,8 @@ quote-engine/              (repo root: ../quote-engine)
       build.rs     RawOrder → (Terms, Shipment): chains the checks, dated → located → measured → resolved
       checks.rs    the input checks as a typestate; private states, so their order cannot change
       output.rs    the output line: write, replay (duplicate: true)
-    tests/         worked examples, duplicates
+    tests/         worked examples, duplicates, check order
+      spec/        vendored from the challenge: data/ and worked-examples.json
   quote-cli/       the binary `quote-engine`: args, stdin/stdout loop, flush policy
     src/main.rs
 ```
@@ -695,11 +696,13 @@ Each step ends with green tests.
 
 **Policy [decided]: types first, tests for what types cannot rule out.** The design is type-driven to keep the suite small. A test earns its place only for what the types and the flow cannot prevent: arithmetic and spec numbers, algorithms (shortest path, board lookup), parsing untrusted input, data that can still break a promise (`ceiling`, booking ends on a shrinking hub), and the flow end to end. Thin wrappers over a library are not tested (`calendar::next`, `Days::after` only call `time`).
 
+**Test data is vendored [decided].** The integration tests read `quote-service/tests/spec/` (the challenge's `data/` and `worked-examples.json`, copied), never a folder outside the crate. The worked examples' answers hold only for that data, so the two are refreshed together.
+
 **Plus one happy path [decided]**, as a tutorial for the next developer or agent: `process_prices_quotes_and_books_order_0001` in `quote-core/src/lib.rs`. It builds a two-province world with the real fees and fuel board and order-0001 from public constructors, the way `load` and the edge do, then runs `process`. One test, not one per stage: the stages are covered by it, by the arithmetic tests, and by the worked examples.
 
 | Test | Covers |
 | --- | --- |
-| worked examples runner | all 22 examples, diffed line by line |
+| worked examples runner | every block of the vendored `tests/spec/worked-examples.json`, diffed line by line |
 | AC-07 rule 1 | same pre-merger orders with the merger date moved far into the future: price fields identical |
 | AC-07 rule 2 | old vs new address in two fresh runs: identical apart from `order_id` |
 | hub fills up | 60 kg hub, three 25 kg orders |

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 fn engine() -> Engine {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    Engine::load(&root.join("../../coding-challenge-4/data"), Store::in_memory().unwrap()).unwrap()
+    Engine::load(&root.join("tests/spec/data"), Store::in_memory().unwrap()).unwrap()
 }
 
 fn order(id: &str, weight_g: Value) -> String {

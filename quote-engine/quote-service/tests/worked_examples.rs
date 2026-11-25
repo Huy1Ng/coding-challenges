@@ -1,4 +1,6 @@
-//! `cargo test --test worked_examples`: every block of examples/worked-examples.json, each from empty hubs, compared line by line.
+//! `cargo test -p quote-service --test worked_examples`: every block of `tests/spec/worked-examples.json`, each from empty hubs, compared line by line.
+//!
+//! The examples and the data folder they are worked against are vendored in `tests/spec/`, copied from the challenge (`coding-challenge-4/examples`, `coding-challenge-4/data`), so the crate's tests read nothing outside it. Refresh both together if the spec changes.
 
 use std::fs;
 use std::path::Path;
@@ -20,16 +22,13 @@ struct Block {
 #[test]
 fn worked_examples() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let blocks: Vec<Block> = serde_json::from_str(
-        &fs::read_to_string(root.join("../../coding-challenge-4/examples/worked-examples.json")).unwrap(),
-    )
-    .unwrap();
+    let blocks: Vec<Block> =
+        serde_json::from_str(&fs::read_to_string(root.join("tests/spec/worked-examples.json")).unwrap()).unwrap();
 
     let mut wrong = Vec::new();
     let mut fixed = Vec::new();
     for block in &blocks {
-        let mut engine =
-            Engine::load(&root.join("../../coding-challenge-4/data"), Store::in_memory().unwrap()).unwrap();
+        let mut engine = Engine::load(&root.join("tests/spec/data"), Store::in_memory().unwrap()).unwrap();
         let mut diffs = Vec::new();
         for (order, expected) in block.orders.iter().zip(&block.expected) {
             let mut out = Vec::new();

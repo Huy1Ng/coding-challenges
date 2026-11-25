@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 #[test]
 fn the_first_failing_check_is_the_reason() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let data = root.join("../../coding-challenge-4/data");
+    let data = root.join("tests/spec/data");
     let good = json!({"ward": "Bến Nghé", "district": "Quận 1", "province": "Hồ Chí Minh"});
     let order = |created_at: &str, from: Value, to: Value, parcel: Value| {
         let mut o = json!({"order_id": "x", "created_at": created_at, "from": from, "to": to});
