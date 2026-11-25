@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// Blocks that need the real name normaliser (DESIGN §7). This test fails if one of them starts passing, so the list cannot go stale.
-const PENDING: &[&str] = &["order-0002"];
+const PENDING: &[&str] = &[];
 
 #[derive(Deserialize)]
 struct Block {

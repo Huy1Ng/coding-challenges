@@ -1,4 +1,4 @@
-/*! The shell that reads the data folder once and compiles it into one part per core concern (ids only) and a `Gazetteer` (names, for the edge).
+/*! The shell that reads the data folder once and compiles it into one part per core concern (ids only) and a `Places` (names, for the edge).
 
 A data folder that breaks the spec's promises stops the engine here, before the first order.
 */
@@ -11,8 +11,8 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::edge::gazetteer::Gazetteer;
 use crate::edge::name::normalise;
+use crate::edge::places::Places;
 use quote_core::calendar::{Calendar, Fuel, FuelBoard, RoadRules, Timeline};
 use quote_core::dispatch::{HubRoom, Hubs};
 use quote_core::geo::{
@@ -46,18 +46,20 @@ pub struct DataFolder {
     pub fees: Fees,
     pub deliveries: Deliveries,
     pub hubs: Hubs,
-    pub gazetteer: Gazetteer,
+    pub places: Places,
 }
 
 pub fn load(dir: &Path) -> Result<DataFolder> {
     let names: Vec<String> = json(dir, "provinces.json")?;
-    let mut gaz = Gazetteer::default();
+    let mut places = Places::default();
     for (i, name) in names.iter().enumerate() {
-        if gaz.provinces.insert(normalise(name).to_owned(), ProvinceId::new(i)).is_some() {
+        if places.provinces.insert(normalise(name), ProvinceId::new(i)).is_some() {
             return fail(format!("provinces.json: {name} twice"));
         }
     }
-    let province = |name: &str| gaz.province(name).ok_or_else(|| LoadError(format!("unknown province {name}")));
+    let province = |name: &str| {
+        places.provinces.get(&normalise(name)).copied().ok_or_else(|| LoadError(format!("unknown province {name}")))
+    };
 
     let (region_of, regions) = regions(&names, json(dir, "regions.json")?)?;
     let region = |name: &str| regions.get(name).copied().ok_or_else(|| LoadError(format!("unknown region {name}")));
@@ -69,15 +71,15 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let roads = roads(json(dir, "roads.json")?, &province)?;
 
     let Mapping { merger, successor, old_wards, new_wards } = mapping;
-    gaz.old_wards = old_wards;
-    gaz.new_wards = new_wards;
+    places.old_wards = old_wards;
+    places.new_wards = new_wards;
     Ok(DataFolder {
         calendar: Calendar::new(fuel, merger, roads.from, roads.rules),
         hubs: Hubs::new(capacity, merger, &successor, &region_of),
         geo: Geo::new(region_of, &roads.edges),
         fees,
         deliveries,
-        gazetteer: gaz,
+        places,
     })
 }
 
@@ -278,16 +280,11 @@ fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<Provi
         let (old_p, new_p, date) = (province(op)?, province(np)?, day(eff)?);
         merger.get_or_insert(date);
         successor.entry(old_p).or_insert(new_p);
-        let ward = *new_wards.entry(new_p).or_default().entry(normalise(nw).to_owned()).or_insert_with(|| {
+        let ward = *new_wards.entry(new_p).or_default().entry(normalise(nw)).or_insert_with(|| {
             ward_count += 1;
             Merged::new(new_p, WardId::new(ward_count - 1), old_p)
         });
-        old_wards
-            .entry(old_p)
-            .or_default()
-            .entry(normalise(od).to_owned())
-            .or_default()
-            .insert(normalise(ow).to_owned(), ward);
+        old_wards.entry(old_p).or_default().entry(normalise(od)).or_default().insert(normalise(ow), ward);
     }
 
     let Some(merger) = merger else {

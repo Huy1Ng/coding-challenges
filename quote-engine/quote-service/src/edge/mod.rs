@@ -2,8 +2,8 @@
 
 pub mod build;
 mod checks;
-pub mod gazetteer;
 pub mod name;
 pub mod output;
+pub mod places;
 pub mod raw;
 pub mod text;

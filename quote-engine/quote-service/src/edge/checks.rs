@@ -8,8 +8,8 @@ use quote_core::geo::{DistrictId, Geo, Leg, Legacy, Merged, ProvinceId};
 use quote_core::outcome::Reason;
 use quote_core::pricing::{Dims, Parcel, Shipment};
 
-use super::gazetteer::Gazetteer;
-use super::name::normalise;
+use super::name::Scratch;
+use super::places::Places;
 use super::raw::{RawAddress, RawOrder, positive_whole};
 
 /// NO_PRICE_BOARD passed: a fuel board is in force on the order day.
@@ -45,9 +45,10 @@ pub fn dated<'r>(calendar: &Calendar, raw: &'r RawOrder<'r>) -> Result<Dated<'r>
 }
 
 /// UNKNOWN_PROVINCE, then MISSING_DISTRICT (only before the merger, where the ward is not used).
-pub fn located<'r>(gaz: &Gazetteer, d: Dated<'r>) -> Result<Located<'r>, Reason> {
+pub fn located<'r>(places: &Places, names: &mut Scratch, d: Dated<'r>) -> Result<Located<'r>, Reason> {
     let Dated { raw, terms, form } = d;
-    let (Some(from), Some(to)) = (gaz.province(&raw.from.province), gaz.province(&raw.to.province)) else {
+    let (Some(from), Some(to)) = (places.province(&raw.from.province, names), places.province(&raw.to.province, names))
+    else {
         return Err(Reason::UnknownProvince);
     };
     let ends = match form {
@@ -55,7 +56,7 @@ pub fn located<'r>(gaz: &Gazetteer, d: Dated<'r>) -> Result<Located<'r>, Reason>
             let (Some(from_d), Some(to_d)) = (raw.from.district(), raw.to.district()) else {
                 return Err(Reason::MissingDistrict);
             };
-            let (from_d, to_d) = districts(from_d, to_d);
+            let (from_d, to_d) = districts(names, from_d, to_d);
             Ends::Old { from: Legacy::new(from, from_d), to: Legacy::new(to, to_d) }
         }
         AddressForm::New => Ends::New { from, to },
@@ -78,13 +79,13 @@ pub fn measured(located: Located<'_>) -> Result<Measured<'_>, Reason> {
 }
 
 /// From the merger: UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS, `from` first, then `to`. Then the shipment.
-pub fn resolved(gaz: &Gazetteer, geo: &Geo, m: Measured<'_>) -> Result<(Terms, Shipment), Reason> {
+pub fn resolved(places: &Places, names: &mut Scratch, geo: &Geo, m: Measured<'_>) -> Result<(Terms, Shipment), Reason> {
     let Measured { located: Located { raw, terms, ends }, parcel } = m;
     let leg = match ends {
         Ends::Old { from, to } => Leg::new(geo, from, to),
         Ends::New { from, to } => {
-            let from = merged(gaz, from, &raw.from)?;
-            let to = merged(gaz, to, &raw.to)?;
+            let from = merged(places, names, from, &raw.from)?;
+            let to = merged(places, names, to, &raw.to)?;
             Leg::new(geo, from, to)
         }
     };
@@ -92,15 +93,15 @@ pub fn resolved(gaz: &Gazetteer, geo: &Geo, m: Measured<'_>) -> Result<(Terms, S
 }
 
 /// Equal names get equal ids; ids mean nothing outside this order.
-fn districts(from: &str, to: &str) -> (DistrictId, DistrictId) {
-    let same = normalise(from) == normalise(to);
+fn districts(names: &mut Scratch, from: &str, to: &str) -> (DistrictId, DistrictId) {
+    let same = names.same(from, to);
     (DistrictId::new(0), DistrictId::new(if same { 0 } else { 1 }))
 }
 
 /// With a district: old format, must be a mapping row. Without: new format, must be a new address of the mapping.
-fn merged(gaz: &Gazetteer, province: ProvinceId, a: &RawAddress) -> Result<Merged, Reason> {
+fn merged(places: &Places, names: &mut Scratch, province: ProvinceId, a: &RawAddress) -> Result<Merged, Reason> {
     match a.district() {
-        Some(d) => a.ward().and_then(|w| gaz.old_address(province, d, w)).ok_or(Reason::UnknownWard),
-        None => a.ward().and_then(|w| gaz.new_address(province, w)).ok_or(Reason::UnknownNewAddress),
+        Some(d) => a.ward().and_then(|w| places.old_address(province, d, w, names)).ok_or(Reason::UnknownWard),
+        None => a.ward().and_then(|w| places.new_address(province, w, names)).ok_or(Reason::UnknownNewAddress),
     }
 }

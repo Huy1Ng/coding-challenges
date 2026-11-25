@@ -113,9 +113,9 @@ quote-engine/              (repo root: ../quote-engine)
     load.rs        the shell that reads the data folder once
     edge/
       raw.rs       RawOrder<'a> (serde), number parsing
-      name.rs      the one normalise function (identity stub first)
+      name.rs      the one normalise function
       text.rs      the date wire format: parse and print YYYY-MM-DD
-      gazetteer.rs name → id tables, mapping indexes A and B
+      places.rs    name → id tables, mapping indexes A and B
       build.rs     RawOrder → (Terms, Shipment): chains the checks, dated → located → measured → resolved
       checks.rs    the input checks as a typestate; private states, so their order cannot change
       output.rs    the output line: write, replay (duplicate: true)
@@ -127,7 +127,7 @@ quote-engine/              (repo root: ../quote-engine)
 
 ## 4. Reference data, one part per concern
 
-The data folder compiles into four parts, each owned by the core module that uses it. There is no bundle in the core: each composer takes the parts it needs. The shell keeps them together in `load::DataFolder`, with the edge's `Gazetteer`.
+The data folder compiles into four parts, each owned by the core module that uses it. There is no bundle in the core: each composer takes the parts it needs. The shell keeps them together in `load::DataFolder`, with the edge's `Places`.
 
 ```rust
 pub struct Calendar {             // calendar.rs: every dated rule change, each with its date from the data
@@ -169,12 +169,12 @@ pub struct HubRoom { pub motorbike: PerProvince<Option<Grams>>, pub truck: PerRe
 | `core::book(&mut ledger, &hubs, quote)` | `Hubs` |
 
 Two data files split by use:
-- `mapping.csv`: the date goes to `Calendar` (it picks the address form); the successor map is compiled into `Hubs` (hubs follow provinces), its only user; ward names go to the `Gazetteer`.
+- `mapping.csv`: the date goes to `Calendar` (it picks the address form); the successor map is compiled into `Hubs` (hubs follow provinces), its only user; ward names go to the `Places`.
 - `roads.json`: the date and rules go to `Calendar`, the roads to `Geo`.
 
 So both dated rule changes live in `Calendar` and are handled the same way, as spec 3.2 asks.
 
-The edge keeps its own tables (`Gazetteer`: name → id, mapping indexes). The core never needs names.
+The edge keeps its own tables (`Places`: name → id, mapping indexes). The core never needs names.
 
 ### Data promises: built in, not checked **[decided]**
 
@@ -394,7 +394,7 @@ Derived values are methods, so they cannot disagree with their parts: `Price { b
 The run layer chains the steps in spec order:
 
 ```rust
-let (terms, shipment) = build::shipment(calendar, gazetteer, geo, &raw)?;  // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
+let (terms, shipment) = build::shipment(calendar, places, geo, &raw)?;  // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
 match core::process(&mut ledger, &terms, fees, deliveries, geo, hubs, shipment) {
     Ok(booking) => Ok(booking),
     Err(NotBooked::Rejected(r)) => Err(Reason::from(r)),                    // NO_ROUTE, TOO_HEAVY: an output line

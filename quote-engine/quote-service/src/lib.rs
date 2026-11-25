@@ -15,7 +15,7 @@ pub mod store;
 use std::io;
 use std::path::Path;
 
-use crate::edge::{build, output, raw::RawOrder};
+use crate::edge::{build, name::Scratch, output, raw::RawOrder};
 use crate::load::{DataFolder, LoadError};
 use quote_core::NotBooked;
 use quote_core::calendar::OutOfCalendar;
@@ -27,12 +27,13 @@ pub struct Engine {
     data: DataFolder,
     ledger: Ledger,
     store: Store,
+    names: Scratch,
 }
 
 impl Engine {
     /// Loads the data folder once. `store` must be empty: a run starts from nothing.
     pub fn load(dir: &Path, store: Store) -> Result<Self, LoadError> {
-        Ok(Engine { data: load::load(dir)?, ledger: Ledger::default(), store })
+        Ok(Engine { data: load::load(dir)?, ledger: Ledger::default(), store, names: Scratch::default() })
     }
 
     /** One input line in, one output line appended to `out`.
@@ -46,7 +47,7 @@ impl Engine {
         if let Some(first) = self.store.result(&raw.order_id).map_err(io::Error::other)? {
             return output::replay(out, &first);
         }
-        let outcome = evaluate(&self.data, &mut self.ledger, &raw)?;
+        let outcome = evaluate(&self.data, &mut self.ledger, &mut self.names, &raw)?;
         let start = out.len();
         output::write(out, &raw.order_id, outcome, false)?;
         let written = out
@@ -63,9 +64,14 @@ impl Engine {
 }
 
 /// Every check in spec order, then the booking. The edge's reasons and the core's come back as one `Reason`, an output line; running out of calendar is an `io::Error`, which stops the run.
-fn evaluate(data: &DataFolder, ledger: &mut Ledger, raw: &RawOrder) -> io::Result<Result<Booking, Reason>> {
-    let DataFolder { calendar, geo, fees, deliveries, hubs, gazetteer } = data;
-    let (terms, shipment) = match build::shipment(calendar, gazetteer, geo, raw) {
+fn evaluate(
+    data: &DataFolder,
+    ledger: &mut Ledger,
+    names: &mut Scratch,
+    raw: &RawOrder,
+) -> io::Result<Result<Booking, Reason>> {
+    let DataFolder { calendar, geo, fees, deliveries, hubs, places } = data;
+    let (terms, shipment) = match build::shipment(calendar, places, names, geo, raw) {
         Ok(built) => built,
         Err(reason) => return Ok(Err(reason)), // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
     };
