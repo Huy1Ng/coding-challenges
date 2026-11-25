@@ -7,8 +7,8 @@ pub mod geo;
 pub mod outcome;
 pub mod pricing;
 
-use calendar::Terms;
-use dispatch::{Hubs, Ledger, Plan, Quote};
+use calendar::{OutOfCalendar, Terms};
+use dispatch::{Booking, Hubs, Ledger, Quote};
 use geo::Geo;
 use pricing::{Fees, Shipment};
 
@@ -25,7 +25,7 @@ pub struct Dong(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct Km(pub u32);
 
-/// A span of whole days: transit, extra days for distance. A `Day` plus `Days` is a `Day`.
+/// A span of whole days: transit, extra days for distance. `Days::after(date)` adds it to a date.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct Days(pub u32);
 
@@ -46,12 +46,12 @@ pub enum Rejection {
     TooHeavy,
 }
 
-/// The pure half of a quote: every core check, in spec order (NO_ROUTE, then TOO_HEAVY). Consumes the shipment, so one shipment makes at most one `Plan`, which `book` consumes in turn.
-pub fn plan(terms: &Terms, fees: &Fees, geo: &Geo, hubs: &Hubs, s: Shipment) -> Result<Plan, Rejection> {
+/// From the order: every core check, in spec order (NO_ROUTE, then TOO_HEAVY). Pure and independent of bookings, so it can run in parallel. Consumes the shipment, so one shipment makes at most one `Quote`.
+pub fn quote(terms: &Terms, fees: &Fees, geo: &Geo, hubs: &Hubs, s: Shipment) -> Result<Quote, Rejection> {
     hubs.fits(pricing::price(terms, fees, geo, &s)?)
 }
 
-/// The stateful half: takes capacity on the first day the hub has room. Cannot fail; consumes the plan, so a plan books once.
-pub fn book(ledger: &mut Ledger, hubs: &Hubs, plan: Plan) -> Quote {
-    ledger.book(hubs, plan)
+/// From the capacity: takes room on the first day the hub has it, in arrival order. Rejects nothing; fails only with `OutOfCalendar`, a machine error. Consumes the quote, so a quote books once.
+pub fn book(ledger: &mut Ledger, hubs: &Hubs, quote: Quote) -> Result<Booking, OutOfCalendar> {
+    ledger.book(hubs, quote)
 }

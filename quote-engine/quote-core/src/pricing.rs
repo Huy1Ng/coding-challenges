@@ -2,7 +2,9 @@
 
 use std::num::NonZeroU64;
 
-use super::calendar::{Day, Fuel, RoadRules, Terms};
+use time::Date;
+
+use super::calendar::{Fuel, RoadRules, Terms};
 use super::geo::{Geo, Lane, Leg, ProvinceId};
 use super::{Days, Dong, Grams, Km, Percent, Rejection, Vehicle};
 
@@ -119,7 +121,7 @@ impl Dims {
 
 // ---- Shipments
 
-/// What is sent and how far: the leg and the parcel. Not `Clone`: `plan` consumes it.
+/// What is sent and how far: the leg and the parcel. Not `Clone`: `quote` consumes it.
 pub struct Shipment {
     leg: Leg,
     parcel: Parcel,
@@ -225,14 +227,14 @@ impl From<Total> for Dong {
     }
 }
 
-/// Everything an order needs before it takes capacity. Only `price` builds one. Not `Clone`, like `Plan`: one shipment, one priced, one plan.
+/// Everything worked out from the order, before TOO_HEAVY. Internal to the core: only `price` builds one, and `Hubs::fits` takes it apart, every field, into a `Quote`.
 #[derive(Debug)]
-pub struct Priced {
+pub(crate) struct Priced {
     pub(super) lane: Lane,
     pub(super) routing: Routing,
     pub(super) vehicle: Vehicle,
     pub(super) origin: ProvinceId, // the hub follows it
-    pub(super) day: Day,
+    pub(super) day: Date,
     pub(super) chargeable: ChargeableGrams,
     pub(super) price: Price,
     pub(super) transit: Days, // lane transit plus extra days for distance

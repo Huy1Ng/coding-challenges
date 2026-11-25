@@ -5,19 +5,17 @@ use std::fmt;
 use time::Date;
 use time::macros::format_description;
 
-use quote_core::calendar::Day;
-
 /// Parses `YYYY-MM-DD`, and only real dates.
-pub fn day(s: &str) -> Option<Day> {
-    Date::parse(s, format_description!("[year]-[month]-[day]")).ok().map(Day::from)
+pub fn day(s: &str) -> Option<Date> {
+    Date::parse(s, format_description!("[year]-[month]-[day]")).ok()
 }
 
-/// Prints a `Day` as `YYYY-MM-DD`. Fails past year 9999, which the format cannot hold.
-pub struct Ymd(pub Day);
+/// Prints a `Date` as `YYYY-MM-DD`.
+pub struct Ymd(pub Date);
 
 impl fmt::Display for Ymd {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let d = self.0.date().ok_or(fmt::Error)?;
+        let d = self.0;
         write!(f, "{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
     }
 }

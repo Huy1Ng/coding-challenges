@@ -4,18 +4,17 @@ use std::fmt::Display;
 use std::io::{self, Write};
 
 use super::text::Ymd;
-use quote_core::dispatch::Quote;
-use quote_core::outcome::Outcome;
+use quote_core::dispatch::Booking;
+use quote_core::outcome::Reason;
 use quote_core::pricing::{Distance, Price};
 use quote_core::{Dong, Grams, Km};
 
-/// One JSON line, keys in the spec's order.
-pub fn write(out: &mut Vec<u8>, id: &str, outcome: &Outcome, duplicate: bool) -> io::Result<()> {
+/// One JSON line, keys in the spec's order. A booking is what the spec calls a quote: `Ok` prints `"status": "quoted"`. The last stop for the outcome, so it is consumed.
+pub fn write(out: &mut Vec<u8>, id: &str, outcome: Result<Booking, Reason>, duplicate: bool) -> io::Result<()> {
     out.extend_from_slice(b"{\"order_id\": ");
     serde_json::to_writer(&mut *out, id)?;
     match outcome {
-        Outcome::Quoted(q) => {
-            let Quote { lane, chargeable, price, distance, schedule } = *q;
+        Ok(Booking { lane, chargeable, price, distance, pickup, promised }) => {
             let Price { base: Dong(base), surcharge: Dong(surcharge) } = price;
             let (Grams(g), Dong(total)) = (chargeable.into(), price.total().into());
             let km = match distance {
@@ -33,11 +32,11 @@ pub fn write(out: &mut Vec<u8>, id: &str, outcome: &Outcome, duplicate: bool) ->
                 surcharge,
                 total,
                 OrNull(km),
-                Ymd(schedule.pickup),
-                Ymd(schedule.promised()),
+                Ymd(pickup),
+                Ymd(promised),
             )
         }
-        Outcome::Rejected(r) => writeln!(
+        Err(r) => writeln!(
             out,
             ", \"status\": \"rejected\", \"lane\": null, \"chargeable_g\": null, \"base\": null, \"surcharge\": null, \
              \"total\": null, \"distance_km\": null, \"pickup_date\": null, \"promised_date\": null, \

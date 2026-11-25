@@ -12,11 +12,12 @@ use serde::de::DeserializeOwned;
 
 use crate::edge::gazetteer::Gazetteer;
 use crate::edge::name::normalise;
-use quote_core::calendar::{Calendar, Day, Fuel, FuelBoard, RoadRules, Timeline};
+use quote_core::calendar::{Calendar, Fuel, FuelBoard, RoadRules, Timeline};
 use quote_core::dispatch::{HubRoom, Hubs};
 use quote_core::geo::{Geo, Lane, Merged, ProvinceId, RegionId, Scheme, WardId};
 use quote_core::pricing::{Blocks, Fees, FuelRule, LaneFee, SurchargeRule};
 use quote_core::{Days, Dong, Grams, Km, Vehicle};
+use time::Date;
 
 #[derive(Debug)]
 pub struct LoadError(String);
@@ -92,7 +93,7 @@ fn json<T: DeserializeOwned>(dir: &Path, file: &str) -> Result<T> {
     serde_json::from_str(&read(dir, file)?).map_err(|e| LoadError(format!("{file}: {e}")))
 }
 
-fn day(s: &str) -> Result<Day> {
+fn day(s: &str) -> Result<Date> {
     crate::edge::text::day(s).ok_or_else(|| LoadError(format!("not a date: {s}")))
 }
 
@@ -210,7 +211,7 @@ fn capacity(
     province: &impl Fn(&str) -> Result<ProvinceId>,
     region: &impl Fn(&str) -> Result<RegionId>,
 ) -> Result<Timeline<HubRoom>> {
-    let board = |b: CapacityFile| -> Result<(Day, HubRoom)> {
+    let board = |b: CapacityFile| -> Result<(Date, HubRoom)> {
         let mut room = HubRoom { motorbike: vec![None; provinces], truck: vec![None; regions] };
         for (name, n) in b.motorbike_kg_per_day {
             *slot(&mut room.motorbike, province(&name)?.index())? = Some(kg(n)?);
@@ -225,7 +226,7 @@ fn capacity(
 }
 
 struct Mapping {
-    merger: Day,
+    merger: Date,
     successor: Vec<ProvinceId>, // old → new province; identity for provinces with no rows
     old_wards: HashMap<ProvinceId, HashMap<String, HashMap<String, Merged>>>,
     new_wards: HashMap<ProvinceId, HashMap<String, Merged>>,
@@ -309,7 +310,7 @@ struct RoadFile {
 
 /// roads.json splits in two: the date and rules go to `Calendar`, the roads to `Geo`.
 struct Roads {
-    from: Day,
+    from: Date,
     rules: RoadRules,
     edges: Vec<(ProvinceId, ProvinceId, Km)>,
 }

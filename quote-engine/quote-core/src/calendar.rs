@@ -1,70 +1,63 @@
-//! Time: days, dated boards, and what applies on an order date (spec 2.4, 2.5). No text: the wire format lives in `edge::text`.
+//! Time: dates and spans, dated boards, and what applies on an order date (spec 2.4, 2.5). No text: the wire format lives in `edge::text`.
 
+use std::fmt;
 use std::num::NonZeroU32;
-use std::ops::Add;
 
-use time::Date;
+use time::{Date, Duration};
 
 use super::{Days, Dong, Km, Rejection, Vehicle};
 
-// ---- Days
+// ---- Days: dates are `time::Date`; a span of days is `Days`
 
-/* A civil date: no time of day, no time zone. Made from a `Date` or by arithmetic; nothing here can ask what day it is today.
-Stored as a Julian day number in an `i64`, so arithmetic cannot fail: a `Date` ends at year 9999, a `Day` does not. Only printing needs a `Date`.
-*/
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct Day(i64);
+/// A date past the end of the calendar (`time::Date` ends at year 9999). Not a rejection: no real order gets there, so the run stops and says so.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OutOfCalendar;
 
-impl From<Date> for Day {
-    fn from(d: Date) -> Day {
-        Day(i64::from(d.to_julian_day()))
+impl fmt::Display for OutOfCalendar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("date past the end of the calendar (year 9999)")
     }
 }
 
-impl Day {
-    /// Year, month and day, for whoever prints it. `None` past year 9999.
-    pub fn date(self) -> Option<Date> {
-        Date::from_julian_day(i32::try_from(self.0).ok()?).ok()
-    }
+impl std::error::Error for OutOfCalendar {}
 
-    pub fn next(self) -> Day {
-        self + Days(1)
+impl Days {
+    /// `day` plus this span.
+    pub fn after(self, day: Date) -> Result<Date, OutOfCalendar> {
+        day.checked_add(Duration::days(i64::from(self.0))).ok_or(OutOfCalendar)
     }
 }
 
-/// A date plus a span. `Day + Day` has no meaning, so there is no such impl. Saturates; an `i64` day cannot get there from `u32` spans.
-impl Add<Days> for Day {
-    type Output = Day;
-    fn add(self, Days(n): Days) -> Day {
-        Day(self.0.saturating_add(i64::from(n)))
-    }
+/// The day after `day`.
+pub fn next(day: Date) -> Result<Date, OutOfCalendar> {
+    day.next_day().ok_or(OutOfCalendar)
 }
 
 /// Boards keyed by start day. A board applies from its day until the next board.
 #[derive(Debug)]
 pub struct Timeline<T> {
-    boards: Vec<(Day, T)>, // non-empty, days strictly increasing
+    boards: Vec<(Date, T)>, // non-empty, days strictly increasing
 }
 
 impl<T> Timeline<T> {
     /// Sorts the boards; fails if there are none or two share a day.
-    pub fn new(mut boards: Vec<(Day, T)>) -> Option<Self> {
+    pub fn new(mut boards: Vec<(Date, T)>) -> Option<Self> {
         boards.sort_by_key(|(d, _)| *d);
         let increasing = boards.windows(2).all(|w| matches!(w, [(a, _), (b, _)] if a < b));
         (!boards.is_empty() && increasing).then_some(Timeline { boards })
     }
 
-    pub fn first_day(&self) -> Option<Day> {
+    pub fn first_day(&self) -> Option<Date> {
         self.boards.first().map(|(d, _)| *d)
     }
 
     /// The start day of every board, in order.
-    pub fn days(&self) -> impl Iterator<Item = Day> + '_ {
+    pub fn days(&self) -> impl Iterator<Item = Date> + '_ {
         self.boards.iter().map(|(d, _)| *d)
     }
 
     /// The latest board on or before `day`. The one lookup behind fuel and capacity.
-    pub fn at(&self, day: Day) -> Option<&T> {
+    pub fn at(&self, day: Date) -> Option<&T> {
         let after = self.boards.partition_point(|(d, _)| *d <= day);
         after.checked_sub(1).and_then(|i| self.boards.get(i)).map(|(_, t)| t)
     }
@@ -120,8 +113,8 @@ impl RoadRules {
 /// Every dated rule change, each with its date from the data: fuel boards, the merger, the distance rule.
 pub struct Calendar {
     fuel: Timeline<FuelBoard>,
-    merger: Day,
-    roads: Day,
+    merger: Date,
+    roads: Date,
     road_rules: RoadRules,
 }
 
@@ -133,18 +126,18 @@ pub enum AddressForm {
 }
 
 impl Calendar {
-    pub fn new(fuel: Timeline<FuelBoard>, merger: Day, roads: Day, road_rules: RoadRules) -> Self {
+    pub fn new(fuel: Timeline<FuelBoard>, merger: Date, roads: Date, road_rules: RoadRules) -> Self {
         Calendar { fuel, merger, roads, road_rules }
     }
 
     /// The only way to obtain `Terms`. NO_PRICE_BOARD when no fuel board is in force yet.
-    pub fn terms(&self, day: Day) -> Result<Terms, Rejection> {
+    pub fn terms(&self, day: Date) -> Result<Terms, Rejection> {
         let fuel = *self.fuel.at(day).ok_or(Rejection::NoPriceBoard)?;
         let by_road = (day >= self.roads).then_some(self.road_rules);
         Ok(Terms { day, fuel, by_road })
     }
 
-    pub fn address_form(&self, day: Day) -> AddressForm {
+    pub fn address_form(&self, day: Date) -> AddressForm {
         if day < self.merger { AddressForm::Old } else { AddressForm::New }
     }
 }
@@ -152,13 +145,13 @@ impl Calendar {
 /// The pricing rules in force on one order day. The fields are private and only `Calendar::terms` builds one.
 #[derive(Clone, Copy)]
 pub struct Terms {
-    day: Day,
+    day: Date,
     fuel: FuelBoard,
     by_road: Option<RoadRules>, // Some from the roads date
 }
 
 impl Terms {
-    pub fn day(&self) -> Day {
+    pub fn day(&self) -> Date {
         self.day
     }
 
@@ -179,21 +172,26 @@ mod tests {
 
     #[test]
     fn arithmetic_crosses_months_and_years() {
-        assert_eq!(Day::from(date!(2025 - 06 - 30)).next(), Day::from(date!(2025 - 07 - 01)));
-        assert_eq!(Day::from(date!(2025 - 12 - 31)).next(), Day::from(date!(2026 - 01 - 01)));
-        assert_eq!(Day::from(date!(2025 - 09 - 08)) + Days(6), Day::from(date!(2025 - 09 - 14)));
-        assert_eq!(Day::from(date!(2024 - 02 - 28)) + Days(1), Day::from(date!(2024 - 02 - 29)));
+        assert_eq!(next(date!(2025 - 06 - 30)), Ok(date!(2025 - 07 - 01)));
+        assert_eq!(next(date!(2025 - 12 - 31)), Ok(date!(2026 - 01 - 01)));
+        assert_eq!(Days(6).after(date!(2025 - 09 - 08)), Ok(date!(2025 - 09 - 14)));
+        assert_eq!(Days(1).after(date!(2024 - 02 - 28)), Ok(date!(2024 - 02 - 29)));
+    }
+
+    #[test]
+    fn past_the_calendar_is_an_error() {
+        assert_eq!(next(date!(9999 - 12 - 31)), Err(OutOfCalendar));
+        assert_eq!(Days(2).after(date!(9999 - 12 - 30)), Err(OutOfCalendar));
     }
 
     #[test]
     fn timeline_takes_latest_board_on_or_before() {
-        let d = |date: Date| Day::from(date);
-        let t = Timeline::new(vec![(d(date!(2025 - 07 - 03)), 'b'), (d(date!(2025 - 06 - 26)), 'a')]).unwrap();
-        assert_eq!(t.at(d(date!(2025 - 06 - 25))), None);
-        assert_eq!(t.at(d(date!(2025 - 06 - 26))), Some(&'a'));
-        assert_eq!(t.at(d(date!(2025 - 07 - 02))), Some(&'a'));
-        assert_eq!(t.at(d(date!(2025 - 07 - 03))), Some(&'b'));
+        let t = Timeline::new(vec![(date!(2025 - 07 - 03), 'b'), (date!(2025 - 06 - 26), 'a')]).unwrap();
+        assert_eq!(t.at(date!(2025 - 06 - 25)), None);
+        assert_eq!(t.at(date!(2025 - 06 - 26)), Some(&'a'));
+        assert_eq!(t.at(date!(2025 - 07 - 02)), Some(&'a'));
+        assert_eq!(t.at(date!(2025 - 07 - 03)), Some(&'b'));
         assert!(Timeline::<()>::new(vec![]).is_none());
-        assert!(Timeline::new(vec![(d(date!(2025 - 07 - 03)), 1), (d(date!(2025 - 07 - 03)), 2)]).is_none());
+        assert!(Timeline::new(vec![(date!(2025 - 07 - 03), 1), (date!(2025 - 07 - 03), 2)]).is_none());
     }
 }

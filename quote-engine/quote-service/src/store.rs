@@ -1,6 +1,6 @@
-/*! The run's record of every order, in SQLite: the dedupe key, and the ask and the quote as JSON text, for replays and short-term audit.
+/*! The run's record of every order, in SQLite: the dedupe key, and the ask and its result as JSON text, for replays and short-term audit.
 
-One row per order. A repeat is not a new order: the service replays the first quote and stores nothing. The table is shaped by what the service must look back up (the key, the first quote), not by the domain: the rest stays JSON, queried with SQLite's JSON functions (`quote ->> '$.pickup_date'`). It holds structural integrity only (keys, NOT NULL, UNIQUE); what a valid line looks like is the application's promise, not re-checked here.
+One row per order. A repeat is not a new order: the service replays the first result and stores nothing. The table is shaped by what the service must look back up (the key, the first result), not by the domain: the rest stays JSON, queried with SQLite's JSON functions (`result ->> '$.pickup_date'`). It holds structural integrity only (keys, NOT NULL, UNIQUE); what a valid line looks like is the application's promise, not re-checked here.
 */
 
 use std::path::Path;
@@ -11,7 +11,7 @@ const SCHEMA: &str = "
 CREATE TABLE orders (           -- rowid: arrival order (rows are never deleted)
     order_id TEXT NOT NULL UNIQUE,  -- the dedupe key
     ask      TEXT NOT NULL,         -- the order line, as received
-    quote    TEXT NOT NULL          -- the line printed first (quoted or rejected)
+    result   TEXT NOT NULL          -- the line printed first (quoted or rejected)
 );";
 
 /// Rows per transaction.
@@ -56,18 +56,18 @@ impl Store {
         Ok(Store { conn, pending: 0, _temp: temp })
     }
 
-    /// The quote printed the first time `order_id` was seen.
-    pub fn quote(&self, order_id: &str) -> Result<Option<String>> {
+    /// The line printed the first time `order_id` was seen.
+    pub fn result(&self, order_id: &str) -> Result<Option<String>> {
         self.conn
-            .prepare_cached("SELECT quote FROM orders WHERE order_id = ?1")?
+            .prepare_cached("SELECT result FROM orders WHERE order_id = ?1")?
             .query_row([order_id], |r| r.get(0))
             .optional()
     }
 
-    pub fn record(&mut self, order_id: &str, ask: &str, quote: &str) -> Result<()> {
+    pub fn record(&mut self, order_id: &str, ask: &str, result: &str) -> Result<()> {
         self.conn
-            .prepare_cached("INSERT INTO orders (order_id, ask, quote) VALUES (?1, ?2, ?3)")?
-            .execute(params![order_id, ask, quote])?;
+            .prepare_cached("INSERT INTO orders (order_id, ask, result) VALUES (?1, ?2, ?3)")?
+            .execute(params![order_id, ask, result])?;
         self.tick()
     }
 

@@ -6,14 +6,14 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use quote_core::calendar::Day;
+use time::Date;
 
 #[derive(Deserialize)]
 pub struct RawOrder<'a> {
     #[serde(borrow)]
     pub order_id: Cow<'a, str>,
     #[serde(deserialize_with = "day")]
-    pub created_at: Day, // spec 2.7: always a real date
+    pub created_at: Date, // spec 2.7: always a real date
     #[serde(borrow)]
     pub from: RawAddress<'a>,
     #[serde(borrow)]
@@ -60,7 +60,7 @@ pub fn positive_whole(v: Option<&Value>) -> Option<NonZeroU64> {
     NonZeroU64::new(whole)
 }
 
-fn day<'de, D: Deserializer<'de>>(d: D) -> Result<Day, D::Error> {
+fn day<'de, D: Deserializer<'de>>(d: D) -> Result<Date, D::Error> {
     let s = <Cow<'de, str>>::deserialize(d)?;
     super::text::day(&s).ok_or_else(|| serde::de::Error::custom(format!("not a date: {s}")))
 }

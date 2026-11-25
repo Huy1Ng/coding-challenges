@@ -1,7 +1,6 @@
-//! What an order gets: a quote or a rejection with its reason.
+//! Why an order is rejected. What an order gets is `Result<Booking, Reason>`: a rejection is a business answer in the `Err` slot, so `?` short-circuits the checks.
 
 use super::Rejection;
-use super::dispatch::Quote;
 
 /// All nine reasons, in spec check order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,10 +40,4 @@ impl From<Rejection> for Reason {
             Rejection::TooHeavy => Reason::TooHeavy,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Outcome {
-    Quoted(Quote),
-    Rejected(Reason),
 }
