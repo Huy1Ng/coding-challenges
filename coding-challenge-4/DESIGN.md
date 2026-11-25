@@ -276,7 +276,7 @@ pub enum Distance { ByLane, ByRoad(Km) } // what a quote went by; `distance_km` 
 impl Routing {
     pub fn distance(&self) -> Distance;
     pub fn vehicle(&self, by_lane: Vehicle) -> Vehicle;    // ByRoad: rules.vehicle(km)
-    pub fn extra_days(&self) -> u32;                       // ByRoad: rules.extra_days(km)
+    pub fn extra_days(&self) -> Days;                      // ByRoad: rules.extra_days(km)
 }
 
 pub fn route(terms: &Terms, geo: &Geo, leg: &Leg) -> Result<Routing, Rejection>;  // NO_ROUTE
@@ -345,7 +345,7 @@ pub struct Quote {               // plain data: the result of `book`
     pub schedule: Schedule,
 }
 pub struct Price    { pub base: Dong, pub surcharge: Dong }   // total(): half up to 1,000 → Total
-pub struct Schedule { pub pickup: Day, pub transit: u32 }      // promised(): pickup + transit
+pub struct Schedule { pub pickup: Day, pub transit: Days }     // promised(): pickup + transit
 pub struct Total(Dong);                                        // private: only Price::total makes one
 ```
 
@@ -681,7 +681,8 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 
 ### Units and money **[decided]**
 
-- Units are **plain newtypes with a public field**, no operators: `Grams(pub u64)`, `Dong(pub u64)`, `Km(pub u32)` (`core/mod.rs`). `Percent` stays `u32` (a ratio, not a unit) and days are plain `u32` (`day.plus(n)`).
+- Units are **plain newtypes with a public field**, no operators: `Grams(pub u64)`, `Dong(pub u64)`, `Km(pub u32)`, `Days(pub u32)` (`quote-core/src/lib.rs`). `Percent` stays `u32` (a ratio, not a unit).
+  - One operator, across types: `impl Add<Days> for Day` (a date plus a span is a date, like `Instant + Duration`). There is no `Day + Day`. It saturates, which an `i64` day cannot reach from `u32` spans.
   - The signature checks the unit: passing a `Dong` where `Grams` is expected does not compile. This reverses an earlier choice of type aliases, which are names, not checks.
   - The body mixes on purpose: it unpacks (`let Grams(g) = ..`, or `Dong(base): Dong` in the parameter list), works on the numbers with the same `saturating_*` calls as before, and repacks the result. Mixing units is visible where it happens.
   - No `Add`/`Mul` impls, so no saturation hidden in an operator, no `units.rs`, no macro. A generic `Quantity<U>` over `std::num::Saturating` and `derive_more` were considered; the first destructures badly, the second panics on overflow (`overflow-checks = true`) and adds a dependency to the core.
@@ -694,7 +695,7 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 - No reference-data bundle in the core (section 4). Files follow the spec's sections: `calendar.rs` (time and dated rules), `geo.rs`, `pricing.rs`, `dispatch.rs`.
 - Core modules form a chain, no cycles: `mod.rs` (shared vocabulary, `plan`, `book`) ← `geo` ← `calendar` ← `pricing` ← `dispatch` ← `outcome`. Dated things (`FuelBoard`, `RoadRules`) live in `calendar`; what pricing works on (`Parcel`, `Shipment`, `Routing`) lives in `pricing`; `Leg` lives in `geo`, next to the lane and distances it is made of.
 - TOO_HEAVY is its own step, `Hubs::fits` → `Plan`; `book` takes `Plan` and returns the `Quote` (no `Booking` type). Both sit behind `core::plan` and `core::book`.
-- `Day` has no text. `YYYY-MM-DD` is a wire format, so parsing and printing live in `edge::text` (used by the edge, the loader and the writer). The core only compares, steps and adds. Core tests use `time::macros::date!`, which checks dates at compile time.
+- `Day` has no text. `YYYY-MM-DD` is a wire format, so parsing and printing live in `edge::text` (used by the edge, the loader and the writer). The core only compares, steps (`next`) and adds `Days`. Core tests use `time::macros::date!`, which checks dates at compile time.
 
 ### Where the code differs from the draft
 

@@ -25,6 +25,10 @@ pub struct Dong(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct Km(pub u32);
 
+/// A span of whole days: transit, extra days for distance. A `Day` plus `Days` is a `Day`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Days(pub u32);
+
 /// A ratio, not a unit.
 pub type Percent = u32;
 

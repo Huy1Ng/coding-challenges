@@ -16,7 +16,7 @@ use quote_core::calendar::{Calendar, Day, Fuel, FuelBoard, RoadRules, Timeline};
 use quote_core::dispatch::{HubRoom, Hubs};
 use quote_core::geo::{Geo, Lane, Merged, ProvinceId, RegionId, Scheme, WardId};
 use quote_core::pricing::{Blocks, Fees, FuelRule, LaneFee, SurchargeRule};
-use quote_core::{Dong, Grams, Km, Vehicle};
+use quote_core::{Days, Dong, Grams, Km, Vehicle};
 
 #[derive(Debug)]
 pub struct LoadError(String);
@@ -148,7 +148,7 @@ fn fees(f: FeesFile) -> Result<Fees> {
             first_block: Dong(x.first_block),
             per_extra_block: Dong(x.per_extra_block),
             vehicle: vehicle(&x.vehicle)?,
-            transit: x.transit_days,
+            transit: Days(x.transit_days),
         })
     };
     let fuel = |v: &str| -> Result<FuelRule> {

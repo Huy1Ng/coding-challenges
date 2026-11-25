@@ -1,10 +1,11 @@
 //! Time: days, dated boards, and what applies on an order date (spec 2.4, 2.5). No text: the wire format lives in `edge::text`.
 
 use std::num::NonZeroU32;
+use std::ops::Add;
 
 use time::Date;
 
-use super::{Dong, Km, Rejection, Vehicle};
+use super::{Days, Dong, Km, Rejection, Vehicle};
 
 // ---- Days
 
@@ -27,11 +28,15 @@ impl Day {
     }
 
     pub fn next(self) -> Day {
-        self.plus(1)
+        self + Days(1)
     }
+}
 
-    pub fn plus(self, days: u32) -> Day {
-        Day(self.0.saturating_add(i64::from(days)))
+/// A date plus a span. `Day + Day` has no meaning, so there is no such impl. Saturates; an `i64` day cannot get there from `u32` spans.
+impl Add<Days> for Day {
+    type Output = Day;
+    fn add(self, Days(n): Days) -> Day {
+        Day(self.0.saturating_add(i64::from(n)))
     }
 }
 
@@ -107,8 +112,8 @@ impl RoadRules {
     }
 
     /// One day per full `extra_day_km`.
-    pub fn extra_days(&self, Km(km): Km) -> u32 {
-        km / self.extra_day // by a non-zero: cannot fail
+    pub fn extra_days(&self, Km(km): Km) -> Days {
+        Days(km / self.extra_day) // by a non-zero: cannot fail
     }
 }
 
@@ -176,8 +181,8 @@ mod tests {
     fn arithmetic_crosses_months_and_years() {
         assert_eq!(Day::from(date!(2025 - 06 - 30)).next(), Day::from(date!(2025 - 07 - 01)));
         assert_eq!(Day::from(date!(2025 - 12 - 31)).next(), Day::from(date!(2026 - 01 - 01)));
-        assert_eq!(Day::from(date!(2025 - 09 - 08)).plus(6), Day::from(date!(2025 - 09 - 14)));
-        assert_eq!(Day::from(date!(2024 - 02 - 28)).plus(1), Day::from(date!(2024 - 02 - 29)));
+        assert_eq!(Day::from(date!(2025 - 09 - 08)) + Days(6), Day::from(date!(2025 - 09 - 14)));
+        assert_eq!(Day::from(date!(2024 - 02 - 28)) + Days(1), Day::from(date!(2024 - 02 - 29)));
     }
 
     #[test]

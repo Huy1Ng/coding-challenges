@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 
 use super::calendar::{Day, Fuel, RoadRules, Terms};
 use super::geo::{Geo, Lane, Leg, ProvinceId};
-use super::{Dong, Grams, Km, Percent, Rejection, Vehicle};
+use super::{Days, Dong, Grams, Km, Percent, Rejection, Vehicle};
 
 // Money stays in whole dong and saturates instead of overflowing: only an absurd parcel gets near `u64::MAX`, and TOO_HEAVY rejects it right after pricing, so a saturated amount is never printed.
 
@@ -59,7 +59,7 @@ pub struct LaneFee {
     pub first_block: Dong,
     pub per_extra_block: Dong,
     pub vehicle: Vehicle,
-    pub transit: u32, // days
+    pub transit: Days,
 }
 
 pub struct FuelRule {
@@ -173,9 +173,9 @@ impl Routing {
         }
     }
 
-    pub fn extra_days(&self) -> u32 {
+    pub fn extra_days(&self) -> Days {
         match self.0 {
-            Mode::ByLane => 0,
+            Mode::ByLane => Days(0),
             Mode::ByRoad { km, rules } => rules.extra_days(km),
         }
     }
@@ -235,7 +235,7 @@ pub struct Priced {
     pub(super) day: Day,
     pub(super) chargeable: ChargeableGrams,
     pub(super) price: Price,
-    pub(super) transit: u32, // days: lane transit plus extra days for distance
+    pub(super) transit: Days, // lane transit plus extra days for distance
 }
 
 /// Pure: reads only the terms, `Fees` and `Geo`. Rejects with NO_ROUTE; TOO_HEAVY is the next step (`Hubs::fits`).
@@ -256,7 +256,7 @@ pub(super) fn price(terms: &Terms, fees: &Fees, geo: &Geo, s: &Shipment) -> Resu
         day: terms.day(),
         chargeable: g,
         price: Price { base, surcharge },
-        transit: fee.transit.saturating_add(routing.extra_days()),
+        transit: Days(fee.transit.0.saturating_add(routing.extra_days().0)),
     })
 }
 
@@ -269,7 +269,7 @@ mod tests {
     }
 
     fn fee(first: u64, extra: u64) -> LaneFee {
-        LaneFee { first_block: Dong(first), per_extra_block: Dong(extra), vehicle: Vehicle::Truck, transit: 2 }
+        LaneFee { first_block: Dong(first), per_extra_block: Dong(extra), vehicle: Vehicle::Truck, transit: Days(2) }
     }
 
     #[test]

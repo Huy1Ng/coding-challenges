@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use super::calendar::{Day, Timeline};
 use super::geo::{Lane, ProvinceId, RegionId};
 use super::pricing::{ChargeableGrams, Distance, Price, Priced};
-use super::{Grams, Rejection, Vehicle};
+use super::{Days, Grams, Rejection, Vehicle};
 
 /// A motorbike hub is a province, a truck hub is a region.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -157,12 +157,12 @@ pub struct Quote {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Schedule {
     pub pickup: Day,
-    pub transit: u32, // days: lane transit plus extra days for distance
+    pub transit: Days, // lane transit plus extra days for distance
 }
 
 impl Schedule {
     pub fn promised(&self) -> Day {
-        self.pickup.plus(self.transit)
+        self.pickup + self.transit
     }
 }
 
