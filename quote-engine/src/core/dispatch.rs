@@ -104,14 +104,14 @@ impl Hubs {
     }
 
     /// TOO_HEAVY, the last check: heavier than the daily room of its hub on the order day.
-    pub fn fits(&self, p: Priced) -> Result<Fits, Rejection> {
-        if p.chargeable > self.room_for(p.vehicle, p.origin, p.day) { Err(Rejection::TooHeavy) } else { Ok(Fits(p)) }
+    pub fn fits(&self, p: Priced) -> Result<Plan, Rejection> {
+        if p.chargeable > self.room_for(p.vehicle, p.origin, p.day) { Err(Rejection::TooHeavy) } else { Ok(Plan(p)) }
     }
 }
 
-/// A priced order that fits its hub on the order day. Only `Hubs::fits` makes one.
-#[derive(Clone, Copy, Debug)]
-pub struct Fits(Priced);
+/// A priced order that fits its hub on the order day, ready to book. Only `Hubs::fits` makes one. Not `Clone`: `book` consumes it, so one plan books at most once.
+#[derive(Debug)]
+pub struct Plan(Priced);
 
 /// Room taken per hub and day. Naive first-fit scan for now; the segment tree of DESIGN §9 replaces it behind the same `book`.
 #[derive(Default)]
@@ -120,9 +120,9 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Cannot fail. `Fits` proves the parcel fits its hub on the order day, and `Hubs::new` proved the room never shrinks on later days, so some day ahead has room. The only way to make a `Quote`, so every quote has taken capacity.
-    pub fn book(&mut self, hubs: &Hubs, f: &Fits) -> Quote {
-        let p = &f.0;
+    /// Cannot fail. `Plan` proves the parcel fits its hub on the order day, and `Hubs::new` proved the room never shrinks on later days, so some day ahead has room. The only way to make a `Quote`, so every quote has taken capacity.
+    pub fn book(&mut self, hubs: &Hubs, plan: Plan) -> Quote {
+        let p = &plan.0;
         let mut day = p.day;
         loop {
             if let Some(hub) = hubs.hub_on(p.vehicle, p.origin, day) {

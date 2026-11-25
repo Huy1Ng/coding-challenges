@@ -57,7 +57,7 @@ Section 8 maps each principle to the types that uphold it, and lists the gaps.
 A common belief is that strong typing costs verbosity, and that fast code costs readability. This design claims that in Rust, with a careful domain model, neither trade-off is large:
 
 - **No runtime cost.** Newtypes (`ProvinceId`, `Rounded`), enums (`Lane`, `Routing`), `PhantomData` labels and generics compile away. Types often make the code faster: dense integer ids instead of strings, small `Copy` values, and no repeated validation downstream.
-- **Readable.** Types are spec words (`Lane`, `Era`, `Routing`, `Shipment`, `Fits`), and the composer reads like spec section 2.2, one line per step.
+- **Readable.** Types are spec words (`Lane`, `Era`, `Routing`, `Shipment`, `Plan`), and the composer reads like spec section 2.2, one line per step.
 - **Not verbose.** Verbosity is the real cost of this style: newtype constructors and accessors, trait bounds, wrapper structs. Principle 8 keeps it in check. For example, the edge has no typestate struct per check; it is one function whose steps are ordered by data dependency, and the order inside a step is covered by tests.
 
 How it is shown: side-by-side snippets in the README (one function with raw strings and `Option`s next to the typed version), the size of the core in lines, and the 1M timing.
@@ -75,12 +75,12 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
                 │ InEffect      core call: NO_PRICE_BOARD        │   │ price: lane, route, vehicle,       │
                 │ locate        UNKNOWN_PROVINCE, MISSING_DISTRICT│─▶│        base, surcharge, total      │
                 │ measure       BAD_WEIGHT, BAD_DIMENSIONS       │   │        NO_ROUTE, TOO_HEAVY         │
-                │ resolve       UNKNOWN_WARD, UNKNOWN_NEW_ADDRESS│   │ = Priced, Fits (read-only parts)  │
+                │ resolve       UNKNOWN_WARD, UNKNOWN_NEW_ADDRESS│   │ = Priced, Plan (read-only parts)  │
                 └────────────────────────────────────────────────┘   └─────────────────┬──────────────────┘
                                                                                        │
            ┌───────────────────────────────────────────────────────────────────────────┘
            ▼
-         Engine: Ok(Fits) → Ledger::book (cannot fail) → Quoted;  Err(Reason) → Rejected
+         Engine: Ok(Plan) → Ledger::book (cannot fail) → Quoted;  Err(Reason) → Rejected
                    record outcome by id ─▶ Fresh(outcome)  duplicate: false
                                                    │
                                                    ▼
@@ -103,7 +103,7 @@ quote-engine/src/          (repo root: ../quote-engine)
     outcome.rs     Outcome, Reason (all nine), From<Rejection>
     pricing.rs     spec 2.2: Fees and friends, Parcel, Shipment<L>, AnyShipment, Routing + route,
                    chargeable, base_fee, surcharge, total, Rounded<M>, price() → Priced
-    dispatch.rs    spec 2.3: Hubs (capacity boards + hub per province), fits() → Fits (TOO_HEAVY),
+    dispatch.rs    spec 2.3: Hubs (capacity boards + hub per province), fits() → Plan (TOO_HEAVY),
                    Ledger::book → Quote
   edge/
     raw.rs         RawOrder<'a> (serde), number parsing
@@ -147,7 +147,8 @@ pub struct Hubs {                 // dispatch.rs
 | `calendar.in_effect(day)` | `Calendar` |
 | `price(&fees, &geo, &shipment)` | `Fees`, `Geo` |
 | `hubs.fits(priced)` | `Hubs` |
-| `ledger.book(&hubs, &fits)` | `Hubs` |
+| `core::plan(&fees, &geo, &hubs, shipment)` | `Fees`, `Geo`, `Hubs` |
+| `ledger.book(&hubs, plan)` | `Hubs` |
 
 Two data files split by use:
 - `mapping.csv`: the date goes to `Calendar` (it picks the scheme); the successor map is compiled into `Hubs` (hubs follow provinces), its only user; ward names go to the `Gazetteer`.
@@ -314,12 +315,12 @@ pub fn price<L: Scheme>(fees: &Fees, geo: &Geo, s: &Shipment<L>) -> Result<Price
 
 // dispatch.rs
 impl Hubs {
-    pub fn fits(&self, p: Priced) -> Result<Fits, Rejection>;           // TOO_HEAVY: hub room on the order day
+    pub fn fits(&self, p: Priced) -> Result<Plan, Rejection>;           // TOO_HEAVY: hub room on the order day
 }
-pub struct Fits(Priced);                                                // private: only fits() makes one
+pub struct Plan(Priced);                                                // private: only fits() makes one
 impl Ledger {
-    /// Cannot fail: `Fits` proves g <= room on the order day, and room never decreases.
-    pub fn book(&mut self, hubs: &Hubs, f: &Fits) -> Quote;              // promised = pickup + transit
+    /// Cannot fail: `Plan` proves g <= room on the order day, and room never decreases.
+    pub fn book(&mut self, hubs: &Hubs, plan: Plan) -> Quote;             // consumes the plan; promised = pickup + transit
 }
 ```
 
@@ -327,16 +328,15 @@ The run layer chains the steps in spec order:
 
 ```rust
 let shipment = build::shipment(calendar, gazetteer, &raw)?;   // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
-let priced   = shipment.price(fees, geo)?;                // NO_ROUTE
-let fits     = hubs.fits(priced)?;                        // TOO_HEAVY
-ledger.book(hubs, &fits)                                  // Quote; cannot fail
+let plan     = core::plan(fees, geo, hubs, shipment)?;   // NO_ROUTE, TOO_HEAVY; consumes the shipment
+ledger.book(hubs, plan)                                   // Quote; consumes the plan; cannot fail
 ```
 
 Fuel is looked up with the order date (it lives in the era). TOO_HEAVY uses room on the order date and needs only `Hubs`, so it is pure and has its own step, the last check. The pickup search uses room on later days and runs in `book`.
 
 The money arithmetic runs before TOO_HEAVY, on a weight with no upper bound, so `Dong` saturates instead of overflowing. Only an absurd parcel gets there, and `fits` rejects it right after, so a saturated amount is never printed.
 
-Everything up to `Fits` is pure. `Ledger::book` has no failure mode, so the stateful part of the program cannot reject anything.
+Everything up to `Plan` is pure. `Ledger::book` has no failure mode, so the stateful part of the program cannot reject anything.
 
 ### Rejections are values, not errors
 
@@ -408,7 +408,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | edge | resolve → `Merged` | address is a mapping row |
 | core | `route` → `Routing` | a route exists |
 | core | `price` → `Priced` | lane, route and money are worked out |
-| core | `Hubs::fits` → `Fits` | parcel fits the hub on the order date, so booking cannot fail |
+| core | `Hubs::fits` → `Plan` | parcel fits the hub on the order date, so booking cannot fail |
 | state | `Ledger::book` → `Quote` | capacity was found and taken |
 
 ### Invalid states unrepresentable
@@ -425,7 +425,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | motorbike on diesel | no fuel field; `Vehicle::fuel()` |
 | unrounded total printed | `Total` only from `Total::round` |
 | quote without capacity taken | `Quote` only from `Ledger::book` |
-| booking a parcel that never fits | `book` takes `Fits`, only from `Hubs::fits`, which rejects TOO_HEAVY |
+| booking a parcel that never fits | `book` takes `Plan`, only from `Hubs::fits`, which rejects TOO_HEAVY |
 | booked but not recorded, or recorded but not booked | both happen inside `Engine::handle`, the only path |
 | duplicate taking capacity | `submit` returns the stored outcome without running the work |
 | half-filled quote | `Outcome::{Quoted, Rejected}` |
@@ -463,7 +463,7 @@ Dedupe is a business rule (AC-08), but its store is IO, so it lives in the appli
 ```
 line → serde (order_id) → store.first_line(id)? ──hit──▶ record_duplicate, replay(first line)  duplicate: true
                                                └─miss─▶ evaluate (edge checks, price, fits; pure)
-                                                        → ledger.book (if Fits) → write line → store.record
+                                                        → ledger.book (if Plan) → write line → store.record
 ```
 
 - Dedupe runs after the JSON parse (it needs `order_id`) and before the edge checks: a duplicate replays its first line even if its body is now invalid or different, and takes no capacity.
@@ -651,12 +651,12 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 - Quantities are **named, not wrapped**: `type Grams = u64`, `type Dong = u64`, `type Percent = u32` (pricing.rs), `type Km = u32` (geo.rs); days are plain `u32` (`day.plus(n)`). The spec has one currency and one unit per quantity, so there is nothing to convert between. Newtypes protected little: the one swap that matters, fuel price vs base in `surcharge`, is dong against dong and compiles either way. They cost a `units.rs` of operator impls and `.0` everywhere. Aliases keep signatures readable at zero cost; they are names, not checks.
 - `uom` was rejected: integer storage keeps SI base units, so grams and cm truncate (1,500 g stored as 1 kg, 30 cm as 0 m); `f64` storage breaks "integers only"; it has no currency; and l × w × h / 5 → grams needs a density, which no longer reads like the spec.
 - Money saturates instead of overflowing, visibly at the call sites in `pricing.rs` (`saturating_add`, `saturating_mul`, `u128` for the percentage).
-- Newtypes remain only where they prove something: `Rounded<M>` (only `total` makes one, so an unrounded total cannot be printed; a wrapper, not a trait, because "rounded" is a fact about a value), `Day` (wraps `time::Date`), ids, `Parcel` (positive weight, all dims or none), `Fits`.
+- Newtypes remain only where they prove something: `Rounded<M>` (only `total` makes one, so an unrounded total cannot be printed; a wrapper, not a trait, because "rounded" is a fact about a value), `Day` (wraps `time::Date`), ids, `Parcel` (positive weight, all dims or none), `Plan`.
 - The volumetric divisor `5`, the fuel step `1,000` and the total step `1,000` are named constants: the spec fixes them and the data files do not hold them.
 - `Day` wraps `time::Date` (4 bytes, `Copy`), built with `default-features = false`: no `std`, so no `now()` to call, and the spec's "nothing reads the system clock" holds by construction. Hand-rolled calendar math was dropped: the engine needs only parse, format, next and add, and a well-used crate is cheaper to trust than our own algorithm. `jiff` was rejected because its day arithmetic goes through spans; `time` gives Julian day numbers, which the segment tree can use as indexes. Known leniency: `time` accepts `+2025-06-30`; harmless, since the spec promises real `YYYY-MM-DD` dates.
 - No reference-data bundle in the core (section 4). Files follow the spec's sections: `calendar.rs` (time and dated rules), `geo.rs`, `pricing.rs`, `dispatch.rs`.
 - Core modules form a chain, no cycles: `mod.rs` (shared vocabulary) ← `geo` ← `calendar` ← `pricing` ← `dispatch` ← `outcome`. Dated things (`FuelBoard`, `RoadRules`) live in `calendar`; what pricing works on (`Shipment`, `Routing`) lives in `pricing`.
-- TOO_HEAVY is its own step, `Hubs::fits` → `Fits`; `book` takes `Fits` and returns the `Quote` (no `Booking` type).
+- TOO_HEAVY is its own step, `Hubs::fits` → `Plan`; `book` takes `Plan` and returns the `Quote` (no `Booking` type).
 - `Day` has no text. `YYYY-MM-DD` is a wire format, so parsing and printing live in `edge::text` (used by the edge, the loader and the writer). The core only compares, steps and adds. Core tests use `time::macros::date!`, which checks dates at compile time.
 
 ### Where the code differs from the draft

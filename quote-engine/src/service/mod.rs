@@ -8,8 +8,11 @@ pub mod store;
 use std::io;
 use std::path::Path;
 
-use crate::core::dispatch::{Fits, Ledger};
 use crate::core::outcome::{Outcome, Reason};
+use crate::core::{
+    self,
+    dispatch::{Ledger, Plan},
+};
 use crate::edge::{build, output, raw::RawOrder};
 use crate::load::{self, DataFolder, LoadError};
 use store::Store;
@@ -38,7 +41,7 @@ impl Engine {
             return output::replay(out, &first);
         }
         let outcome = match evaluate(&self.data, &raw) {
-            Ok(fits) => Outcome::Quoted(self.ledger.book(&self.data.hubs, &fits)),
+            Ok(plan) => Outcome::Quoted(self.ledger.book(&self.data.hubs, plan)),
             Err(reason) => Outcome::Rejected(reason),
         };
         let start = out.len();
@@ -57,9 +60,8 @@ impl Engine {
 }
 
 /// Every check, in spec order. Pure: reads only the data folder.
-fn evaluate(data: &DataFolder, raw: &RawOrder) -> Result<Fits, Reason> {
+fn evaluate(data: &DataFolder, raw: &RawOrder) -> Result<Plan, Reason> {
     let DataFolder { calendar, geo, fees, hubs, gazetteer } = data;
     let shipment = build::shipment(calendar, gazetteer, raw)?; // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
-    let priced = shipment.price(fees, geo)?; // NO_ROUTE
-    Ok(hubs.fits(priced)?) // TOO_HEAVY
+    Ok(core::plan(fees, geo, hubs, shipment)?) // NO_ROUTE, TOO_HEAVY
 }

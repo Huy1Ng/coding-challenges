@@ -132,10 +132,10 @@ pub enum AnyShipment {
 
 impl AnyShipment {
     /// The only place the era is matched. Everything below is generic over `L`.
-    pub fn price(&self, fees: &Fees, geo: &Geo) -> Result<Priced, Rejection> {
+    pub fn price(self, fees: &Fees, geo: &Geo) -> Result<Priced, Rejection> {
         match self {
-            AnyShipment::Legacy(s) => price(fees, geo, s),
-            AnyShipment::Merged(s) => price(fees, geo, s),
+            AnyShipment::Legacy(s) => price(fees, geo, &s),
+            AnyShipment::Merged(s) => price(fees, geo, &s),
         }
     }
 }
@@ -227,8 +227,8 @@ pub fn total(base: Dong, surcharge: Dong) -> Total {
     Rounded(sum.saturating_add(TOTAL_STEP / 2) / TOTAL_STEP * TOTAL_STEP)
 }
 
-/// Everything an order needs before it takes capacity. Only `price` builds one.
-#[derive(Clone, Copy, Debug)]
+/// Everything an order needs before it takes capacity. Only `price` builds one. Not `Clone`, like `Plan`: one shipment, one priced, one plan.
+#[derive(Debug)]
 pub struct Priced {
     pub(super) lane: Lane,
     pub(super) routing: Routing,
