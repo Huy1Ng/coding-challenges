@@ -1,0 +1,11 @@
+# The functional core: ids, units and days in, plans and quotes out. No IO, so its only dependency is `time`.
+[package]
+name = "quote-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+time.workspace = true
+
+[lints]
+workspace = true

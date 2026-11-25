@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::core::calendar::Day;
+use quote_core::calendar::Day;
 
 #[derive(Deserialize)]
 pub struct RawOrder<'a> {

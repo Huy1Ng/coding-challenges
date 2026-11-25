@@ -1,9 +1,15 @@
-[package]
-name = "quote-engine"
+# Three crates, one direction of dependency: cli → service → core. See DESIGN.md §3.
+[workspace]
+members = ["quote-core", "quote-service", "quote-cli"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+quote-core = { path = "quote-core" }
+quote-service = { path = "quote-service" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -16,7 +22,7 @@ overflow-checks = true
 panic = "abort"
 
 # No panics: failures are values (`Result`, `Option`), never a crash.
-[lints.clippy]
+[workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"

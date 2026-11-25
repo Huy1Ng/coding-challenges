@@ -5,7 +5,7 @@ use std::fmt;
 use time::Date;
 use time::macros::format_description;
 
-use crate::core::calendar::Day;
+use quote_core::calendar::Day;
 
 /// Parses `YYYY-MM-DD`, and only real dates.
 pub fn day(s: &str) -> Option<Day> {

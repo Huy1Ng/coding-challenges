@@ -2,10 +2,10 @@
 
 use super::gazetteer::Gazetteer;
 use super::raw::{RawAddress, RawOrder, positive_whole};
-use crate::core::calendar::{AddressForm, Calendar, Terms};
-use crate::core::geo::{DistrictId, Geo, Leg, Legacy, Merged, ProvinceId};
-use crate::core::outcome::Reason;
-use crate::core::pricing::{Dims, Parcel, Shipment};
+use quote_core::calendar::{AddressForm, Calendar, Terms};
+use quote_core::geo::{DistrictId, Geo, Leg, Legacy, Merged, ProvinceId};
+use quote_core::outcome::Reason;
+use quote_core::pricing::{Dims, Parcel, Shipment};
 
 /// NO_PRICE_BOARD, UNKNOWN_PROVINCE, MISSING_DISTRICT, BAD_WEIGHT, BAD_DIMENSIONS, then UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS for `from`, then `to`. Each check looks at both addresses before the next one runs.
 pub fn shipment(calendar: &Calendar, gaz: &Gazetteer, geo: &Geo, raw: &RawOrder) -> Result<(Terms, Shipment), Reason> {

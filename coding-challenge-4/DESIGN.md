@@ -89,13 +89,14 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
 
 All nine rejections come from pure code. The core keeps the reasons that are **business rules** (NO_PRICE_BOARD, NO_ROUTE, TOO_HEAVY). The edge owns the reasons about **bad input**. The order of checks is orchestration: the edge calls `Calendar::terms` first, then runs its own checks, then hands `Terms` and a `Shipment` to `core::plan`. `core::book` is the only stateful step, and it cannot reject anything.
 
-Module layout (one binary crate):
+Crate layout: a Cargo workspace of three crates, dependencies in one direction, `quote-cli` → `quote-service` → `quote-core`. The core is its own crate so that "no IO" is enforced by its `Cargo.toml` (its only dependency is `time`) and `pub` means public: the service sees only `plan`, `book` and the types and constructors it needs. Lints, the release profile and dependency versions live once in the workspace `Cargo.toml`; `clippy.toml` and `rustfmt.toml` at the workspace root apply to all three.
 
 ```
-quote-engine/src/          (repo root: ../quote-engine)
-  main.rs          shell: args, file reading, stdin/stdout loop, flush policy
-  core/
-    mod.rs         shared vocabulary: Grams, Dong, Km (units), Percent, Vehicle, Rejection;
+quote-engine/              (repo root: ../quote-engine)
+  Cargo.toml       workspace: members, shared dependencies, lints, release profile
+  run.sh           builds and runs the `quote-engine` binary
+  quote-core/      the domain. Ids, units and days only; no names, no IO
+    src/lib.rs     shared vocabulary: Grams, Dong, Km (units), Percent, Vehicle, Rejection;
                    the two entry points: plan, book
     calendar.rs    everything dated (spec 2.4, 2.5): Day, Timeline<T>, FuelBoard, RoadRules,
                    Calendar → terms (Terms), address_form (AddressForm)
@@ -106,16 +107,20 @@ quote-engine/src/          (repo root: ../quote-engine)
                    Distance, base_fee, surcharge, Price + Total, price() → Priced
     dispatch.rs    spec 2.3: Hubs (capacity boards + hub per province), fits() → Plan (TOO_HEAVY),
                    Ledger::book → Quote, Schedule
-  edge/
-    raw.rs         RawOrder<'a> (serde), number parsing
-    name.rs        the one normalise function (identity stub first)
-    text.rs        the date wire format: parse and print YYYY-MM-DD
-    gazetteer.rs   name → id tables, mapping indexes A and B
-    build.rs       RawOrder → (Terms, Shipment) (locate, measure, resolve, Leg::new)
-    output.rs      the output line: write, replay (duplicate: true)
-  service/         application layer, between edge and core (spec 2.8)
-    mod.rs         Engine { data, ledger, store }: dedupe → evaluate → book → record
+  quote-service/   everything around the core (rusqlite, serde, tempfile)
+    src/lib.rs     Engine { data, ledger, store }: dedupe → evaluate → plan → book → record (spec 2.8)
     store.rs       SQLite: orders (order_id UNIQUE, ask, quote as JSON text; rowid = arrival order)
+    load.rs        the shell that reads the data folder once
+    edge/
+      raw.rs       RawOrder<'a> (serde), number parsing
+      name.rs      the one normalise function (identity stub first)
+      text.rs      the date wire format: parse and print YYYY-MM-DD
+      gazetteer.rs name → id tables, mapping indexes A and B
+      build.rs     RawOrder → (Terms, Shipment) (locate, measure, resolve, Leg::new)
+      output.rs    the output line: write, replay (duplicate: true)
+    tests/         worked examples, duplicates
+  quote-cli/       the binary `quote-engine`: args, stdin/stdout loop, flush policy
+    src/main.rs
 ```
 
 ## 4. Reference data, one part per concern
@@ -670,7 +675,7 @@ Each step ends with green tests.
 
 ## 18. Implementation notes (first cut)
 
-What exists, all in `quote-engine/` at the repo root: `src/core` (all of section 6), a thin `src/edge` (exact-match names, strict numbers), `src/service` (dedupe, booking, SQLite store; section 10), `src/load.rs` (the shell that reads the data folder; the core stays free of `std::fs`). `../quote-engine/run.sh`, unit tests, and `cargo test --test worked_examples` (run in `quote-engine/`) (21/22; order-0002 waits for the normaliser and is listed as pending, so the test fails once it starts passing).
+What exists, all in the `quote-engine/` workspace at the repo root (section 3): `quote-core` (all of section 6), `quote-service` with a thin edge (exact-match names, strict numbers), the service (dedupe, booking, SQLite store; section 10) and `load.rs` (the core crate cannot reach `std::fs` through any dependency), and `quote-cli`. `../quote-engine/run.sh`, unit tests, and `cargo test -p quote-service --test worked_examples` (run in `quote-engine/`) (21/22; order-0002 waits for the normaliser and is listed as pending, so the test fails once it starts passing).
 
 Measurements: section 13, performance log. Current default (SQLite temp file): 2.6 s, 6.6 MB peak RSS. The ledger is still a per-(hub, day) `HashMap`; the segment tree comes in step 8.
 

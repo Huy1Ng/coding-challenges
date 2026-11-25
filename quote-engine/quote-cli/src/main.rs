@@ -1,11 +1,12 @@
 //! `run.sh [data-dir] [--db file]`: JSONL orders on stdin, JSONL quotes on stdout. Without `--db` the store is a temp file, deleted at exit.
+#![forbid(unsafe_code)]
 
 use std::error::Error;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use quote_engine::service::{Engine, store::Store};
+use quote_service::{Engine, store::Store};
 
 fn main() -> ExitCode {
     match run() {

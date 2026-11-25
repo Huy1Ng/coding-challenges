@@ -13,19 +13,19 @@ pub struct ProvinceId(u16);
 pub struct RegionId(u8);
 
 impl ProvinceId {
-    pub(crate) fn new(i: usize) -> Self {
+    pub fn new(i: usize) -> Self {
         ProvinceId(i as u16)
     }
-    pub(crate) fn index(self) -> usize {
+    pub fn index(self) -> usize {
         self.0 as usize
     }
 }
 
 impl RegionId {
-    pub(crate) fn new(i: usize) -> Self {
+    pub fn new(i: usize) -> Self {
         RegionId(i as u8)
     }
-    pub(crate) fn index(self) -> usize {
+    pub fn index(self) -> usize {
         self.0 as usize
     }
 }
@@ -38,7 +38,7 @@ pub struct Geo {
 
 impl Geo {
     /// One shortest-path search per depot, at load time. Roads go both ways.
-    pub(crate) fn new(region_of: Vec<RegionId>, roads: &[(ProvinceId, ProvinceId, Km)]) -> Self {
+    pub fn new(region_of: Vec<RegionId>, roads: &[(ProvinceId, ProvinceId, Km)]) -> Self {
         let n = region_of.len();
         let adj: Vec<Vec<(usize, Km)>> = (0..n)
             .map(|p| {
@@ -105,13 +105,13 @@ pub struct DistrictId(u8);
 pub struct WardId(u32);
 
 impl DistrictId {
-    pub(crate) fn new(i: u8) -> Self {
+    pub fn new(i: u8) -> Self {
         DistrictId(i)
     }
 }
 
 impl WardId {
-    pub(crate) fn new(i: usize) -> Self {
+    pub fn new(i: usize) -> Self {
         WardId(i as u32)
     }
 }

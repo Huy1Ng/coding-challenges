@@ -177,9 +177,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "quote-engine"
+name = "quote-cli"
 version = "0.1.0"
 dependencies = [
+ "quote-service",
+]
+
+[[package]]
+name = "quote-core"
+version = "0.1.0"
+dependencies = [
+ "time",
+]
+
+[[package]]
+name = "quote-service"
+version = "0.1.0"
+dependencies = [
+ "quote-core",
  "rusqlite",
  "serde",
  "serde_json",

@@ -4,10 +4,10 @@ use std::fmt::Display;
 use std::io::{self, Write};
 
 use super::text::Ymd;
-use crate::core::dispatch::Quote;
-use crate::core::outcome::Outcome;
-use crate::core::pricing::{Distance, Price};
-use crate::core::{Dong, Grams, Km};
+use quote_core::dispatch::Quote;
+use quote_core::outcome::Outcome;
+use quote_core::pricing::{Distance, Price};
+use quote_core::{Dong, Grams, Km};
 
 /// One JSON line, keys in the spec's order.
 pub fn write(out: &mut Vec<u8>, id: &str, outcome: &Outcome, duplicate: bool) -> io::Result<()> {

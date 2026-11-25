@@ -1,13 +1,15 @@
 //! Spec 2.8 (AC-08): a repeated `order_id` replays its first line with `duplicate: true`, even if the rest differs, and takes no capacity.
+// The helpers below are test code too; in a workspace clippy's `allow-unwrap-in-tests` covers only `#[test]` fns here.
+#![allow(clippy::unwrap_used)]
 
 use std::path::Path;
 
-use quote_engine::service::{Engine, store::Store};
+use quote_service::{Engine, store::Store};
 use serde_json::{Value, json};
 
 fn engine() -> Engine {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    Engine::load(&root.join("../coding-challenge-4/data"), Store::in_memory().unwrap()).unwrap()
+    Engine::load(&root.join("../../coding-challenge-4/data"), Store::in_memory().unwrap()).unwrap()
 }
 
 fn order(id: &str, weight_g: Value) -> String {

@@ -40,7 +40,7 @@ impl Hubs {
 
     Checks the spec's promise that a hub never gets smaller on a later day (2.1), along the hubs that serve each province: whenever a board or the merger changes what serves it, the room does not shrink. `Ledger::book` relies on it to end.
     */
-    pub(crate) fn new(
+    pub fn new(
         boards: Timeline<HubRoom>,
         merger: Day,
         successor: &[ProvinceId],

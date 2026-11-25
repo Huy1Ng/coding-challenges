@@ -1,0 +1,15 @@
+# The shell: args, stdin → stdout. The binary keeps the product name, so `run.sh` is unchanged.
+[package]
+name = "quote-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "quote-engine"
+path = "src/main.rs"
+
+[dependencies]
+quote-service.workspace = true
+
+[lints]
+workspace = true

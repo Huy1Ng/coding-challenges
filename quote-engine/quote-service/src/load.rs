@@ -10,13 +10,13 @@ use std::{fmt, fs};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::core::calendar::{Calendar, Day, Fuel, FuelBoard, RoadRules, Timeline};
-use crate::core::dispatch::{HubRoom, Hubs};
-use crate::core::geo::{Geo, Lane, Merged, ProvinceId, RegionId, Scheme, WardId};
-use crate::core::pricing::{Blocks, Fees, FuelRule, LaneFee, SurchargeRule};
-use crate::core::{Dong, Grams, Km, Vehicle};
 use crate::edge::gazetteer::Gazetteer;
 use crate::edge::name::normalise;
+use quote_core::calendar::{Calendar, Day, Fuel, FuelBoard, RoadRules, Timeline};
+use quote_core::dispatch::{HubRoom, Hubs};
+use quote_core::geo::{Geo, Lane, Merged, ProvinceId, RegionId, Scheme, WardId};
+use quote_core::pricing::{Blocks, Fees, FuelRule, LaneFee, SurchargeRule};
+use quote_core::{Dong, Grams, Km, Vehicle};
 
 #[derive(Debug)]
 pub struct LoadError(String);
