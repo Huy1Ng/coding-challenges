@@ -5,9 +5,8 @@ use std::num::NonZeroU32;
 
 use time::Date;
 
-use super::Rejection;
-use super::geo::{Geo, Km, Legacy, Merged, Scheme};
-use super::pricing::{Fees, FuelBoard, Parcel, Priced, Vehicle, price};
+use super::geo::{Legacy, Merged, Scheme};
+use super::{Dong, Km, Rejection, Vehicle};
 
 // ---- Days
 
@@ -70,6 +69,28 @@ impl<T> Timeline<T> {
 
 // ---- Rule changes
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fuel {
+    Petrol,
+    Diesel,
+}
+
+/// One fuel price board.
+#[derive(Clone, Copy, Debug)]
+pub struct FuelBoard {
+    pub petrol: Dong,
+    pub diesel: Dong,
+}
+
+impl FuelBoard {
+    pub fn price(&self, f: Fuel) -> Dong {
+        match f {
+            Fuel::Petrol => self.petrol,
+            Fuel::Diesel => self.diesel,
+        }
+    }
+}
+
 /// The settings of the distance rule.
 #[derive(Clone, Copy, Debug)]
 pub struct RoadRules {
@@ -80,6 +101,16 @@ pub struct RoadRules {
 impl RoadRules {
     pub fn new(motorbike_max: Km, extra_day: Km) -> Option<Self> {
         Some(RoadRules { motorbike_max, extra_day: NonZeroU32::new(extra_day)? })
+    }
+
+    /// A motorbike up to `motorbike_max_km`, a truck beyond.
+    pub fn vehicle(&self, km: Km) -> Vehicle {
+        if km <= self.motorbike_max { Vehicle::Motorbike } else { Vehicle::Truck }
+    }
+
+    /// One day per full `extra_day_km`.
+    pub fn extra_days(&self, km: Km) -> u32 {
+        km / self.extra_day // by a non-zero: cannot fail
     }
 }
 
@@ -139,92 +170,9 @@ impl<L: Scheme> Era<L> {
         self.fuel
     }
 
-    /// Both addresses must be in the era's scheme.
-    pub fn shipment(self, from: L, to: L, parcel: Parcel) -> Shipment<L> {
-        Shipment { era: self, from, to, parcel }
-    }
-
-    /// By lane before the roads date; by road distance from it (NO_ROUTE if none).
-    pub fn route(&self, geo: &Geo, from: &L, to: &L) -> Result<Routing, Rejection> {
-        let Some(rules) = self.by_road else { return Ok(Routing(Mode::ByLane)) };
-        let km = geo.km(from.depot(), to.depot()).ok_or(Rejection::NoRoute)?;
-        Ok(Routing(Mode::ByRoad { km, rules }))
-    }
-}
-
-/// How the vehicle is chosen. The field is private, so only `Era::route` can make one, and it picks the mode from the era. Code outside this file cannot write "by lane" for an order dated after the roads date.
-#[derive(Clone, Copy, Debug)]
-pub struct Routing(Mode);
-
-#[derive(Clone, Copy, Debug)]
-enum Mode {
-    ByLane,
-    ByRoad { km: Km, rules: RoadRules },
-}
-
-impl Routing {
-    /// `distance_km` in the output.
-    pub fn km(&self) -> Option<Km> {
-        match self.0 {
-            Mode::ByLane => None,
-            Mode::ByRoad { km, .. } => Some(km),
-        }
-    }
-
-    pub fn vehicle(&self, by_lane: Vehicle) -> Vehicle {
-        match self.0 {
-            Mode::ByLane => by_lane,
-            Mode::ByRoad { km, rules } if km <= rules.motorbike_max => Vehicle::Motorbike,
-            Mode::ByRoad { .. } => Vehicle::Truck,
-        }
-    }
-
-    /// One day per full `extra_day_km`.
-    pub fn extra_days(&self) -> u32 {
-        match self.0 {
-            Mode::ByLane => 0,
-            Mode::ByRoad { km, rules } => km / rules.extra_day, // by a non-zero: cannot fail
-        }
-    }
-}
-
-// ---- Shipments
-
-/// An order the core can price. Only `Era::shipment` builds one.
-pub struct Shipment<L: Scheme> {
-    era: Era<L>,
-    from: L,
-    to: L,
-    parcel: Parcel,
-}
-
-impl<L: Scheme> Shipment<L> {
-    pub fn era(&self) -> &Era<L> {
-        &self.era
-    }
-    pub fn from(&self) -> &L {
-        &self.from
-    }
-    pub fn to(&self) -> &L {
-        &self.to
-    }
-    pub fn parcel(&self) -> &Parcel {
-        &self.parcel
-    }
-}
-
-pub enum AnyShipment {
-    Legacy(Shipment<Legacy>),
-    Merged(Shipment<Merged>),
-}
-
-impl AnyShipment {
-    /// The only place the era is matched. Everything below is generic over `L`.
-    pub fn price(&self, fees: &Fees, geo: &Geo) -> Result<Priced, Rejection> {
-        match self {
-            AnyShipment::Legacy(s) => price(fees, geo, s),
-            AnyShipment::Merged(s) => price(fees, geo, s),
-        }
+    /// The distance rule, from its start date; `None` before it.
+    pub fn by_road(&self) -> Option<RoadRules> {
+        self.by_road
     }
 }
 

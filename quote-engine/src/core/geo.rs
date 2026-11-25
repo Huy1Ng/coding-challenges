@@ -4,8 +4,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
 
-/// Road distance; whole kilometres, as in roads.json.
-pub type Km = u32;
+use super::Km;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ProvinceId(u16);

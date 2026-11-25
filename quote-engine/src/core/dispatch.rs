@@ -2,12 +2,10 @@
 
 use std::collections::HashMap;
 
-use super::Rejection;
 use super::calendar::{Day, Timeline};
-use super::geo::Km;
 use super::geo::{Lane, ProvinceId, RegionId};
-use super::pricing::{Dong, Grams};
-use super::pricing::{Priced, Total, Vehicle};
+use super::pricing::{Priced, Total};
+use super::{Dong, Grams, Km, Rejection, Vehicle};
 
 /// A motorbike hub is a province, a truck hub is a region.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

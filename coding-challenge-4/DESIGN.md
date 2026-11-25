@@ -95,13 +95,14 @@ Module layout (one binary crate):
 quote-engine/src/          (repo root: ../quote-engine)
   main.rs          shell: args, file reading, stdin/stdout loop, flush policy
   core/
-    calendar.rs    time and what applies on a date (spec 2.4, 2.5): Day, Timeline<T>,
-                   Calendar → in_effect, Era<L>, Routing, RoadRules, Shipment<L>, AnyShipment
+    mod.rs         shared vocabulary: Grams, Dong, Percent, Km, Vehicle, Rejection
+    calendar.rs    everything dated (spec 2.4, 2.5): Day, Timeline<T>, FuelBoard, RoadRules,
+                   Calendar → in_effect, Era<L>
     geo.rs         where things are: ProvinceId, RegionId, Scheme/Legacy/Merged, Lane + lane(),
                    Geo { regions, distances }, shortest_km (Dijkstra)
     outcome.rs     Outcome, Reason (all nine), From<Rejection>
-    pricing.rs     spec 2.2: Fees and friends, FuelBoard, Vehicle, Parcel, chargeable, base_fee,
-                   surcharge, total, Rounded<M>, price() → Priced; aliases Grams, Dong, Percent
+    pricing.rs     spec 2.2: Fees and friends, Parcel, Shipment<L>, AnyShipment, Routing + route,
+                   chargeable, base_fee, surcharge, total, Rounded<M>, price() → Priced
     dispatch.rs    spec 2.3: Hubs (capacity boards + hub per province), fits() → Fits (TOO_HEAVY),
                    Ledger::book → Quote
   edge/
@@ -229,11 +230,10 @@ impl Calendar {
     pub fn in_effect(&self, day: Day) -> Result<InEffect, Rejection>;   // NO_PRICE_BOARD
 }
 
-impl<L: Scheme> Era<L> {
-    pub fn shipment(self, from: L, to: L, parcel: Parcel) -> Shipment<L>;
+pub struct Shipment<L: Scheme> { era: Era<L>, from: L, to: L, parcel: Parcel }   // pricing.rs
+impl<L: Scheme> Shipment<L> {
+    pub fn new(era: Era<L>, from: L, to: L, parcel: Parcel) -> Self;
 }
-
-pub struct Shipment<L: Scheme> { era: Era<L>, from: L, to: L, parcel: Parcel }
 
 pub enum AnyShipment { Legacy(Shipment<Legacy>), Merged(Shipment<Merged>) }
 ```
@@ -241,7 +241,7 @@ pub enum AnyShipment { Legacy(Shipment<Legacy>), Merged(Shipment<Merged>) }
 `Era<Legacy>` and `Era<Merged>` share one definition but are two different types. `L` is only a label. That gives these guarantees:
 
 - `Era` has private fields, so only `in_effect` creates one, and it picks the label from the date. **An `Era<Legacy>` dated 07-07 cannot exist.**
-- `Era<Legacy>::shipment` accepts only `Legacy` addresses. A shipment's scheme therefore always matches its date.
+- `Shipment::new(Era<Legacy>, …)` accepts only `Legacy` addresses: one `L` for the era and both ends. A shipment's scheme therefore always matches its date. The constructor can be public; the guarantee lives in the types, not in who may call it.
 - The day is stored once, in the era. `Shipment` has no second `day` field to disagree with.
 
 Without this, the bug compiles:
@@ -256,8 +256,8 @@ With it, the edge can only write:
 
 ```rust
 match calendar.in_effect(day)? {
-    InEffect::Legacy(era) => AnyShipment::Legacy(era.shipment(legacy(from)?, legacy(to)?, parcel)),
-    InEffect::Merged(era) => AnyShipment::Merged(era.shipment(merged(from)?, merged(to)?, parcel)),
+    InEffect::Legacy(era) => AnyShipment::Legacy(Shipment::new(era, legacy(from)?, legacy(to)?, parcel)),
+    InEffect::Merged(era) => AnyShipment::Merged(Shipment::new(era, merged(from)?, merged(to)?, parcel)),
 }
 ```
 
@@ -266,21 +266,20 @@ match calendar.in_effect(day)? {
 ### 5.4 Routing: only the era decides
 
 ```rust
-pub struct Routing(Mode);                // private field: cannot be built outside calendar.rs
-enum Mode { ByLane, ByRoad(Km) }
+// pricing.rs
+pub struct Routing(Mode);                // private field: cannot be built outside pricing.rs
+enum Mode { ByLane, ByRoad { km: Km, rules: RoadRules } }
 
 impl Routing {
     pub fn km(&self) -> Option<Km>;                        // distance_km in the output
-    pub fn vehicle(&self, lane: Lane, fees: &Fees, rules: Option<RoadRules>) -> Vehicle;
-    pub fn extra_days(&self, rules: Option<RoadRules>) -> u32;
+    pub fn vehicle(&self, by_lane: Vehicle) -> Vehicle;    // ByRoad: rules.vehicle(km)
+    pub fn extra_days(&self) -> u32;                       // ByRoad: rules.extra_days(km)
 }
 
-impl<L: Scheme> Era<L> {
-    pub fn route(&self, roads: &Roads, from: &L, to: &L) -> Result<Routing, Rejection>;  // NO_ROUTE
-}
+pub fn route<L: Scheme>(era: &Era<L>, geo: &Geo, from: &L, to: &L) -> Result<Routing, Rejection>;  // NO_ROUTE
 ```
 
-A plain `pub enum Routing { ByLane, ByRoad { km } }` would let any code write `Routing::ByLane` for an order dated after the roads date. That would pick the vehicle from the lane and drop the extra days. Rust cannot make single enum variants private, so the enum is wrapped in a struct with a private field. Code can still read `km()`, but only `Era::route` can create a `Routing`, and it chooses `ByLane` or `ByRoad` from `by_road`.
+A plain `pub enum Routing { ByLane, ByRoad { km } }` would let any code write `Routing::ByLane` for an order dated after the roads date. That would pick the vehicle from the lane and drop the extra days. Rust cannot make single enum variants private, so the enum is wrapped in a struct with a private field. Code can still read `km()`, but only `route` can create a `Routing`, and it chooses `ByLane` or `ByRoad` from the era's `by_road()`. The settings themselves (`RoadRules`: motorbike limit, extra-day distance) live in `calendar.rs` with the date they start on, and answer `vehicle(km)` and `extra_days(km)`.
 
 ### 5.5 Lifetimes
 
@@ -303,7 +302,7 @@ pub fn total(base: Dong, surcharge: Dong) -> Total;                     // Round
 pub fn price<L: Scheme>(fees: &Fees, geo: &Geo, s: &Shipment<L>) -> Result<Priced, Rejection> {
     let lane      = lane(geo, from, to);
     let fee       = fees.lane(lane);
-    let routing   = era.route(geo, from, to)?;                          // NO_ROUTE
+    let routing   = route(era, geo, from, to)?;                         // NO_ROUTE
     let vehicle   = routing.vehicle(fee.vehicle);
     let g         = chargeable(s.parcel());
     let base      = base_fee(fee, &fees.blocks, g);
@@ -372,7 +371,7 @@ The service converts the result once into `Outcome::{Quoted, Rejected}` (core), 
 | locate (both addresses per check) | `ProvinceId`s; before the merger also `DistrictId`s | UNKNOWN_PROVINCE, then MISSING_DISTRICT |
 | measure | `Parcel` | BAD_WEIGHT, then BAD_DIMENSIONS |
 | resolve (`from`, then `to`) | `Legacy` / `Merged` | UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS |
-| `Era::shipment` | `AnyShipment` | cannot fail |
+| `Shipment::new` | `AnyShipment` | cannot fail |
 
 ```rust
 fn parcel(raw: &RawOrder) -> Result<Parcel, Reason>;   // Grams::parse, Dims::parse
@@ -407,7 +406,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | edge | locate → `Legacy` address | district present before the merger |
 | edge | `Grams::parse`, `Dims::parse` → `Parcel` | positive whole numbers, three dims or none |
 | edge | resolve → `Merged` | address is a mapping row |
-| core | `Era::route` → `Routing` | a route exists |
+| core | `route` → `Routing` | a route exists |
 | core | `price` → `Priced` | lane, route and money are worked out |
 | core | `Hubs::fits` → `Fits` | parcel fits the hub on the order date, so booking cannot fail |
 | state | `Ledger::book` → `Quote` | capacity was found and taken |
@@ -422,7 +421,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | a scheme that does not match the date | `Era<L>` only from `in_effect`; `Shipment<L>` only from `Era<L>` |
 | comparing a district with a ward | `L::Locality` is one type per scheme |
 | pre-merger code reading a ward | `Legacy` has no ward field |
-| `distance_km` set but vehicle from lane | `Routing` built only by `Era::route` |
+| `distance_km` set but vehicle from lane | `Routing` built only by `route` |
 | motorbike on diesel | no fuel field; `Vehicle::fuel()` |
 | unrounded total printed | `Total` only from `Total::round` |
 | quote without capacity taken | `Quote` only from `Ledger::book` |
@@ -656,6 +655,7 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 - The volumetric divisor `5`, the fuel step `1,000` and the total step `1,000` are named constants: the spec fixes them and the data files do not hold them.
 - `Day` wraps `time::Date` (4 bytes, `Copy`), built with `default-features = false`: no `std`, so no `now()` to call, and the spec's "nothing reads the system clock" holds by construction. Hand-rolled calendar math was dropped: the engine needs only parse, format, next and add, and a well-used crate is cheaper to trust than our own algorithm. `jiff` was rejected because its day arithmetic goes through spans; `time` gives Julian day numbers, which the segment tree can use as indexes. Known leniency: `time` accepts `+2025-06-30`; harmless, since the spec promises real `YYYY-MM-DD` dates.
 - No reference-data bundle in the core (section 4). Files follow the spec's sections: `calendar.rs` (time and dated rules), `geo.rs`, `pricing.rs`, `dispatch.rs`.
+- Core modules form a chain, no cycles: `mod.rs` (shared vocabulary) ← `geo` ← `calendar` ← `pricing` ← `dispatch` ← `outcome`. Dated things (`FuelBoard`, `RoadRules`) live in `calendar`; what pricing works on (`Shipment`, `Routing`) lives in `pricing`.
 - TOO_HEAVY is its own step, `Hubs::fits` → `Fits`; `book` takes `Fits` and returns the `Quote` (no `Booking` type).
 - `Day` has no text. `YYYY-MM-DD` is a wire format, so parsing and printing live in `edge::text` (used by the edge, the loader and the writer). The core only compares, steps and adds. Core tests use `time::macros::date!`, which checks dates at compile time.
 

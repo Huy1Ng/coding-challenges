@@ -2,10 +2,10 @@
 
 use super::gazetteer::Gazetteer;
 use super::raw::{RawAddress, RawOrder, positive_whole};
-use crate::core::calendar::{AnyShipment, Calendar, InEffect};
+use crate::core::calendar::{Calendar, InEffect};
 use crate::core::geo::{DistrictId, Legacy, Merged, ProvinceId};
 use crate::core::outcome::Reason;
-use crate::core::pricing::{Dims, Parcel};
+use crate::core::pricing::{AnyShipment, Dims, Parcel, Shipment};
 
 /// NO_PRICE_BOARD, UNKNOWN_PROVINCE, MISSING_DISTRICT, BAD_WEIGHT, BAD_DIMENSIONS, then UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS for `from`, then `to`. Each check looks at both addresses before the next one runs.
 pub fn shipment(calendar: &Calendar, gaz: &Gazetteer, raw: &RawOrder) -> Result<AnyShipment, Reason> {
@@ -20,13 +20,13 @@ pub fn shipment(calendar: &Calendar, gaz: &Gazetteer, raw: &RawOrder) -> Result<
             };
             let parcel = parcel(raw)?;
             let (from_d, to_d) = districts(from_d, to_d);
-            Ok(AnyShipment::Legacy(era.shipment(Legacy::new(from_p, from_d), Legacy::new(to_p, to_d), parcel)))
+            Ok(AnyShipment::Legacy(Shipment::new(era, Legacy::new(from_p, from_d), Legacy::new(to_p, to_d), parcel)))
         }
         InEffect::Merged(era) => {
             let parcel = parcel(raw)?;
             let from = merged(gaz, from_p, &raw.from)?;
             let to = merged(gaz, to_p, &raw.to)?;
-            Ok(AnyShipment::Merged(era.shipment(from, to, parcel)))
+            Ok(AnyShipment::Merged(Shipment::new(era, from, to, parcel)))
         }
     }
 }

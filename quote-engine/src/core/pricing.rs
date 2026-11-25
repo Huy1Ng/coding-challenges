@@ -2,14 +2,11 @@
 
 use std::num::NonZeroU64;
 
-use super::Rejection;
-use super::calendar::{Day, Routing, Shipment};
-use super::geo::{Geo, Lane, ProvinceId, Scheme, lane};
+use super::calendar::{Day, Era, Fuel, RoadRules};
+use super::geo::{Geo, Lane, Legacy, Merged, ProvinceId, Scheme, lane};
+use super::{Dong, Grams, Km, Percent, Rejection, Vehicle};
 
-// Quantities are named, not wrapped: the spec has one currency and one unit per quantity. Money stays in whole dong and saturates instead of overflowing: only an absurd parcel gets near `u64::MAX`, and TOO_HEAVY rejects it right after pricing, so a saturated amount is never printed.
-pub type Grams = u64;
-pub type Dong = u64;
-pub type Percent = u32;
+// Money stays in whole dong and saturates instead of overflowing: only an absurd parcel gets near `u64::MAX`, and TOO_HEAVY rejects it right after pricing, so a saturated amount is never printed.
 
 /// cm³ per gram of volume weight (spec 2.2 step 2).
 const VOLUMETRIC_DIVISOR: u128 = 5;
@@ -19,18 +16,6 @@ const FUEL_STEP: Dong = 1_000;
 const TOTAL_STEP: Dong = 1_000;
 
 // ---- Fees (fees.json) and fuel prices (fuel-prices.json)
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Vehicle {
-    Motorbike,
-    Truck,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Fuel {
-    Petrol,
-    Diesel,
-}
 
 pub struct Fees {
     pub blocks: Blocks,
@@ -87,22 +72,6 @@ pub struct SurchargeRule {
     pub cap: Percent,
 }
 
-/// One fuel price board.
-#[derive(Clone, Copy, Debug)]
-pub struct FuelBoard {
-    pub petrol: Dong,
-    pub diesel: Dong,
-}
-
-impl FuelBoard {
-    pub fn price(&self, f: Fuel) -> Dong {
-        match f {
-            Fuel::Petrol => self.petrol,
-            Fuel::Diesel => self.diesel,
-        }
-    }
-}
-
 // ---- The parcel: a positive weight, and all three dimensions or none
 
 #[derive(Clone, Copy, Debug)]
@@ -124,6 +93,93 @@ impl Parcel {
 impl Dims {
     pub fn new(l: NonZeroU64, w: NonZeroU64, h: NonZeroU64) -> Self {
         Dims([l, w, h])
+    }
+}
+
+// ---- Shipments
+
+/// An order the core can price. Its scheme always matches its date: both addresses are an `L`, and an `Era<L>` only comes from `Calendar::in_effect`.
+pub struct Shipment<L: Scheme> {
+    era: Era<L>,
+    from: L,
+    to: L,
+    parcel: Parcel,
+}
+
+impl<L: Scheme> Shipment<L> {
+    pub fn new(era: Era<L>, from: L, to: L, parcel: Parcel) -> Self {
+        Shipment { era, from, to, parcel }
+    }
+
+    pub fn era(&self) -> &Era<L> {
+        &self.era
+    }
+    pub fn from(&self) -> &L {
+        &self.from
+    }
+    pub fn to(&self) -> &L {
+        &self.to
+    }
+    pub fn parcel(&self) -> &Parcel {
+        &self.parcel
+    }
+}
+
+pub enum AnyShipment {
+    Legacy(Shipment<Legacy>),
+    Merged(Shipment<Merged>),
+}
+
+impl AnyShipment {
+    /// The only place the era is matched. Everything below is generic over `L`.
+    pub fn price(&self, fees: &Fees, geo: &Geo) -> Result<Priced, Rejection> {
+        match self {
+            AnyShipment::Legacy(s) => price(fees, geo, s),
+            AnyShipment::Merged(s) => price(fees, geo, s),
+        }
+    }
+}
+
+// ---- Routing (spec 2.5): by lane before the roads date, by road distance from it
+
+/// By lane before the roads date; by road distance between the depots from it (NO_ROUTE if none).
+pub fn route<L: Scheme>(era: &Era<L>, geo: &Geo, from: &L, to: &L) -> Result<Routing, Rejection> {
+    let Some(rules) = era.by_road() else { return Ok(Routing(Mode::ByLane)) };
+    let km = geo.km(from.depot(), to.depot()).ok_or(Rejection::NoRoute)?;
+    Ok(Routing(Mode::ByRoad { km, rules }))
+}
+
+/// How the vehicle is chosen. The field is private, so only `route` can make one, and it picks the mode from the era. Code outside this file cannot write "by lane" for an order dated after the roads date.
+#[derive(Clone, Copy, Debug)]
+pub struct Routing(Mode);
+
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    ByLane,
+    ByRoad { km: Km, rules: RoadRules },
+}
+
+impl Routing {
+    /// `distance_km` in the output.
+    pub fn km(&self) -> Option<Km> {
+        match self.0 {
+            Mode::ByLane => None,
+            Mode::ByRoad { km, .. } => Some(km),
+        }
+    }
+
+    pub fn vehicle(&self, by_lane: Vehicle) -> Vehicle {
+        match self.0 {
+            Mode::ByLane => by_lane,
+            Mode::ByRoad { km, rules } => rules.vehicle(km),
+        }
+    }
+
+    pub fn extra_days(&self) -> u32 {
+        match self.0 {
+            Mode::ByLane => 0,
+            Mode::ByRoad { km, rules } => rules.extra_days(km),
+        }
     }
 }
 
@@ -191,7 +247,7 @@ pub fn price<L: Scheme>(fees: &Fees, geo: &Geo, s: &Shipment<L>) -> Result<Price
     let (era, from, to) = (s.era(), s.from(), s.to());
     let lane = lane(geo, from, to);
     let fee = fees.lane(lane);
-    let routing = era.route(geo, from, to)?;
+    let routing = route(era, geo, from, to)?;
     let vehicle = routing.vehicle(fee.vehicle);
     let g = chargeable(s.parcel());
     let base = base_fee(fee, &fees.blocks, g);
