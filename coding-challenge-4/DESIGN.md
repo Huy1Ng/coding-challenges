@@ -28,7 +28,7 @@ The spec asks for correct quotes, the listed tests, under 60 s for 1M orders, an
 | --- | --- |
 | Parse, don't validate | every check is a constructor that returns a more precise type (section 8) |
 | Invalid states are unrepresentable | the type table in section 8; a wrong combination does not compile |
-| Functional core | the core does no IO: every function completes from its arguments, without files, stdin, network or clock. Mutation inside the core is fine (`Ledger::book(&mut self)`). CI greps for `std::fs`, `std::io` and `std::time` |
+| Functional core | the core does no IO: every function completes from its arguments, without files, stdin, network or clock. Mutation inside the core is fine (`book(&mut Ledger, ..)`). CI greps for `std::fs`, `std::io` and `std::time` |
 | One owner of state | the service `Engine` owns the ledger and the store; booking and recording happen in one method |
 | Deterministic speed | shown and explained, not tested: bounded work per order (O(log D) booking, O(1) distance), timed on the 1M file |
 | Deterministic memory | shown and explained, not tested: preallocated budget, no allocation per order in steady state, peak RSS on the 1M file |
@@ -87,26 +87,26 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
                                        stdout, events.jsonl (optional)
 ```
 
-All nine rejections come from pure code. The core keeps the reasons that are **business rules** (NO_PRICE_BOARD, NO_ROUTE, TOO_HEAVY). The edge owns the reasons about **bad input**. The order of checks is orchestration: the edge calls `Calendar::terms` first, then runs its own checks, then hands `Terms` and a `Shipment` to `core::quote`. `core::book` is the only stateful step, and it rejects nothing.
+All nine rejections come from pure code. The core keeps the reasons that are **business rules** (NO_PRICE_BOARD, NO_ROUTE, TOO_HEAVY). The edge owns the reasons about **bad input**. The order of checks is orchestration: the edge calls `Calendar::terms` first, then runs its own checks, then hands `Terms` and a `Shipment` to `core::process`, which prices, quotes and books. `book` is the only stateful step, and it rejects nothing.
 
-Crate layout: a Cargo workspace of three crates, dependencies in one direction, `quote-cli` → `quote-service` → `quote-core`. The core is its own crate so that "no IO" is enforced by its `Cargo.toml` (its only dependency is `time`) and `pub` means public: the service sees only `quote`, `book` and the types and constructors it needs. Lints, the release profile and dependency versions live once in the workspace `Cargo.toml`; `clippy.toml` and `rustfmt.toml` at the workspace root apply to all three.
+Crate layout: a Cargo workspace of three crates, dependencies in one direction, `quote-cli` → `quote-service` → `quote-core`. The core is its own crate so that "no IO" is enforced by its `Cargo.toml` (its only dependency is `time`) and `pub` means public: the service sees only the steps (`price`, `quote`, `book`, `process`) and the types and constructors it needs. Lints, the release profile and dependency versions live once in the workspace `Cargo.toml`; `clippy.toml` and `rustfmt.toml` at the workspace root apply to all three.
 
 ```
 quote-engine/              (repo root: ../quote-engine)
   Cargo.toml       workspace: members, shared dependencies, lints, release profile
   run.sh           builds and runs the `quote-engine` binary
   quote-core/      the domain. Ids, units and days only; no names, no IO
-    src/lib.rs     shared vocabulary: Grams, Dong, Km (units), Percent, Vehicle, Rejection;
-                   the two entry points: plan, book
+    src/lib.rs     the entry point: re-exports the stages, chains them in process, NotBooked;
+                   shared vocabulary: Grams, Dong, Km, Days (units), Percent, Vehicle, Rejection
     calendar.rs    everything dated (spec 2.4, 2.5): Days::after, OutOfCalendar, Timeline<T>, FuelBoard, RoadRules,
                    Calendar → terms (Terms), address_form (AddressForm)
     geo.rs         where things are: ProvinceId, RegionId, Scheme/Legacy/Merged, Lane, Leg,
                    Geo { regions, distances }, shortest_km (Dijkstra)
     outcome.rs     Reason (all nine), From<Rejection>; an order gets Result<Booking, Reason>
     pricing.rs     spec 2.2: Fees and friends, Parcel + ChargeableGrams, Shipment, Routing + route,
-                   Distance, base_fee, surcharge, Price + Total, price() → Priced
-    dispatch.rs    spec 2.3: Hubs (capacity boards + hub per province), fits() → Quote (TOO_HEAVY),
-                   Ledger::book → Booking
+                   Distance, base_fee, surcharge, Price + Total, Priced; stage price()
+    dispatch.rs    spec 2.3: Hubs (capacity boards + hub per province), Ledger, Quote, Booking;
+                   stages quote() (TOO_HEAVY) and book()
   quote-service/   everything around the core (rusqlite, serde, tempfile)
     src/lib.rs     Engine { data, ledger, store }: dedupe → evaluate → plan → book → record (spec 2.8)
     store.rs       SQLite: orders (order_id UNIQUE, ask, result as JSON text; rowid = arrival order)
@@ -152,8 +152,9 @@ pub struct Hubs {                 // dispatch.rs
 | --- | --- |
 | `calendar.terms(day)`, `calendar.address_form(day)` | `Calendar` |
 | `Leg::new(&geo, from, to)` | `Geo` |
-| `core::quote(&terms, &fees, &geo, &hubs, shipment)` | `Fees`, `Geo`, `Hubs` |
-| `core::book(&mut ledger, &hubs, plan)` | `Hubs` |
+| `core::price(&terms, &fees, &geo, shipment)` | `Fees`, `Geo` |
+| `core::quote(&hubs, priced)` | `Hubs` |
+| `core::book(&mut ledger, &hubs, quote)` | `Hubs` |
 
 Two data files split by use:
 - `mapping.csv`: the date goes to `Calendar` (it picks the address form); the successor map is compiled into `Hubs` (hubs follow provinces), its only user; ward names go to the `Gazetteer`.
@@ -163,15 +164,18 @@ So both dated rule changes live in `Calendar` and are handled the same way, as s
 
 The edge keeps its own tables (`Gazetteer`: name → id, mapping indexes). The core never needs names.
 
-### Load-time checks
+### Data promises: built in, not checked **[decided]**
 
-The spec's data promises are parsed once, so a bad data folder stops the engine at startup instead of producing wrong quotes:
+The spec lists promises the data keeps (README 2.1). They are taken at their word: the engine does not check them, it is built so that each one either cannot be broken by construction or, if broken, still gives a defined answer. No promise check lives in the core, and none can hang or panic the run.
 
-- boards sorted and non-empty, one merger date on every mapping row
-- capacity never shrinks along the hubs that serve a province, across boards and the merger (`Hubs::new`); so a merged hub is at least as large as each hub it absorbs, and `Ledger::book` always ends
-- after the merger, every successor hub is on the capacity board
-- one depot per new ward (no split ward); no two roads join the same pair
-- first capacity board is no later than the first fuel board
+| Promise | How it is built in | If the data broke it |
+| --- | --- | --- |
+| a hub never gets smaller on a later day | `dispatch::quote` bounds TOO_HEAVY by the room on the order day **and** the room the hub settles at (`ceiling`). From the last change on, room is constant, so `book` always finds an empty day | a parcel that fits only before a drop is TOO_HEAVY; never a hang |
+| first capacity board no later than the first fuel board | capacity uses `Timeline::at_or_first`: the first board also covers earlier days | days before the first board use the first board |
+| one merger date; one new province per old province; one old province per new ward | `mapping.csv` is read as a function: the first row for each key wins | the first row's answer |
+| no two roads join the same pair | nothing depends on it: the shortest path takes the shorter road | none |
+
+What load still refuses is what it cannot build: files that do not parse, unknown names, missing lanes or fuels, a zero `extra_block_g` or `extra_day_km` (they become `NonZero` divisors), no boards, or two boards on one day.
 
 ## 5. Terms, legs and shipments
 
@@ -292,64 +296,82 @@ Only the edge borrows: `RawOrder<'a>` points into the current input line, so str
 
 ## 6. Core
 
-Two concerns, two public functions in `quote-core/src/lib.rs`. Everything they call is `pub(super)`, so the service cannot skip a step.
+**Each module owns a stage**: its vocabulary (types, constructors, sub-step functions) and the one function from the previous stage's type to its own. **`lib.rs` is the entry point**: it re-exports the three stages and chains them in `process`, so the story `Shipment → Priced → Quote → Booking` reads in one place. A stage that lives with its types can be tested alone, with inputs built by hand from private fields (`book`'s shrinking-hub test builds its `Quote` that way). Each step takes only the previous step's output, so the types fix the order; nothing can be skipped.
 
 | Step | From | Produces | Depends on | Fails with |
 | --- | --- | --- | --- | --- |
-| `quote` | the order: `Terms`, `Shipment` | `Quote`: priced, fits its hub, ready to send on the earliest day with room | the tables only | `Rejection`: a business answer, an output line |
-| `book` | a `Quote`, routed to its hub | `Booking`: the quote with its pickup and promised days | the ledger, in arrival order | `OutOfCalendar`: a machine error, the run stops |
+| `price` | the order: `Terms`, `Shipment` | `Priced`: lane, route, vehicle, money, transit | the tables only | `Rejection` (NO_ROUTE): a business answer, an output line |
+| `quote` | `Priced` | `Quote`: fits its hub, ready to send on the earliest day with room | `Hubs` only | `Rejection` (TOO_HEAVY) |
+| `book` | a `Quote`, routed to its hub | `Booking`: with its pickup and promised days | the ledger, in arrival order | `OutOfCalendar`: a machine error, the run stops |
 
 ```rust
-/// From the order. Pure and independent of bookings. Consumes the shipment.
-pub fn quote(terms: &Terms, fees: &Fees, geo: &Geo, hubs: &Hubs, s: Shipment) -> Result<Quote, Rejection>;
-
-/// From the capacity. Rejects nothing. Consumes the quote.
+pub fn price(terms: &Terms, fees: &Fees, geo: &Geo, s: Shipment) -> Result<Priced, Rejection>;
+pub fn quote(hubs: &Hubs, priced: Priced) -> Result<Quote, Rejection>;
 pub fn book(ledger: &mut Ledger, hubs: &Hubs, quote: Quote) -> Result<Booking, OutOfCalendar>;
+
+/// The whole flow for one order, in one process.
+pub fn process(ledger: &mut Ledger, terms: &Terms, fees: &Fees, geo: &Geo, hubs: &Hubs, s: Shipment)
+    -> Result<Booking, NotBooked> {
+    let priced = price(terms, fees, geo, s)?;
+    let quote = quote(hubs, priced)?;
+    Ok(book(ledger, hubs, quote)?)
+}
+
+/// Why no booking: a business answer (an output line) or a machine failure (the run stops).
+pub enum NotBooked { Rejected(Rejection), OutOfCalendar }     // From<Rejection>, From<OutOfCalendar>, so `?` lifts each
 ```
+
+`process` returns one `Result` with one error enum rather than `Result<Result<Booking, Rejection>, OutOfCalendar>`. The cost: the type no longer keeps the two kinds apart, so the caller matches `NotBooked` with no wildcard arm. The service turns `Rejected` into a `Reason` (an output line) and `OutOfCalendar` into an `io::Error` (the run stops). `process` is for one process; across machines, call the steps: `price` and `quote` anywhere, `book` where the hub's ledger lives.
 
 A `Quote` never goes stale. TOO_HEAVY compares the parcel with the hub's whole daily room on the order day, not with what is left, so no booking can invalidate a quote. When days fill up, the pickup slips; nothing is re-quoted. That is what lets many machines quote in parallel and the bookings be partitioned by hub (sections 13, 14): only `book` must follow arrival order.
 
 Inside:
 
 ```rust
-// pricing.rs: each step its own function
+// pricing.rs: vocabulary and the stage `Shipment → Priced`
+pub fn route(terms: &Terms, geo: &Geo, leg: &Leg) -> Result<Routing, Rejection>;       // NO_ROUTE
 pub fn base_fee(fee: &LaneFee, blocks: &Blocks, g: ChargeableGrams) -> Dong;          // first + started extra blocks
 pub fn surcharge(base: Dong, price: Dong, rule: &FuelRule, s: &SurchargeRule) -> Dong; // floor
+pub struct Priced { .. }               // opaque outside the core: only `price` builds it
 
-pub(super) fn price(terms: &Terms, fees: &Fees, geo: &Geo, s: &Shipment) -> Result<Priced, Rejection> {
-    let lane      = s.leg.lane();
+pub struct Shipment { leg: Leg, parcel: Parcel }   // private fields: only `price`, next to it, takes it apart
+
+/// Stage: spec 2.2, one line per step
+pub fn price(terms: &Terms, fees: &Fees, geo: &Geo, s: Shipment) -> Result<Priced, Rejection> {
+    let Shipment { leg, parcel } = s;
+    let lane      = leg.lane();
     let fee       = fees.lane(lane);
-    let routing   = route(terms, geo, &s.leg)?;                         // NO_ROUTE
+    let routing   = route(terms, geo, &leg)?;                           // NO_ROUTE
     let vehicle   = routing.vehicle(fee.vehicle);
-    let g         = s.parcel.chargeable();
+    let g         = parcel.chargeable();
     let base      = base_fee(fee, &fees.blocks, g);
     let fuel      = fees.fuel(vehicle);
     let surcharge = surcharge(base, terms.fuel().price(fuel.fuel), fuel, &fees.surcharge);
-    Ok(Priced { lane, routing, vehicle, origin: s.leg.origin(), day: terms.day(), chargeable: g,
+    Ok(Priced { lane, routing, vehicle, origin: leg.origin(), day: terms.day(), chargeable: g,
                 price: Price { base, surcharge }, transit: fee.transit + routing.extra_days() })
 }
 
-// dispatch.rs
-impl Hubs {
-    pub(super) fn fits(&self, p: Priced) -> Result<Quote, Rejection>;  // TOO_HEAVY: hub room on the order day
-}
-pub(crate) struct Priced { .. }        // internal: fits() takes it apart, every field (no `..`), into a Quote
-pub struct Quote {                     // opaque: private fields, no methods, not Clone; only fits() makes one
+// dispatch.rs: vocabulary and the stages `Priced → Quote` and `Quote → Booking`
+pub fn quote(hubs: &Hubs, priced: Priced) -> Result<Quote, Rejection>;  // TOO_HEAVY: hub room on the order day, and once settled
+pub struct Quote {                     // opaque: private fields, no methods, not Clone; only quote() makes one
     lane, distance, vehicle, origin, day, chargeable, price, transit,
 }
-impl Ledger {
-    /// Finds room for sure: the quote fits on the order day, and room never shrinks.
-    /// Works out pickup and promised before taking capacity, so `OutOfCalendar` leaves the ledger as it was.
-    /// Takes the quote apart, every field, and moves what the answer needs into the Booking.
-    pub(super) fn book(&mut self, hubs: &Hubs, quote: Quote) -> Result<Booking, OutOfCalendar>;
-}
+/// Finds room for sure: the quote fits the room its hub settles at, and from then on every day has that room.
+/// Works out pickup and promised before taking capacity, so `OutOfCalendar` leaves the ledger as it was.
+/// Takes the quote apart, every field, and moves what the answer needs into the Booking.
+pub fn book(ledger: &mut Ledger, hubs: &Hubs, quote: Quote) -> Result<Booking, OutOfCalendar>;
+
+// lib.rs: the entry point
+pub use pricing::price;
+pub use dispatch::{quote, book};
+pub fn process(..) -> Result<Booking, NotBooked>;   // price → quote → book
 pub struct Booking {                   // plain data, Copy: what the output prints
     pub lane: Lane, pub chargeable: ChargeableGrams, pub price: Price, pub distance: Distance,
     pub pickup: Date, pub promised: Date,
 }
 ```
 
-Each step consumes its input whole, so one shipment books at most once: `Shipment → Priced → Quote → Booking`, every field moved on or dropped on purpose. No getters: a type that guards something is opaque (`Quote`), a type that is only data has public fields (`Booking`, `Price`). A second quote for the same order can only come from building a second shipment, which the service's `order_id` dedupe prevents.
+Each step consumes its input whole, so one shipment books at most once: `Shipment → Priced → Quote → Booking` (`price` destructures the shipment, `fits` the priced, `book` the quote), every field moved on or dropped on purpose. No getters: a type that guards something is opaque (`Quote`), a type that is only data has public fields (`Booking`, `Price`). A second quote for the same order can only come from building a second shipment, which the service's `order_id` dedupe prevents.
 
 Derived values are methods, so they cannot disagree with their parts: `Price { base, surcharge }` gives `total()` (half up to 1,000, a `Total` only `Price::total` makes). `promised` is worked out once, in `book`, from the quote's transit.
 
@@ -361,8 +383,11 @@ The run layer chains the steps in spec order:
 
 ```rust
 let (terms, shipment) = build::shipment(calendar, gazetteer, geo, &raw)?;  // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
-let quote = core::quote(&terms, fees, geo, hubs, shipment)?;               // NO_ROUTE, TOO_HEAVY
-core::book(&mut ledger, hubs, quote)                                       // Booking; rejects nothing
+match core::process(&mut ledger, &terms, fees, geo, hubs, shipment) {
+    Ok(booking) => Ok(booking),
+    Err(NotBooked::Rejected(r)) => Err(Reason::from(r)),                    // NO_ROUTE, TOO_HEAVY: an output line
+    Err(NotBooked::OutOfCalendar) => return Err(io::Error::other(OutOfCalendar)),  // the run stops
+}
 ```
 
 Fuel is looked up with the order date (it lives in the terms). TOO_HEAVY uses room on the order date and needs only `Hubs`, so it is pure and has its own step, the last check. The pickup search uses room on later days and runs in `book`.
@@ -432,7 +457,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 
 | Where | Parser | Proves afterwards |
 | --- | --- | --- |
-| startup | `load::load` | data promises (section 4) |
+| startup | `load::load` | every file parses into typed parts; the spec's data promises are built in, not checked (section 4) |
 | edge | serde → `RawOrder` | JSON shape |
 | core | `Calendar::terms` → `Terms` | a fuel board exists, and so a capacity board |
 | edge | province lookup → `ProvinceId` | province exists |
@@ -443,7 +468,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | core | `Parcel::chargeable` → `ChargeableGrams` | the weight the spec charges |
 | core | `route` → `Routing` | a route exists |
 | core | `price` → `Priced` | route and money are worked out |
-| core | `Hubs::fits` → `Quote` | parcel fits the hub on the order date, so booking always finds room |
+| core | `dispatch::quote` → `Quote` | parcel fits the hub on the order date, so booking always finds room |
 | state | `core::book` → `Booking` | capacity was found and taken |
 
 ### Invalid states unrepresentable
@@ -463,7 +488,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | `distance_km` set but vehicle from lane | `Routing` built only by `route` |
 | motorbike on diesel | no fuel field; `Vehicle::fuel()` |
 | unrounded total printed | `Total` only from `Price::total` |
-| booking a parcel that never fits | `book` takes `Quote`, only from `Hubs::fits`, which rejects TOO_HEAVY |
+| booking a parcel that never fits | `book` takes `Quote`, only from `quote`, which rejects TOO_HEAVY |
 | one quote booked twice | `Quote` is not `Clone`; `book` consumes it, and `quote` consumes the `Shipment` |
 | booked but not recorded, or recorded but not booked | both happen inside `Engine::handle`, the only path |
 | duplicate taking capacity | `submit` returns the stored outcome without running the work |
@@ -472,7 +497,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 
 ### Gaps
 
-1. Some guarantees are load-time invariants, not types: booking ends because room never shrinks (checked in `Hubs::new`) and the parcel fit on the order day (`Hubs::fits`). Code that cannot fail by those invariants still has no panic path: a hub missing from a board has room 0 (TOO_HEAVY), and an id out of range reads as "none".
+1. Some guarantees rest on a bound, not a type: booking ends because `quote` bounds the parcel by the room its hub settles at, which holds for any data (section 4). Code that cannot fail by those invariants still has no panic path: a hub missing from a board has room 0 (TOO_HEAVY), and an id out of range reads as "none".
 2. Order *within* a step is discipline: both addresses per input check, `from` before `to` in the mapping group. Covered by one test per adjacent reason pair.
 3. Ids from two loaded data folders could be mixed. There is one per process, so ids are not branded.
 4. Names are an identity stub until normalisation is designed.
@@ -482,7 +507,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 ```
 hub_on(day) = motorbike ? served[origin].motorbike[day >= merger]     (successor compiled in at load)
             : served[origin].truck                          (region of the origin)
-TOO_HEAVY   if g > capacity(hub_on(order day), order day)      checked in Hubs::fits(), pure
+TOO_HEAVY   if g > capacity(hub_on(order day), order day)      checked in quote(), pure
 pickup      = first day d >= order day with remaining(hub_on(d), d) >= g      in book()
 ```
 
@@ -491,7 +516,7 @@ For a `Merged` origin, `successor` is identity, so the same rule covers both sch
 - **Per-hub max segment tree** of remaining grams by day. "First day ≥ d with remaining ≥ g" is O(log D). A linear scan is O(n²) on adversarial input (capacity close to parcel weight). **[decided]** Hand-rolled (about 50 lines, iterative), tested against a naive scan with proptest. Build order: naive scan first, then the tree.
 - The tree grows by doubling and fills new days lazily from `Capacity`.
 - The hub can change during a search at the merger date (Bình Dương → Hồ Chí Minh). `hub_on` is constant within each era, so a search covers at most two trees.
-- Termination: capacity never decreases and TOO_HEAVY rules out `g > cap(order day)`, so a day with room always exists. The horizon is at most `order day + n` days.
+- Termination, for any data: TOO_HEAVY rules out `g > min(cap(order day), cap(settled))`, and from `settled` (the last board or the merger) every day has `cap(settled)`, so an empty day with room always comes. The spec's promise that capacity never decreases makes the second bound a no-op on real data. The horizon is at most `order day + n` days past `settled`.
 
 ## 10. Service: dedupe, ledger and store together
 
@@ -643,7 +668,7 @@ Each step ends with green tests.
 
 | Step | Build | Verified by |
 | --- | --- | --- |
-| 1 | dates, `Timeline`, data parts from data files (exact-string interning) | unit tests, load-time checks |
+| 1 | dates, `Timeline`, data parts from data files (exact-string interning) | unit tests |
 | 2 | pricing functions | spec 2.2 tables, worked-example numbers |
 | 3 | `lane`, Dijkstra, `DistanceMatrix`, `Routing` | 110 km route, NO_ROUTE |
 | 4 | `Ledger` (naive scan, infallible `book`) and `hub_on` | 60 kg hub; Bình Dương → Hồ Chí Minh slip (0016/0017) |
@@ -653,6 +678,10 @@ Each step ends with green tests.
 | 8 | service + SQLite store, IO loop, segment tree | 1M load under 60 s, determinism |
 
 ## 16. Testing
+
+**Policy [decided]: types first, tests for what types cannot rule out.** The design is type-driven to keep the suite small. A test earns its place only for what the types and the flow cannot prevent: arithmetic and spec numbers, algorithms (shortest path, board lookup), parsing untrusted input, data that can still break a promise (`ceiling`, booking ends on a shrinking hub), and the flow end to end. Thin wrappers over a library are not tested (`calendar::next`, `Days::after` only call `time`).
+
+**Plus one happy path [decided]**, as a tutorial for the next developer or agent: `process_prices_quotes_and_books_order_0001` in `quote-core/src/lib.rs`. It builds a two-province world with the real fees and fuel board and order-0001 from public constructors, the way `load` and the edge do, then runs `process`. One test, not one per stage: the stages are covered by it, by the arithmetic tests, and by the worked examples.
 
 | Test | Covers |
 | --- | --- |
@@ -701,8 +730,9 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 - Dates are `time::Date` directly (4 bytes, `Copy`), built with `default-features = false`: no `std`, so no `now()` to call, and the spec's "nothing reads the system clock" holds by construction. Hand-rolled calendar math was dropped: the engine needs only parse, format, next and add, and a well-used crate is cheaper to trust than our own algorithm. `jiff` was rejected because its day arithmetic goes through spans; `time` gives Julian day numbers (`to_julian_day`), which the segment tree can use as indexes. Known leniency: `time` accepts `+2025-06-30`; harmless, since the spec promises real `YYYY-MM-DD` dates.
 - **Out of calendar [decided].** `Date` ends at year 9999, so stepping a day (`calendar::next`) and adding a span (`Days::after`) are checked and return `Result<Date, OutOfCalendar>`. An earlier `Day(i64)` wrapper saturated instead, so the core could not fail and the error appeared only when printing; it was dropped as a hand-rolled type that hid where things actually go wrong. `OutOfCalendar` is not a rejection (the spec has no such reason, and no real order gets there): `book` returns it (checking pickup and promised before it takes capacity), the service turns it into an `io::Error`, and the run stops with "date past the end of the calendar". `Option` is right at the source (`checked_add`, one way to fail); `Result` is right where it becomes an error the caller must see.
 - No reference-data bundle in the core (section 4). Files follow the spec's sections: `calendar.rs` (time and dated rules), `geo.rs`, `pricing.rs`, `dispatch.rs`.
-- Core modules form a chain, no cycles: `lib.rs` (shared vocabulary, `quote`, `book`) ← `geo` ← `calendar` ← `pricing` ← `dispatch` ← `outcome`. Dated things (`FuelBoard`, `RoadRules`) live in `calendar`; what pricing works on (`Parcel`, `Shipment`, `Routing`) lives in `pricing`; `Leg` lives in `geo`, next to the lane and distances it is made of.
-- TOO_HEAVY is its own step, `Hubs::fits` → `Quote`; `book` takes the `Quote` and returns a `Booking`. Both sit behind `core::quote` and `core::book`.
+- **Modules own stages, `lib.rs` chains them [decided].** Each module holds a stage's vocabulary and its stage function: `pricing::price` (`Shipment → Priced`), `dispatch::quote` (`Priced → Quote`), `dispatch::book` (`Quote → Booking`), all free functions of the same shape, `stage(inputs, previous) -> Result<Next, Err>`. `lib.rs` re-exports them and chains them in `process`. An earlier cut put `price` in `lib.rs`; it moved back so each stage sits with the private fields it builds and unpacks, and can be tested alone.
+- Core modules form a chain, no cycles: `lib.rs` (the story and shared vocabulary) ← `geo` ← `calendar` ← `pricing` ← `dispatch` ← `outcome`. Dated things (`FuelBoard`, `RoadRules`) live in `calendar`; what pricing works on (`Parcel`, `Shipment`, `Routing`) lives in `pricing`; `Leg` lives in `geo`, next to the lane and distances it is made of.
+- TOO_HEAVY is its own stage, `quote` → `Quote`; `book` takes the `Quote` and returns a `Booking`.
 - The core has no date text. `YYYY-MM-DD` is a wire format, so parsing and printing live in `edge::text` (used by the edge, the loader and the writer). The core only compares, steps (`next`) and adds `Days`. Core tests use `time::macros::date!`, which checks dates at compile time.
 
 ### Where the code differs from the draft
@@ -712,8 +742,8 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 | `Vehicle::fuel()` | `FuelRule.fuel`, from `fees.json` | the data file holds the fuel type per vehicle (principle 4) |
 | `Routing::vehicle(lane, fees, rules)` | `Mode::ByRoad { km, rules }`; `vehicle(by_lane)`, `extra_days()` | the rules travel with the mode, so callers cannot pass the wrong ones |
 | `DistrictId` from a table | numbered per order by the edge (equal names → equal ids) | districts are not in the data; a global table would grow with the input |
-| TOO_HEAVY inside `price` | its own step, `Hubs::fits`, after `price` | `price` needs no capacity; money saturates instead (section 6) |
-| `Priced` private | `pub(crate)`, consumed whole by `Hubs::fits` | `Quote` holds its own fields rather than wrapping `Priced`; the full destructure means a new `Priced` field must be placed in the `Quote` or dropped on purpose. `Terms`, `Shipment`, `Routing`, `Total`, `ChargeableGrams` stay fully private |
+| TOO_HEAVY inside `price` | its own stage, `quote`, after `price` | `price` needs no capacity; money saturates instead (section 6) |
+| `Priced` private | `pub`, opaque (fields `pub(super)`), consumed whole by `quote` | `Quote` holds its own fields rather than wrapping `Priced`; the full destructure means a new `Priced` field must be placed in the `Quote` or dropped on purpose. `Terms`, `Shipment`, `Routing`, `Total`, `ChargeableGrams` stay fully private |
 | `Era<L>`, `Shipment<L>`, `AnyShipment` | `Terms`, `AddressForm`, `Leg::new<L: Scheme>`, `Shipment { leg, parcel }` | the merger is data, not a core concept (section 5.3) |
 | `Plan` → `Quote` (output record) | `Quote` (priced, ready) → `Booking` (with days) | two concerns: the order makes a quote, the capacity makes a booking (section 6) |
 | `Outcome::{Quoted, Rejected}` | `Result<Booking, Reason>` | the rejection is already the `Err` value everywhere else |
@@ -725,5 +755,5 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 
 - Names: identity stub (section 7).
 - serde rejects numbers beyond `f64` (`1e400`) as a malformed line, which ends the run. Planned fix: `&RawValue` (step 7).
-- Load-time checks still missing: successor hubs on the post-merger board are not required (a missing hub reads as room 0, so TOO_HEAVY).
+- Successor hubs missing from the post-merger board are not reported: a missing hub reads as room 0, so TOO_HEAVY (section 4).
 - `mapping.csv` is split on commas, without CSV quoting.

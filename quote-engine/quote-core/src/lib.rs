@@ -1,4 +1,7 @@
-//! The functional core: no IO and no names. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`Ledger::book(&mut self)`); reaching outside the arguments is not.
+/*! The functional core: no IO and no names. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`book(&mut Ledger, ..)`); reaching outside the arguments is not.
+
+Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`pricing::price`: `Shipment → Priced`; `dispatch::quote`: `Priced → Quote`; `dispatch::book`: `Quote → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
+*/
 #![forbid(unsafe_code)]
 
 pub mod calendar;
@@ -7,8 +10,11 @@ pub mod geo;
 pub mod outcome;
 pub mod pricing;
 
+pub use dispatch::{book, quote};
+pub use pricing::price;
+
 use calendar::{OutOfCalendar, Terms};
-use dispatch::{Booking, Hubs, Ledger, Quote};
+use dispatch::{Booking, Hubs, Ledger};
 use geo::Geo;
 use pricing::{Fees, Shipment};
 
@@ -46,12 +52,105 @@ pub enum Rejection {
     TooHeavy,
 }
 
-/// From the order: every core check, in spec order (NO_ROUTE, then TOO_HEAVY). Pure and independent of bookings, so it can run in parallel. Consumes the shipment, so one shipment makes at most one `Quote`.
-pub fn quote(terms: &Terms, fees: &Fees, geo: &Geo, hubs: &Hubs, s: Shipment) -> Result<Quote, Rejection> {
-    hubs.fits(pricing::price(terms, fees, geo, &s)?)
+// ---- The flow: Shipment → Priced → Quote → Booking, one stage per module
+
+/// Why `process` made no booking: a business answer (an output line; the run goes on) or a machine failure (the run stops). Match it with no wildcard, so neither is taken for the other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotBooked {
+    Rejected(Rejection),
+    OutOfCalendar,
 }
 
-/// From the capacity: takes room on the first day the hub has it, in arrival order. Rejects nothing; fails only with `OutOfCalendar`, a machine error. Consumes the quote, so a quote books once.
-pub fn book(ledger: &mut Ledger, hubs: &Hubs, quote: Quote) -> Result<Booking, OutOfCalendar> {
-    ledger.book(hubs, quote)
+impl From<Rejection> for NotBooked {
+    fn from(r: Rejection) -> NotBooked {
+        NotBooked::Rejected(r)
+    }
+}
+
+impl From<OutOfCalendar> for NotBooked {
+    fn from(_: OutOfCalendar) -> NotBooked {
+        NotBooked::OutOfCalendar
+    }
+}
+
+/// The whole flow for one order, in one process. Across machines, call the steps instead: `price` and `quote` anywhere, `book` where the hub's ledger lives.
+pub fn process(
+    ledger: &mut Ledger,
+    terms: &Terms,
+    fees: &Fees,
+    geo: &Geo,
+    hubs: &Hubs,
+    s: Shipment,
+) -> Result<Booking, NotBooked> {
+    let priced = price(terms, fees, geo, s)?;
+    let quote = quote(hubs, priced)?;
+    Ok(book(ledger, hubs, quote)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use time::macros::date;
+
+    use super::*;
+    use calendar::{Calendar, Fuel, FuelBoard, RoadRules, Timeline};
+    use dispatch::HubRoom;
+    use geo::{DistrictId, Leg, Legacy, ProvinceId, RegionId};
+    use pricing::{Blocks, FuelRule, LaneFee, Parcel, SurchargeRule};
+
+    /** The whole flow on order-0001 of the worked examples: 1,500 g from Bình Dương to Hồ Chí Minh on 2025-06-30. A tutorial: it builds every input from public constructors, the way `load` and the edge do.
+
+    The world: two provinces of one region, the real `fees.json` and first fuel board, merger on 07-01 and roads from 09-01, so this order reads old addresses and picks its vehicle by lane. The spec's answer: SAME_REGION, base 35,000, surcharge 1,050, total 36,000, pickup 06-30, promised 07-02.
+    */
+    #[test]
+    fn process_prices_quotes_and_books_order_0001() {
+        // The tables, built once per run.
+        let (binh_duong, ho_chi_minh, south) = (ProvinceId::new(0), ProvinceId::new(1), RegionId::new(0));
+        let fuel =
+            Timeline::new(vec![(date!(2025 - 06 - 26), FuelBoard { petrol: Dong(21_507), diesel: Dong(19_707) })]);
+        let calendar = Calendar::new(
+            fuel.unwrap(),
+            date!(2025 - 07 - 01),
+            date!(2025 - 09 - 01),
+            RoadRules::new(Km(100), Km(200)).unwrap(),
+        );
+        let geo = Geo::new(vec![south, south], &[]);
+        let lane = |first, extra, vehicle, transit| LaneFee {
+            first_block: Dong(first),
+            per_extra_block: Dong(extra),
+            vehicle,
+            transit: Days(transit),
+        };
+        let fees = Fees {
+            blocks: Blocks::new(Grams(1000), Grams(500)).unwrap(),
+            lanes: [
+                lane(15_000, 3_000, Vehicle::Motorbike, 0), // LOCAL
+                lane(22_000, 4_000, Vehicle::Motorbike, 1), // SAME_PROVINCE
+                lane(30_000, 5_000, Vehicle::Truck, 2),     // SAME_REGION
+                lane(38_000, 6_000, Vehicle::Truck, 3),     // CROSS_REGION
+            ],
+            fuel: [
+                FuelRule { fuel: Fuel::Petrol, reference: Dong(20_000) },
+                FuelRule { fuel: Fuel::Diesel, reference: Dong(18_000) },
+            ],
+            surcharge: SurchargeRule { per_step: 3, cap: 15 },
+        };
+        let board = HubRoom { motorbike: vec![Some(Grams(60_000)); 2], truck: vec![Some(Grams(500_000))] };
+        let boards = Timeline::new(vec![(date!(2025 - 06 - 26), board)]).unwrap();
+        let hubs = Hubs::new(boards, date!(2025 - 07 - 01), &[ho_chi_minh, ho_chi_minh], &[south, south]);
+
+        // The order, as the edge builds it from JSON.
+        let terms = calendar.terms(date!(2025 - 06 - 30)).unwrap();
+        let from = Legacy::new(binh_duong, DistrictId::new(0)); // Thủ Dầu Một
+        let to = Legacy::new(ho_chi_minh, DistrictId::new(1)); // Quận 1
+        let parcel = Parcel::Weighed(NonZeroU64::new(1500).unwrap());
+        let shipment = Shipment::new(Leg::new(&geo, from, to), parcel);
+
+        let booking = process(&mut Ledger::default(), &terms, &fees, &geo, &hubs, shipment).unwrap();
+        assert_eq!(booking.lane, geo::Lane::SameRegion); // two provinces, one region
+        assert_eq!(booking.price, pricing::Price { base: Dong(35_000), surcharge: Dong(1_050) }); // 30,000 + one extra block; diesel 19,707: one step of 3%
+        assert_eq!(Dong::from(booking.price.total()), Dong(36_000));
+        assert_eq!((booking.pickup, booking.promised), (date!(2025 - 06 - 30), date!(2025 - 07 - 02))); // SAME_REGION: 2 days
+    }
 }

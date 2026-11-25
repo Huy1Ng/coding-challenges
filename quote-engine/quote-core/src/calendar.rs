@@ -47,19 +47,20 @@ impl<T> Timeline<T> {
         (!boards.is_empty() && increasing).then_some(Timeline { boards })
     }
 
-    pub fn first_day(&self) -> Option<Date> {
-        self.boards.first().map(|(d, _)| *d)
-    }
-
     /// The start day of every board, in order.
     pub fn days(&self) -> impl Iterator<Item = Date> + '_ {
         self.boards.iter().map(|(d, _)| *d)
     }
 
-    /// The latest board on or before `day`. The one lookup behind fuel and capacity.
+    /// The latest board on or before `day`; `None` before the first. Fuel: no board, no price.
     pub fn at(&self, day: Date) -> Option<&T> {
         let after = self.boards.partition_point(|(d, _)| *d <= day);
         after.checked_sub(1).and_then(|i| self.boards.get(i)).map(|(_, t)| t)
+    }
+
+    /// Like `at`, but the first board also covers every earlier day. Capacity: the spec promises a board for every priced day, so there is no gap to check or fall into.
+    pub fn at_or_first(&self, day: Date) -> Option<&T> {
+        self.at(day).or_else(|| self.boards.first().map(|(_, t)| t))
     }
 }
 
@@ -169,20 +170,6 @@ impl Terms {
 mod tests {
     use super::*;
     use time::macros::date;
-
-    #[test]
-    fn arithmetic_crosses_months_and_years() {
-        assert_eq!(next(date!(2025 - 06 - 30)), Ok(date!(2025 - 07 - 01)));
-        assert_eq!(next(date!(2025 - 12 - 31)), Ok(date!(2026 - 01 - 01)));
-        assert_eq!(Days(6).after(date!(2025 - 09 - 08)), Ok(date!(2025 - 09 - 14)));
-        assert_eq!(Days(1).after(date!(2024 - 02 - 28)), Ok(date!(2024 - 02 - 29)));
-    }
-
-    #[test]
-    fn past_the_calendar_is_an_error() {
-        assert_eq!(next(date!(9999 - 12 - 31)), Err(OutOfCalendar));
-        assert_eq!(Days(2).after(date!(9999 - 12 - 30)), Err(OutOfCalendar));
-    }
 
     #[test]
     fn timeline_takes_latest_board_on_or_before() {

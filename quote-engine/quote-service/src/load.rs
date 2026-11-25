@@ -14,7 +14,7 @@ use crate::edge::gazetteer::Gazetteer;
 use crate::edge::name::normalise;
 use quote_core::calendar::{Calendar, Fuel, FuelBoard, RoadRules, Timeline};
 use quote_core::dispatch::{HubRoom, Hubs};
-use quote_core::geo::{Geo, Lane, Merged, ProvinceId, RegionId, Scheme, WardId};
+use quote_core::geo::{Geo, Lane, Merged, ProvinceId, RegionId, WardId};
 use quote_core::pricing::{Blocks, Fees, FuelRule, LaneFee, SurchargeRule};
 use quote_core::{Days, Dong, Grams, Km, Vehicle};
 use time::Date;
@@ -64,16 +64,12 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let capacity = capacity(json(dir, "capacity.json")?, names.len(), regions.len(), &province, &region)?;
     let roads = roads(json(dir, "roads.json")?, &province)?;
 
-    if capacity.first_day() > fuel.first_day() {
-        return fail("the first capacity board is later than the first fuel board");
-    }
-
     let Mapping { merger, successor, old_wards, new_wards } = mapping;
     gaz.old_wards = old_wards;
     gaz.new_wards = new_wards;
     Ok(DataFolder {
         calendar: Calendar::new(fuel, merger, roads.from, roads.rules),
-        hubs: Hubs::new(capacity, merger, &successor, &region_of).map_err(LoadError)?,
+        hubs: Hubs::new(capacity, merger, &successor, &region_of),
         geo: Geo::new(region_of, &roads.edges),
         fees,
         gazetteer: gaz,
@@ -232,7 +228,7 @@ struct Mapping {
     new_wards: HashMap<ProvinceId, HashMap<String, Merged>>,
 }
 
-/// mapping.csv: one merger date on every row; all wards of an old province go to one new province; all old wards of a new ward come from one old province.
+/// mapping.csv. The spec promises one merger date, one new province per old province, and one old province per new ward: the mapping is a function. Taken at its word: the first row for each key wins, nothing is checked.
 fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<Mapping> {
     let mut lines = csv.lines().filter(|l| !l.trim().is_empty());
     let header: Vec<&str> = lines.next().unwrap_or_default().split(',').map(str::trim).collect();
@@ -262,19 +258,12 @@ fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<Provi
         let field = |i: usize| f.get(i).copied().ok_or_else(|| LoadError(format!("mapping.csv: bad row {line}")));
         let [op, od, ow, np, nw, eff] = [field(op)?, field(od)?, field(ow)?, field(np)?, field(nw)?, field(eff)?];
         let (old_p, new_p, date) = (province(op)?, province(np)?, day(eff)?);
-        if *merger.get_or_insert(date) != date {
-            return fail("mapping.csv: two merger dates");
-        }
-        if *successor.entry(old_p).or_insert(new_p) != new_p {
-            return fail(format!("mapping.csv: {op} goes to two provinces"));
-        }
+        merger.get_or_insert(date);
+        successor.entry(old_p).or_insert(new_p);
         let ward = *new_wards.entry(new_p).or_default().entry(normalise(nw).to_owned()).or_insert_with(|| {
             ward_count += 1;
             Merged::new(new_p, WardId::new(ward_count - 1), old_p)
         });
-        if ward.depot() != old_p {
-            return fail(format!("mapping.csv: new ward {nw} comes from two old provinces"));
-        }
         old_wards
             .entry(old_p)
             .or_default()
@@ -315,17 +304,9 @@ struct Roads {
     edges: Vec<(ProvinceId, ProvinceId, Km)>,
 }
 
-/// No two roads join the same pair (spec 2.1).
+/// The spec promises no two roads join the same pair; nothing depends on it, since the shortest path takes the shorter of two.
 fn roads(f: RoadsFile, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<Roads> {
-    let mut edges = Vec::with_capacity(f.roads.len());
-    let mut pairs = std::collections::HashSet::new();
-    for r in &f.roads {
-        let (a, b) = (province(&r.from)?, province(&r.to)?);
-        if !pairs.insert((a.index().min(b.index()), a.index().max(b.index()))) {
-            return fail(format!("roads.json: two roads join {} and {}", r.from, r.to));
-        }
-        edges.push((a, b, Km(r.km)));
-    }
+    let edges = f.roads.iter().map(|r| Ok((province(&r.from)?, province(&r.to)?, Km(r.km)))).collect::<Result<_>>()?;
     let Some(rules) = RoadRules::new(Km(f.motorbike_max_km), Km(f.extra_day_km)) else {
         return fail("roads.json: extra_day_km must be positive");
     };

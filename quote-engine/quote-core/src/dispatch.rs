@@ -34,20 +34,13 @@ struct Served {
 pub struct Hubs {
     boards: Timeline<HubRoom>,
     merger: Date,
+    settled: Date,       // the last day anything changes: from it, every hub's room is constant
     served: Vec<Served>, // by ProvinceId
 }
 
 impl Hubs {
-    /** Hubs follow provinces: from the merger a motorbike order uses the hub of its new province (`successor`), even when the order itself is older. Truck hubs never change.
-
-    Checks the spec's promise that a hub never gets smaller on a later day (2.1), along the hubs that serve each province: whenever a board or the merger changes what serves it, the room does not shrink. `Ledger::book` relies on it to end.
-    */
-    pub fn new(
-        boards: Timeline<HubRoom>,
-        merger: Date,
-        successor: &[ProvinceId],
-        region_of: &[RegionId],
-    ) -> Result<Self, String> {
+    /// Hubs follow provinces: from the merger a motorbike order uses the hub of its new province (`successor`), even when the order itself is older. Truck hubs never change. Cannot fail: nothing about the boards is checked here (see `quote`).
+    pub fn new(boards: Timeline<HubRoom>, merger: Date, successor: &[ProvinceId], region_of: &[RegionId]) -> Self {
         let served = successor
             .iter()
             .zip(region_of)
@@ -58,13 +51,8 @@ impl Hubs {
                 truck: Hub::Region(region),
             })
             .collect();
-        let hubs = Hubs { boards, merger, served };
-        hubs.check_never_shrinks()?;
-        Ok(hubs)
-    }
-
-    pub fn first_day(&self) -> Option<Date> {
-        self.boards.first_day()
+        let settled = boards.days().chain([merger]).max().unwrap_or(merger);
+        Hubs { boards, merger, settled, served }
     }
 
     fn hub_on(&self, vehicle: Vehicle, origin: ProvinceId, day: Date) -> Option<Hub> {
@@ -78,7 +66,7 @@ impl Hubs {
 
     /// Daily room of `hub` on `day`. `None` when the hub is not on the board.
     fn room(&self, hub: Hub, day: Date) -> Option<Grams> {
-        let board = self.boards.at(day)?;
+        let board = self.boards.at_or_first(day)?;
         match hub {
             Hub::Province(p) => board.motorbike.get(p.index()).copied().flatten(),
             Hub::Region(r) => board.truck.get(r.index()).copied().flatten(),
@@ -90,33 +78,27 @@ impl Hubs {
         self.hub_on(vehicle, origin, day).and_then(|hub| self.room(hub, day)).unwrap_or_default()
     }
 
-    fn check_never_shrinks(&self) -> Result<(), String> {
-        let mut changes: Vec<Date> = self.boards.days().chain([self.merger]).collect();
-        changes.sort();
-        changes.dedup();
-        for p in (0..self.served.len()).map(ProvinceId::new) {
-            for vehicle in [Vehicle::Motorbike, Vehicle::Truck] {
-                let rooms: Vec<Grams> = changes.iter().map(|&d| self.room_for(vehicle, p, d)).collect();
-                if rooms.windows(2).any(|w| matches!(w, [a, b] if b < a)) {
-                    return Err(format!("capacity.json: the {vehicle:?} hub of province #{} shrinks", p.index()));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// TOO_HEAVY, the last check: heavier than the daily room of its hub on the order day.
-    /// Takes `Priced` apart with no `..`, so a field added to it must be placed in the `Quote` or dropped here on purpose.
-    pub(super) fn fits(&self, p: Priced) -> Result<Quote, Rejection> {
-        let Priced { lane, routing, vehicle, origin, day, chargeable, price, transit } = p;
-        if Grams::from(chargeable) > self.room_for(vehicle, origin, day) {
-            return Err(Rejection::TooHeavy);
-        }
-        Ok(Quote { lane, distance: routing.distance(), vehicle, origin, day, chargeable, price, transit })
+    /// The heaviest parcel that can be quoted on `day`: the room on that day, or the room it settles at if smaller.
+    fn ceiling(&self, vehicle: Vehicle, origin: ProvinceId, day: Date) -> Grams {
+        self.room_for(vehicle, origin, day).min(self.room_for(vehicle, origin, self.settled))
     }
 }
 
-/** A priced order that fits its hub on the order day: valid, and ready to send on the earliest day with room. Only `Hubs::fits` makes one, and it depends on no booking, so quotes can be made in parallel and never go stale.
+/** Stage `Priced → Quote`: TOO_HEAVY, the last check. Pure and independent of bookings, so quotes can be made in parallel and never go stale.
+
+Heavier than the daily room of its hub on the order day, or than the room it settles at, is TOO_HEAVY. The second bound is what lets `book` end for any data. From `settled` on, the room is constant forever, so a parcel that fits it finds an empty day. The spec promises a hub never gets smaller (2.1), so on real data the settled room is never the smaller one and the answer is the spec's; on data that breaks the promise it is still an answer, not a hang.
+
+Takes `Priced` apart with no `..`, so a field added to it must be placed in the `Quote` or dropped here on purpose.
+*/
+pub fn quote(hubs: &Hubs, priced: Priced) -> Result<Quote, Rejection> {
+    let Priced { lane, routing, vehicle, origin, day, chargeable, price, transit } = priced;
+    if Grams::from(chargeable) > hubs.ceiling(vehicle, origin, day) {
+        return Err(Rejection::TooHeavy);
+    }
+    Ok(Quote { lane, distance: routing.distance(), vehicle, origin, day, chargeable, price, transit })
+}
+
+/** A priced order that fits its hub on the order day: valid, and ready to send on the earliest day with room. Only `quote` makes one, and it depends on no booking, so quotes can be made in parallel and never go stale.
 
 Opaque: private fields, no methods. It goes into `book` and comes out as a `Booking`, so nothing can change the weight `book` takes capacity by. Not `Clone`: `book` consumes it, so one quote books at most once.
 */
@@ -138,26 +120,24 @@ pub struct Ledger {
     taken: HashMap<(Hub, Date), Grams>,
 }
 
-impl Ledger {
-    /** Finds room for sure: the quote fits its hub on the order day, and `Hubs::new` proved the room never shrinks on later days.
+/** Stage `Quote → Booking`: takes room on the first day the hub has it, in arrival order. Rejects nothing. Finds room for sure: the quote fits the room its hub settles at (`quote`), and from `settled` on there are endless days with that room.
 
-    Fails only with `OutOfCalendar`, a machine error, not a rejection: the pickup or promised day lies past year 9999. Both days are worked out before capacity is taken, so a failure leaves the ledger as it was.
-    */
-    pub(super) fn book(&mut self, hubs: &Hubs, quote: Quote) -> Result<Booking, OutOfCalendar> {
-        let Quote { lane, distance, vehicle, origin, day: order_day, chargeable, price, transit } = quote;
-        let Grams(g) = chargeable.into();
-        let mut day = order_day;
-        loop {
-            if let Some(hub) = hubs.hub_on(vehicle, origin, day) {
-                let after = Grams(self.taken.get(&(hub, day)).map_or(0, |t| t.0).saturating_add(g));
-                if after <= hubs.room_for(vehicle, origin, day) {
-                    let promised = transit.after(day)?;
-                    self.taken.insert((hub, day), after);
-                    return Ok(Booking { lane, chargeable, price, distance, pickup: day, promised });
-                }
+Fails only with `OutOfCalendar`, a machine error, not a rejection: the pickup or promised day lies past year 9999. Both days are worked out before capacity is taken, so a failure leaves the ledger as it was.
+*/
+pub fn book(ledger: &mut Ledger, hubs: &Hubs, quote: Quote) -> Result<Booking, OutOfCalendar> {
+    let Quote { lane, distance, vehicle, origin, day: order_day, chargeable, price, transit } = quote;
+    let Grams(g) = chargeable.into();
+    let mut day = order_day;
+    loop {
+        if let Some(hub) = hubs.hub_on(vehicle, origin, day) {
+            let after = Grams(ledger.taken.get(&(hub, day)).map_or(0, |t| t.0).saturating_add(g));
+            if after <= hubs.room_for(vehicle, origin, day) {
+                let promised = transit.after(day)?;
+                ledger.taken.insert((hub, day), after);
+                return Ok(Booking { lane, chargeable, price, distance, pickup: day, promised });
             }
-            day = calendar::next(day)?;
         }
+        day = calendar::next(day)?;
     }
 }
 
@@ -170,4 +150,54 @@ pub struct Booking {
     pub distance: Distance,
     pub pickup: Date,
     pub promised: Date,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use time::macros::date;
+
+    use super::*;
+    use crate::Dong;
+    use crate::pricing::Parcel;
+
+    /// One province in one region. Its motorbike hub has 60 kg a day from 06-26, then only 10 kg from 06-28: data that breaks the spec's promise that a hub never gets smaller.
+    fn shrinking() -> Hubs {
+        let board = |kg: u64| HubRoom { motorbike: vec![Some(Grams(kg * 1000))], truck: vec![Some(Grams(0))] };
+        let boards =
+            Timeline::new(vec![(date!(2025 - 06 - 26), board(60)), (date!(2025 - 06 - 28), board(10))]).unwrap();
+        Hubs::new(boards, date!(2030 - 01 - 01), &[ProvinceId::new(0)], &[RegionId::new(0)])
+    }
+
+    fn quoted(kg: u64, day: Date) -> Quote {
+        Quote {
+            lane: Lane::Local,
+            distance: Distance::ByLane,
+            vehicle: Vehicle::Motorbike,
+            origin: ProvinceId::new(0),
+            day,
+            chargeable: Parcel::Weighed(NonZeroU64::new(kg * 1000).unwrap()).chargeable(),
+            price: Price { base: Dong(0), surcharge: Dong(0) },
+            transit: Days(1),
+        }
+    }
+
+    #[test]
+    fn the_ceiling_is_the_room_it_settles_at_when_that_is_smaller() {
+        let hubs = shrinking();
+        let ceiling = |day| hubs.ceiling(Vehicle::Motorbike, ProvinceId::new(0), day);
+        assert_eq!(ceiling(date!(2025 - 06 - 26)), Grams(10_000)); // 60 kg that day, but it settles at 10
+        assert_eq!(ceiling(date!(2025 - 06 - 20)), Grams(10_000)); // before the first board: the first board covers it
+    }
+
+    #[test]
+    fn booking_ends_even_when_the_room_shrinks() {
+        let (hubs, mut ledger) = (shrinking(), Ledger::default());
+        let pickups: Vec<Date> =
+            (0..14).map(|_| book(&mut ledger, &hubs, quoted(10, date!(2025 - 06 - 26))).unwrap().pickup).collect();
+        let on = |day| pickups.iter().filter(|&&d| d == day).count();
+        assert_eq!((on(date!(2025 - 06 - 26)), on(date!(2025 - 06 - 27))), (6, 6)); // 60 kg a day
+        assert_eq!((on(date!(2025 - 06 - 28)), on(date!(2025 - 06 - 29))), (1, 1)); // then 10 kg a day
+    }
 }

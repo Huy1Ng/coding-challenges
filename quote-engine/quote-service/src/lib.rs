@@ -17,7 +17,9 @@ use std::path::Path;
 
 use crate::edge::{build, output, raw::RawOrder};
 use crate::load::{DataFolder, LoadError};
-use quote_core::dispatch::{Booking, Ledger, Quote};
+use quote_core::NotBooked;
+use quote_core::calendar::OutOfCalendar;
+use quote_core::dispatch::{Booking, Ledger};
 use quote_core::outcome::Reason;
 use store::Store;
 
@@ -44,10 +46,7 @@ impl Engine {
         if let Some(first) = self.store.result(&raw.order_id).map_err(io::Error::other)? {
             return output::replay(out, &first);
         }
-        let outcome: Result<Booking, Reason> = match evaluate(&self.data, &raw) {
-            Ok(quote) => Ok(quote_core::book(&mut self.ledger, &self.data.hubs, quote).map_err(io::Error::other)?),
-            Err(reason) => Err(reason),
-        };
+        let outcome = evaluate(&self.data, &mut self.ledger, &raw)?;
         let start = out.len();
         output::write(out, &raw.order_id, outcome, false)?;
         let written = out
@@ -63,9 +62,16 @@ impl Engine {
     }
 }
 
-/// Every check, in spec order. Pure: reads only the data folder.
-fn evaluate(data: &DataFolder, raw: &RawOrder) -> Result<Quote, Reason> {
+/// Every check in spec order, then the booking. The edge's reasons and the core's come back as one `Reason`, an output line; running out of calendar is an `io::Error`, which stops the run.
+fn evaluate(data: &DataFolder, ledger: &mut Ledger, raw: &RawOrder) -> io::Result<Result<Booking, Reason>> {
     let DataFolder { calendar, geo, fees, hubs, gazetteer } = data;
-    let (terms, shipment) = build::shipment(calendar, gazetteer, geo, raw)?; // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
-    Ok(quote_core::quote(&terms, fees, geo, hubs, shipment)?) // NO_ROUTE, TOO_HEAVY
+    let (terms, shipment) = match build::shipment(calendar, gazetteer, geo, raw) {
+        Ok(built) => built,
+        Err(reason) => return Ok(Err(reason)), // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
+    };
+    match quote_core::process(ledger, &terms, fees, geo, hubs, shipment) {
+        Ok(booking) => Ok(Ok(booking)),
+        Err(NotBooked::Rejected(r)) => Ok(Err(Reason::from(r))), // NO_ROUTE, TOO_HEAVY
+        Err(NotBooked::OutOfCalendar) => Err(io::Error::other(OutOfCalendar)),
+    }
 }

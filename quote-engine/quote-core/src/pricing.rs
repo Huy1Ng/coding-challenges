@@ -121,7 +121,7 @@ impl Dims {
 
 // ---- Shipments
 
-/// What is sent and how far: the leg and the parcel. Not `Clone`: `quote` consumes it.
+/// What is sent and how far: the leg and the parcel. Not `Clone`: `price` consumes it.
 pub struct Shipment {
     leg: Leg,
     parcel: Parcel,
@@ -227,9 +227,9 @@ impl From<Total> for Dong {
     }
 }
 
-/// Everything worked out from the order, before TOO_HEAVY. Internal to the core: only `price` builds one, and `Hubs::fits` takes it apart, every field, into a `Quote`.
+/// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `dispatch::quote` takes it apart, every field, into a `Quote`. Not `Clone`: one shipment, one priced, one quote.
 #[derive(Debug)]
-pub(crate) struct Priced {
+pub struct Priced {
     pub(super) lane: Lane,
     pub(super) routing: Routing,
     pub(super) vehicle: Vehicle,
@@ -240,13 +240,14 @@ pub(crate) struct Priced {
     pub(super) transit: Days, // lane transit plus extra days for distance
 }
 
-/// Pure: reads only the terms, `Fees` and `Geo`. Rejects with NO_ROUTE; TOO_HEAVY is the next step (`Hubs::fits`).
-pub(super) fn price(terms: &Terms, fees: &Fees, geo: &Geo, s: &Shipment) -> Result<Priced, Rejection> {
-    let lane = s.leg.lane();
+/// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. Rejects with NO_ROUTE.
+pub fn price(terms: &Terms, fees: &Fees, geo: &Geo, s: Shipment) -> Result<Priced, Rejection> {
+    let Shipment { leg, parcel } = s;
+    let lane = leg.lane();
     let fee = fees.lane(lane);
-    let routing = route(terms, geo, &s.leg)?;
+    let routing = route(terms, geo, &leg)?;
     let vehicle = routing.vehicle(fee.vehicle);
-    let g = s.parcel.chargeable();
+    let g = parcel.chargeable();
     let base = base_fee(fee, &fees.blocks, g);
     let fuel = fees.fuel(vehicle);
     let surcharge = surcharge(base, terms.fuel().price(fuel.fuel), fuel, &fees.surcharge);
@@ -254,7 +255,7 @@ pub(super) fn price(terms: &Terms, fees: &Fees, geo: &Geo, s: &Shipment) -> Resu
         lane,
         routing,
         vehicle,
-        origin: s.leg.origin(),
+        origin: leg.origin(),
         day: terms.day(),
         chargeable: g,
         price: Price { base, surcharge },
