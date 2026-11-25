@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use time::Date;
 
 use super::calendar::{self, OutOfCalendar, Timeline};
-use super::geo::{Lane, ProvinceId, RegionId};
+use super::geo::{Lane, PerProvince, PerRegion, ProvinceId, RegionId};
 use super::pricing::{ChargeableGrams, Distance, Price, Priced};
 use super::{Days, Grams, Rejection, Vehicle};
 
@@ -18,8 +18,8 @@ pub enum Hub {
 
 /// One capacity board. `None`: the hub is not on this board (retired by the merger).
 pub struct HubRoom {
-    pub motorbike: Vec<Option<Grams>>, // by ProvinceId
-    pub truck: Vec<Option<Grams>>,     // by RegionId
+    pub motorbike: PerProvince<Option<Grams>>,
+    pub truck: PerRegion<Option<Grams>>,
 }
 
 /// The hubs that serve one origin province.
@@ -34,29 +34,34 @@ struct Served {
 pub struct Hubs {
     boards: Timeline<HubRoom>,
     merger: Date,
-    settled: Date,       // the last day anything changes: from it, every hub's room is constant
-    served: Vec<Served>, // by ProvinceId
+    settled: Date, // the last day anything changes: from it, every hub's room is constant
+    served: PerProvince<Served>,
 }
 
 impl Hubs {
     /// Hubs follow provinces: from the merger a motorbike order uses the hub of its new province (`successor`), even when the order itself is older. Truck hubs never change. Cannot fail: nothing about the boards is checked here (see `quote`).
-    pub fn new(boards: Timeline<HubRoom>, merger: Date, successor: &[ProvinceId], region_of: &[RegionId]) -> Self {
+    pub fn new(
+        boards: Timeline<HubRoom>,
+        merger: Date,
+        successor: &PerProvince<ProvinceId>,
+        region_of: &PerProvince<RegionId>,
+    ) -> Self {
         let served = successor
             .iter()
-            .zip(region_of)
-            .enumerate()
-            .map(|(p, (&next, &region))| Served {
-                motorbike_before: Hub::Province(ProvinceId::new(p)),
+            .zip(region_of.iter())
+            .map(|((p, &next), (_, &region))| Served {
+                motorbike_before: Hub::Province(p),
                 motorbike_after: Hub::Province(next),
                 truck: Hub::Region(region),
             })
             .collect();
+        let served = PerProvince::from_vec(served);
         let settled = boards.days().chain([merger]).max().unwrap_or(merger);
         Hubs { boards, merger, settled, served }
     }
 
     fn hub_on(&self, vehicle: Vehicle, origin: ProvinceId, day: Date) -> Option<Hub> {
-        let s = self.served.get(origin.index())?;
+        let s = self.served.get(origin)?;
         Some(match vehicle {
             Vehicle::Motorbike if day >= self.merger => s.motorbike_after,
             Vehicle::Motorbike => s.motorbike_before,
@@ -68,8 +73,8 @@ impl Hubs {
     fn room(&self, hub: Hub, day: Date) -> Option<Grams> {
         let board = self.boards.at_or_first(day)?;
         match hub {
-            Hub::Province(p) => board.motorbike.get(p.index()).copied().flatten(),
-            Hub::Region(r) => board.truck.get(r.index()).copied().flatten(),
+            Hub::Province(p) => board.motorbike.get(p).copied().flatten(),
+            Hub::Region(r) => board.truck.get(r).copied().flatten(),
         }
     }
 
@@ -164,10 +169,18 @@ mod tests {
 
     /// One province in one region. Its motorbike hub has 60 kg a day from 06-26, then only 10 kg from 06-28: data that breaks the spec's promise that a hub never gets smaller.
     fn shrinking() -> Hubs {
-        let board = |kg: u64| HubRoom { motorbike: vec![Some(Grams(kg * 1000))], truck: vec![Some(Grams(0))] };
+        let board = |kg: u64| HubRoom {
+            motorbike: PerProvince::from_vec(vec![Some(Grams(kg * 1000))]),
+            truck: PerRegion::from_vec(vec![Some(Grams(0))]),
+        };
         let boards =
             Timeline::new(vec![(date!(2025 - 06 - 26), board(60)), (date!(2025 - 06 - 28), board(10))]).unwrap();
-        Hubs::new(boards, date!(2030 - 01 - 01), &[ProvinceId::new(0)], &[RegionId::new(0)])
+        Hubs::new(
+            boards,
+            date!(2030 - 01 - 01),
+            &PerProvince::from_vec(vec![ProvinceId::new(0)]),
+            &PerProvince::from_vec(vec![RegionId::new(0)]),
+        )
     }
 
     fn quoted(kg: u64, day: Date) -> Quote {
@@ -177,7 +190,7 @@ mod tests {
             vehicle: Vehicle::Motorbike,
             origin: ProvinceId::new(0),
             day,
-            chargeable: Parcel::Weighed(NonZeroU64::new(kg * 1000).unwrap()).chargeable(),
+            chargeable: Parcel::WeightOnly(NonZeroU64::new(kg * 1000).unwrap()).chargeable(),
             price: Price { base: Dong(0), surcharge: Dong(0) },
             transit: Days(1),
         }

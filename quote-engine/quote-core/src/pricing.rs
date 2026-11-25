@@ -5,8 +5,8 @@ use std::num::NonZeroU64;
 use time::Date;
 
 use super::calendar::{Fuel, RoadRules, Terms};
-use super::geo::{Geo, Lane, Leg, ProvinceId};
-use super::{Days, Dong, Grams, Km, Percent, Rejection, Vehicle};
+use super::geo::{Deliveries, Geo, Lane, Leg, PerLane, ProvinceId};
+use super::{Days, Dong, Grams, Km, PerVehicle, Percent, Rejection, Vehicle};
 
 // Money stays in whole dong and saturates instead of overflowing: only an absurd parcel gets near `u64::MAX`, and TOO_HEAVY rejects it right after pricing, so a saturated amount is never printed.
 
@@ -17,32 +17,13 @@ const FUEL_STEP: u64 = 1_000;
 /// Spec 2.2 step 4: the total is rounded to the nearest 1,000 VND, half up.
 const TOTAL_STEP: u64 = 1_000;
 
-// ---- Fees (fees.json) and fuel prices (fuel-prices.json)
+// ---- Fees (from fees.json): money only. Fuel prices are dated (`calendar::FuelBoard`); how a lane delivers is `geo::Delivery`.
 
 pub struct Fees {
     pub blocks: Blocks,
-    pub lanes: [LaneFee; 4], // Local, SameProvince, SameRegion, CrossRegion
-    pub fuel: [FuelRule; 2], // Motorbike, Truck
+    pub rates: PerLane<Rate>,
+    pub fuel: PerVehicle<FuelRule>,
     pub surcharge: SurchargeRule,
-}
-
-impl Fees {
-    pub fn lane(&self, l: Lane) -> &LaneFee {
-        let [local, same_province, same_region, cross_region] = &self.lanes;
-        match l {
-            Lane::Local => local,
-            Lane::SameProvince => same_province,
-            Lane::SameRegion => same_region,
-            Lane::CrossRegion => cross_region,
-        }
-    }
-    pub fn fuel(&self, v: Vehicle) -> &FuelRule {
-        let [motorbike, truck] = &self.fuel;
-        match v {
-            Vehicle::Motorbike => motorbike,
-            Vehicle::Truck => truck,
-        }
-    }
 }
 
 /// The first block and the size of every extra block.
@@ -57,13 +38,13 @@ impl Blocks {
     }
 }
 
-pub struct LaneFee {
+/// A lane's price: the first block, and each extra block started.
+pub struct Rate {
     pub first_block: Dong,
     pub per_extra_block: Dong,
-    pub vehicle: Vehicle,
-    pub transit: Days,
 }
 
+/// What a vehicle burns, and the fuel price above which its surcharge starts.
 pub struct FuelRule {
     pub fuel: Fuel,
     pub reference: Dong,
@@ -79,7 +60,7 @@ pub struct SurchargeRule {
 /// Grams in the input, positive.
 #[derive(Clone, Copy, Debug)]
 pub enum Parcel {
-    Weighed(NonZeroU64),
+    WeightOnly(NonZeroU64),
     Measured { weight: NonZeroU64, dims: Dims },
 }
 
@@ -101,7 +82,7 @@ impl Parcel {
     /// The larger of actual and volume weight (l × w × h / 5, rounded up). Saturates instead of overflowing, so an absurd parcel is simply too heavy.
     pub fn chargeable(&self) -> ChargeableGrams {
         match *self {
-            Parcel::Weighed(weight) => ChargeableGrams(Grams(weight.get())),
+            Parcel::WeightOnly(weight) => ChargeableGrams(Grams(weight.get())),
             Parcel::Measured { weight, dims: Dims(dims) } => {
                 let [l, w, h] = dims.map(|x| u128::from(x.get()));
                 let cm3 = l.checked_mul(w).and_then(|lw| lw.checked_mul(h)).unwrap_or(u128::MAX);
@@ -186,11 +167,11 @@ impl Routing {
 // ---- The steps
 
 /// First block, plus one `per_extra_block` for every started extra block.
-pub fn base_fee(fee: &LaneFee, blocks: &Blocks, g: ChargeableGrams) -> Dong {
+pub fn base_fee(rate: &Rate, blocks: &Blocks, g: ChargeableGrams) -> Dong {
     let Grams(g) = g.into();
     let over = g.saturating_sub(blocks.first.0);
     let extra_blocks = over / blocks.extra + u64::from(over % blocks.extra != 0); // started blocks; cannot overflow
-    Dong(fee.first_block.0.saturating_add(fee.per_extra_block.0.saturating_mul(extra_blocks)))
+    Dong(rate.first_block.0.saturating_add(rate.per_extra_block.0.saturating_mul(extra_blocks)))
 }
 
 /// `per_step` percent of the base per full step above the reference, capped, rounded down.
@@ -210,19 +191,19 @@ pub struct Price {
 
 impl Price {
     /// Base plus surcharge, to the nearest 1,000 dong, half up.
-    pub fn total(&self) -> Total {
+    pub fn total(&self) -> RoundedTotal {
         let (Dong(base), Dong(surcharge)) = (self.base, self.surcharge);
         let sum = base.saturating_add(surcharge);
-        Total(Dong(sum.saturating_add(TOTAL_STEP / 2) / TOTAL_STEP * TOTAL_STEP))
+        RoundedTotal(Dong(sum.saturating_add(TOTAL_STEP / 2) / TOTAL_STEP * TOTAL_STEP))
     }
 }
 
-/// A rounded amount. The field is private and only `Price::total` makes one, so code that takes a `Total` cannot be handed an unrounded value. It converts into `Dong`, never the other way.
+/// A rounded amount. The field is private and only `Price::total` makes one, so code that takes a `RoundedTotal` cannot be handed an unrounded value. It converts into `Dong`, never the other way.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Total(Dong);
+pub struct RoundedTotal(Dong);
 
-impl From<Total> for Dong {
-    fn from(t: Total) -> Dong {
+impl From<RoundedTotal> for Dong {
+    fn from(t: RoundedTotal) -> Dong {
         t.0
     }
 }
@@ -241,15 +222,15 @@ pub struct Priced {
 }
 
 /// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. Rejects with NO_ROUTE.
-pub fn price(terms: &Terms, fees: &Fees, geo: &Geo, s: Shipment) -> Result<Priced, Rejection> {
+pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, geo: &Geo, s: Shipment) -> Result<Priced, Rejection> {
     let Shipment { leg, parcel } = s;
     let lane = leg.lane();
-    let fee = fees.lane(lane);
+    let delivery = deliveries.get(lane);
     let routing = route(terms, geo, &leg)?;
-    let vehicle = routing.vehicle(fee.vehicle);
+    let vehicle = routing.vehicle(delivery.vehicle);
     let g = parcel.chargeable();
-    let base = base_fee(fee, &fees.blocks, g);
-    let fuel = fees.fuel(vehicle);
+    let base = base_fee(fees.rates.get(lane), &fees.blocks, g);
+    let fuel = fees.fuel.get(vehicle);
     let surcharge = surcharge(base, terms.fuel().price(fuel.fuel), fuel, &fees.surcharge);
     Ok(Priced {
         lane,
@@ -259,7 +240,7 @@ pub fn price(terms: &Terms, fees: &Fees, geo: &Geo, s: Shipment) -> Result<Price
         day: terms.day(),
         chargeable: g,
         price: Price { base, surcharge },
-        transit: Days(fee.transit.0.saturating_add(routing.extra_days().0)),
+        transit: Days(delivery.transit.0.saturating_add(routing.extra_days().0)),
     })
 }
 
@@ -271,8 +252,8 @@ mod tests {
         NonZeroU64::new(x).unwrap()
     }
 
-    fn fee(first: u64, extra: u64) -> LaneFee {
-        LaneFee { first_block: Dong(first), per_extra_block: Dong(extra), vehicle: Vehicle::Truck, transit: Days(2) }
+    fn rate(first: u64, extra: u64) -> Rate {
+        Rate { first_block: Dong(first), per_extra_block: Dong(extra) }
     }
 
     #[test]
@@ -281,19 +262,19 @@ mod tests {
         assert_eq!(Grams::from(measured(800, 30, 20, 20).chargeable()), Grams(2400));
         assert_eq!(Grams::from(measured(800, 1, 1, 6).chargeable()), Grams(800));
         assert_eq!(Grams::from(measured(1, 1, 1, 6).chargeable()), Grams(2)); // 6 / 5 rounds up
-        assert_eq!(Grams::from(Parcel::Weighed(n(1500)).chargeable()), Grams(1500));
+        assert_eq!(Grams::from(Parcel::WeightOnly(n(1500)).chargeable()), Grams(1500));
         assert_eq!(Grams::from(measured(1, u64::MAX, u64::MAX, u64::MAX).chargeable()), Grams(u64::MAX));
     }
 
     #[test]
     fn base_fee_counts_started_blocks() {
         let blocks = Blocks::new(Grams(1000), Grams(500)).unwrap();
-        let f = fee(30_000, 5_000);
+        let f = rate(30_000, 5_000);
         assert_eq!(base_fee(&f, &blocks, ChargeableGrams(Grams(800))), Dong(30_000));
         assert_eq!(base_fee(&f, &blocks, ChargeableGrams(Grams(1000))), Dong(30_000));
         assert_eq!(base_fee(&f, &blocks, ChargeableGrams(Grams(1001))), Dong(35_000));
         assert_eq!(base_fee(&f, &blocks, ChargeableGrams(Grams(1500))), Dong(35_000));
-        assert_eq!(base_fee(&fee(22_000, 4_000), &blocks, ChargeableGrams(Grams(2200))), Dong(34_000)); // spec 2.2: three started blocks
+        assert_eq!(base_fee(&rate(22_000, 4_000), &blocks, ChargeableGrams(Grams(2200))), Dong(34_000)); // spec 2.2: three started blocks
         assert_eq!(base_fee(&f, &blocks, ChargeableGrams(Grams(u64::MAX))), Dong(u64::MAX)); // saturates; TOO_HEAVY follows
     }
 

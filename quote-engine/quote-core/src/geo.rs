@@ -3,8 +3,9 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
+use std::marker::PhantomData;
 
-use super::Km;
+use super::{Days, Km, Vehicle};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ProvinceId(u16);
@@ -30,15 +31,85 @@ impl RegionId {
     }
 }
 
+/// An id that numbers a dense table: id `i` is entry `i`.
+pub trait Id: Copy {
+    fn at(i: usize) -> Self;
+    fn slot(self) -> usize;
+}
+
+impl Id for ProvinceId {
+    fn at(i: usize) -> Self {
+        ProvinceId::new(i)
+    }
+    fn slot(self) -> usize {
+        self.index()
+    }
+}
+
+impl Id for RegionId {
+    fn at(i: usize) -> Self {
+        RegionId::new(i)
+    }
+    fn slot(self) -> usize {
+        self.index()
+    }
+}
+
+/// One `T` per id of one kind, looked up by that kind only: a `RegionId` cannot index a table of provinces. The tables come from data; only the kind of key is a type.
+#[derive(Clone, Debug)]
+pub struct PerId<K, T> {
+    items: Vec<T>,
+    key: PhantomData<K>,
+}
+
+pub type PerProvince<T> = PerId<ProvinceId, T>;
+pub type PerRegion<T> = PerId<RegionId, T>;
+
+impl<K: Id, T> PerId<K, T> {
+    /// Entry `i` belongs to id `i`.
+    pub fn from_vec(items: Vec<T>) -> Self {
+        PerId { items, key: PhantomData }
+    }
+
+    /// `n` copies of `value`.
+    pub fn filled(n: usize, value: T) -> Self
+    where
+        T: Clone,
+    {
+        PerId::from_vec(vec![value; n])
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// `None` only for an id from another data folder.
+    pub fn get(&self, k: K) -> Option<&T> {
+        self.items.get(k.slot())
+    }
+
+    pub fn get_mut(&mut self, k: K) -> Option<&mut T> {
+        self.items.get_mut(k.slot())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (K, &T)> {
+        self.items.iter().enumerate().map(|(i, t)| (K::at(i), t))
+    }
+}
+
 /// Regions and road distances. Neither changes with the date.
 pub struct Geo {
-    region_of: Vec<RegionId>, // by ProvinceId
-    km: Vec<Option<Km>>,      // depot × depot, `None` when no route joins them
+    region_of: PerProvince<RegionId>,
+    km: Vec<Option<Km>>, // depot × depot, `None` when no route joins them
 }
 
 impl Geo {
     /// One shortest-path search per depot, at load time. Roads go both ways.
-    pub fn new(region_of: Vec<RegionId>, roads: &[(ProvinceId, ProvinceId, Km)]) -> Self {
+    pub fn new(region_of: PerProvince<RegionId>, roads: &[(ProvinceId, ProvinceId, Km)]) -> Self {
         let n = region_of.len();
         let adj: Vec<Vec<(usize, Km)>> = (0..n)
             .map(|p| {
@@ -58,7 +129,7 @@ impl Geo {
 
     /// `None` only for an id from another data folder.
     pub fn region(&self, p: ProvinceId) -> Option<RegionId> {
-        self.region_of.get(p.index()).copied()
+        self.region_of.get(p).copied()
     }
 
     pub fn km(&self, a: ProvinceId, b: ProvinceId) -> Option<Km> {
@@ -180,8 +251,6 @@ pub enum Lane {
 }
 
 impl Lane {
-    pub const ALL: [Lane; 4] = [Lane::Local, Lane::SameProvince, Lane::SameRegion, Lane::CrossRegion];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Lane::Local => "LOCAL",
@@ -191,6 +260,35 @@ impl Lane {
         }
     }
 }
+
+/// One `T` per lane, by name: built field by field, so no lane can take another's value. `get` is exhaustive: a new `Lane` must be given its value here.
+#[derive(Debug)]
+pub struct PerLane<T> {
+    pub local: T,
+    pub same_province: T,
+    pub same_region: T,
+    pub cross_region: T,
+}
+
+impl<T> PerLane<T> {
+    pub fn get(&self, l: Lane) -> &T {
+        match l {
+            Lane::Local => &self.local,
+            Lane::SameProvince => &self.same_province,
+            Lane::SameRegion => &self.same_region,
+            Lane::CrossRegion => &self.cross_region,
+        }
+    }
+}
+
+/// How a lane delivers: its vehicle before the roads date, and its transit time. Not a fee: it shapes the route and the promised day, not the price.
+#[derive(Clone, Copy, Debug)]
+pub struct Delivery {
+    pub vehicle: Vehicle,
+    pub transit: Days,
+}
+
+pub type Deliveries = PerLane<Delivery>;
 
 /// Written once for both schemes: `L::Locality` is a district or a ward.
 fn lane<L: Scheme>(geo: &Geo, a: &L, b: &L) -> Lane {
@@ -239,7 +337,7 @@ mod tests {
         // Bình Phước = 0, Đồng Nai = 1, Bình Dương = 2, an island = 3
         let p = ProvinceId::new;
         let roads = [(p(0), p(1), Km(120)), (p(0), p(2), Km(85)), (p(2), p(1), Km(25))];
-        let m = Geo::new(vec![RegionId::new(0); 4], &roads);
+        let m = Geo::new(PerProvince::filled(4, RegionId::new(0)), &roads);
         assert_eq!(m.km(p(0), p(1)), Some(Km(110)));
         assert_eq!(m.km(p(1), p(0)), Some(Km(110)));
         assert_eq!(m.km(p(3), p(3)), Some(Km(0)));

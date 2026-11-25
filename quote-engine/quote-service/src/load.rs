@@ -4,8 +4,9 @@ A data folder that breaks the spec's promises stops the engine here, before the 
 */
 
 use std::collections::HashMap;
+use std::fmt::{self, Debug};
+use std::fs;
 use std::path::Path;
-use std::{fmt, fs};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -14,9 +15,11 @@ use crate::edge::gazetteer::Gazetteer;
 use crate::edge::name::normalise;
 use quote_core::calendar::{Calendar, Fuel, FuelBoard, RoadRules, Timeline};
 use quote_core::dispatch::{HubRoom, Hubs};
-use quote_core::geo::{Geo, Lane, Merged, ProvinceId, RegionId, WardId};
-use quote_core::pricing::{Blocks, Fees, FuelRule, LaneFee, SurchargeRule};
-use quote_core::{Days, Dong, Grams, Km, Vehicle};
+use quote_core::geo::{
+    Deliveries, Delivery, Geo, Id, Lane, Merged, PerId, PerLane, PerProvince, ProvinceId, RegionId, WardId,
+};
+use quote_core::pricing::{Blocks, Fees, FuelRule, Rate, SurchargeRule};
+use quote_core::{Days, Dong, Grams, Km, PerVehicle, Vehicle};
 use time::Date;
 
 #[derive(Debug)]
@@ -41,6 +44,7 @@ pub struct DataFolder {
     pub calendar: Calendar,
     pub geo: Geo,
     pub fees: Fees,
+    pub deliveries: Deliveries,
     pub hubs: Hubs,
     pub gazetteer: Gazetteer,
 }
@@ -58,7 +62,7 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let (region_of, regions) = regions(&names, json(dir, "regions.json")?)?;
     let region = |name: &str| regions.get(name).copied().ok_or_else(|| LoadError(format!("unknown region {name}")));
 
-    let fees = fees(json(dir, "fees.json")?)?;
+    let (fees, deliveries) = fees(json(dir, "fees.json")?)?;
     let fuel = fuel_boards(json(dir, "fuel-prices.json")?)?;
     let mapping = mapping(&read(dir, "mapping.csv")?, names.len(), &province)?;
     let capacity = capacity(json(dir, "capacity.json")?, names.len(), regions.len(), &province, &region)?;
@@ -72,13 +76,14 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
         hubs: Hubs::new(capacity, merger, &successor, &region_of),
         geo: Geo::new(region_of, &roads.edges),
         fees,
+        deliveries,
         gazetteer: gaz,
     })
 }
 
 /// The entry for an id this loader made; out of range only through a loader bug.
-fn slot<T>(v: &mut [T], i: usize) -> Result<&mut T> {
-    v.get_mut(i).ok_or_else(|| LoadError(format!("id {i} out of range")))
+fn slot<K: Id + Debug, T>(table: &mut PerId<K, T>, k: K) -> Result<&mut T> {
+    table.get_mut(k).ok_or_else(|| LoadError(format!("id {k:?} out of range")))
 }
 
 fn read(dir: &Path, file: &str) -> Result<String> {
@@ -98,7 +103,10 @@ fn kg(kg: u64) -> Result<Grams> {
 }
 
 /// Region ids in the order of provinces.json, so ids do not depend on hashing.
-fn regions(provinces: &[String], of: HashMap<String, String>) -> Result<(Vec<RegionId>, HashMap<String, RegionId>)> {
+fn regions(
+    provinces: &[String],
+    of: HashMap<String, String>,
+) -> Result<(PerProvince<RegionId>, HashMap<String, RegionId>)> {
     let mut ids = HashMap::new();
     let mut region_of = Vec::with_capacity(provinces.len());
     for p in provinces {
@@ -108,7 +116,7 @@ fn regions(provinces: &[String], of: HashMap<String, String>) -> Result<(Vec<Reg
         let next = RegionId::new(ids.len());
         region_of.push(*ids.entry(r.clone()).or_insert(next));
     }
-    Ok((region_of, ids))
+    Ok((PerProvince::from_vec(region_of), ids))
 }
 
 #[derive(Deserialize)]
@@ -136,18 +144,17 @@ struct FuelFile {
     reference_price: u64,
 }
 
-fn fees(f: FeesFile) -> Result<Fees> {
-    let lane = |l: Lane| -> Result<LaneFee> {
-        let Some(x) = f.lanes.get(l.as_str()) else {
-            return fail(format!("fees.json: no lane {}", l.as_str()));
-        };
-        Ok(LaneFee {
-            first_block: Dong(x.first_block),
-            per_extra_block: Dong(x.per_extra_block),
-            vehicle: vehicle(&x.vehicle)?,
-            transit: Days(x.transit_days),
-        })
-    };
+/// `fees.json` holds two concerns per lane: its rate (money) and how it delivers (vehicle, transit). The file's shape stays here; the core gets them apart.
+fn fees(f: FeesFile) -> Result<(Fees, Deliveries)> {
+    let lane = |l: Lane| f.lanes.get(l.as_str()).ok_or_else(|| LoadError(format!("fees.json: no lane {}", l.as_str())));
+    let rates = per_lane(|l| {
+        let x = lane(l)?;
+        Ok(Rate { first_block: Dong(x.first_block), per_extra_block: Dong(x.per_extra_block) })
+    })?;
+    let deliveries = per_lane(|l| {
+        let x = lane(l)?;
+        Ok(Delivery { vehicle: vehicle(&x.vehicle)?, transit: Days(x.transit_days) })
+    })?;
     let fuel = |v: &str| -> Result<FuelRule> {
         let Some(x) = f.fuel.get(v) else {
             return fail(format!("fees.json: no fuel for {v}"));
@@ -162,11 +169,22 @@ fn fees(f: FeesFile) -> Result<Fees> {
     let Some(blocks) = Blocks::new(Grams(f.first_block_g), Grams(f.extra_block_g)) else {
         return fail("fees.json: extra_block_g must be positive");
     };
-    Ok(Fees {
+    let fees = Fees {
         blocks,
-        lanes: [lane(Lane::Local)?, lane(Lane::SameProvince)?, lane(Lane::SameRegion)?, lane(Lane::CrossRegion)?],
-        fuel: [fuel("motorbike")?, fuel("truck")?],
+        rates,
+        fuel: PerVehicle { motorbike: fuel("motorbike")?, truck: fuel("truck")? },
         surcharge: SurchargeRule { per_step: f.surcharge_percent_per_step, cap: f.cap_percent },
+    };
+    Ok((fees, deliveries))
+}
+
+/// One value per lane, each from `f`, by name.
+fn per_lane<T>(mut f: impl FnMut(Lane) -> Result<T>) -> Result<PerLane<T>> {
+    Ok(PerLane {
+        local: f(Lane::Local)?,
+        same_province: f(Lane::SameProvince)?,
+        same_region: f(Lane::SameRegion)?,
+        cross_region: f(Lane::CrossRegion)?,
     })
 }
 
@@ -208,12 +226,12 @@ fn capacity(
     region: &impl Fn(&str) -> Result<RegionId>,
 ) -> Result<Timeline<HubRoom>> {
     let board = |b: CapacityFile| -> Result<(Date, HubRoom)> {
-        let mut room = HubRoom { motorbike: vec![None; provinces], truck: vec![None; regions] };
+        let mut room = HubRoom { motorbike: PerId::filled(provinces, None), truck: PerId::filled(regions, None) };
         for (name, n) in b.motorbike_kg_per_day {
-            *slot(&mut room.motorbike, province(&name)?.index())? = Some(kg(n)?);
+            *slot(&mut room.motorbike, province(&name)?)? = Some(kg(n)?);
         }
         for (name, n) in b.truck_kg_per_day {
-            *slot(&mut room.truck, region(&name)?.index())? = Some(kg(n)?);
+            *slot(&mut room.truck, region(&name)?)? = Some(kg(n)?);
         }
         Ok((day(&b.effective_from)?, room))
     };
@@ -223,7 +241,7 @@ fn capacity(
 
 struct Mapping {
     merger: Date,
-    successor: Vec<ProvinceId>, // old → new province; identity for provinces with no rows
+    successor: PerProvince<ProvinceId>, // old → new province; identity for provinces with no rows
     old_wards: HashMap<ProvinceId, HashMap<String, HashMap<String, Merged>>>,
     new_wards: HashMap<ProvinceId, HashMap<String, Merged>>,
 }
@@ -275,9 +293,9 @@ fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<Provi
     let Some(merger) = merger else {
         return fail("mapping.csv: no rows, so no merger date");
     };
-    let mut succ: Vec<ProvinceId> = (0..provinces).map(ProvinceId::new).collect();
+    let mut succ = PerProvince::from_vec((0..provinces).map(ProvinceId::new).collect());
     for (old, new) in successor {
-        *slot(&mut succ, old.index())? = new;
+        *slot(&mut succ, old)? = new;
     }
     Ok(Mapping { merger, successor: succ, old_wards, new_wards })
 }

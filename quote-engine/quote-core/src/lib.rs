@@ -15,7 +15,7 @@ pub use pricing::price;
 
 use calendar::{OutOfCalendar, Terms};
 use dispatch::{Booking, Hubs, Ledger};
-use geo::Geo;
+use geo::{Deliveries, Geo};
 use pricing::{Fees, Shipment};
 
 /* The shared vocabulary. Each unit is its own type, so a signature that takes `Grams` rejects `Dong`. The field is public: any number is a valid amount, and a body that mixes units unpacks them on purpose (`let Grams(g) = ..`).
@@ -42,6 +42,22 @@ pub type Percent = u32;
 pub enum Vehicle {
     Motorbike,
     Truck,
+}
+
+/// One `T` per vehicle, by name: built field by field, so no vehicle can take another's value. `get` is exhaustive.
+#[derive(Debug)]
+pub struct PerVehicle<T> {
+    pub motorbike: T,
+    pub truck: T,
+}
+
+impl<T> PerVehicle<T> {
+    pub fn get(&self, v: Vehicle) -> &T {
+        match v {
+            Vehicle::Motorbike => &self.motorbike,
+            Vehicle::Truck => &self.truck,
+        }
+    }
 }
 
 /// What the core can reject. A business answer, not a failure: it becomes an output line.
@@ -78,11 +94,12 @@ pub fn process(
     ledger: &mut Ledger,
     terms: &Terms,
     fees: &Fees,
+    deliveries: &Deliveries,
     geo: &Geo,
     hubs: &Hubs,
     s: Shipment,
 ) -> Result<Booking, NotBooked> {
-    let priced = price(terms, fees, geo, s)?;
+    let priced = price(terms, fees, deliveries, geo, s)?;
     let quote = quote(hubs, priced)?;
     Ok(book(ledger, hubs, quote)?)
 }
@@ -96,8 +113,8 @@ mod tests {
     use super::*;
     use calendar::{Calendar, Fuel, FuelBoard, RoadRules, Timeline};
     use dispatch::HubRoom;
-    use geo::{DistrictId, Leg, Legacy, ProvinceId, RegionId};
-    use pricing::{Blocks, FuelRule, LaneFee, Parcel, SurchargeRule};
+    use geo::{Delivery, DistrictId, Leg, Legacy, PerLane, PerProvince, PerRegion, ProvinceId, RegionId};
+    use pricing::{Blocks, FuelRule, Parcel, Rate, SurchargeRule};
 
     /** The whole flow on order-0001 of the worked examples: 1,500 g from Bình Dương to Hồ Chí Minh on 2025-06-30. A tutorial: it builds every input from public constructors, the way `load` and the edge do.
 
@@ -115,39 +132,49 @@ mod tests {
             date!(2025 - 09 - 01),
             RoadRules::new(Km(100), Km(200)).unwrap(),
         );
-        let geo = Geo::new(vec![south, south], &[]);
-        let lane = |first, extra, vehicle, transit| LaneFee {
-            first_block: Dong(first),
-            per_extra_block: Dong(extra),
-            vehicle,
-            transit: Days(transit),
-        };
+        let geo = Geo::new(PerProvince::from_vec(vec![south, south]), &[]);
+        let rate = |first, extra| Rate { first_block: Dong(first), per_extra_block: Dong(extra) };
         let fees = Fees {
             blocks: Blocks::new(Grams(1000), Grams(500)).unwrap(),
-            lanes: [
-                lane(15_000, 3_000, Vehicle::Motorbike, 0), // LOCAL
-                lane(22_000, 4_000, Vehicle::Motorbike, 1), // SAME_PROVINCE
-                lane(30_000, 5_000, Vehicle::Truck, 2),     // SAME_REGION
-                lane(38_000, 6_000, Vehicle::Truck, 3),     // CROSS_REGION
-            ],
-            fuel: [
-                FuelRule { fuel: Fuel::Petrol, reference: Dong(20_000) },
-                FuelRule { fuel: Fuel::Diesel, reference: Dong(18_000) },
-            ],
+            rates: PerLane {
+                local: rate(15_000, 3_000),
+                same_province: rate(22_000, 4_000),
+                same_region: rate(30_000, 5_000),
+                cross_region: rate(38_000, 6_000),
+            },
+            fuel: PerVehicle {
+                motorbike: FuelRule { fuel: Fuel::Petrol, reference: Dong(20_000) },
+                truck: FuelRule { fuel: Fuel::Diesel, reference: Dong(18_000) },
+            },
             surcharge: SurchargeRule { per_step: 3, cap: 15 },
         };
-        let board = HubRoom { motorbike: vec![Some(Grams(60_000)); 2], truck: vec![Some(Grams(500_000))] };
+        let delivery = |vehicle, transit| Delivery { vehicle, transit: Days(transit) };
+        let deliveries = PerLane {
+            local: delivery(Vehicle::Motorbike, 0),
+            same_province: delivery(Vehicle::Motorbike, 1),
+            same_region: delivery(Vehicle::Truck, 2),
+            cross_region: delivery(Vehicle::Truck, 3),
+        };
+        let board = HubRoom {
+            motorbike: PerProvince::filled(2, Some(Grams(60_000))),
+            truck: PerRegion::from_vec(vec![Some(Grams(500_000))]),
+        };
         let boards = Timeline::new(vec![(date!(2025 - 06 - 26), board)]).unwrap();
-        let hubs = Hubs::new(boards, date!(2025 - 07 - 01), &[ho_chi_minh, ho_chi_minh], &[south, south]);
+        let hubs = Hubs::new(
+            boards,
+            date!(2025 - 07 - 01),
+            &PerProvince::from_vec(vec![ho_chi_minh, ho_chi_minh]),
+            &PerProvince::from_vec(vec![south, south]),
+        );
 
         // The order, as the edge builds it from JSON.
         let terms = calendar.terms(date!(2025 - 06 - 30)).unwrap();
         let from = Legacy::new(binh_duong, DistrictId::new(0)); // Thủ Dầu Một
         let to = Legacy::new(ho_chi_minh, DistrictId::new(1)); // Quận 1
-        let parcel = Parcel::Weighed(NonZeroU64::new(1500).unwrap());
+        let parcel = Parcel::WeightOnly(NonZeroU64::new(1500).unwrap());
         let shipment = Shipment::new(Leg::new(&geo, from, to), parcel);
 
-        let booking = process(&mut Ledger::default(), &terms, &fees, &geo, &hubs, shipment).unwrap();
+        let booking = process(&mut Ledger::default(), &terms, &fees, &deliveries, &geo, &hubs, shipment).unwrap();
         assert_eq!(booking.lane, geo::Lane::SameRegion); // two provinces, one region
         assert_eq!(booking.price, pricing::Price { base: Dong(35_000), surcharge: Dong(1_050) }); // 30,000 + one extra block; diesel 19,707: one step of 3%
         assert_eq!(Dong::from(booking.price.total()), Dong(36_000));

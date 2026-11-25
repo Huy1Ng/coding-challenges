@@ -64,12 +64,12 @@ impl Engine {
 
 /// Every check in spec order, then the booking. The edge's reasons and the core's come back as one `Reason`, an output line; running out of calendar is an `io::Error`, which stops the run.
 fn evaluate(data: &DataFolder, ledger: &mut Ledger, raw: &RawOrder) -> io::Result<Result<Booking, Reason>> {
-    let DataFolder { calendar, geo, fees, hubs, gazetteer } = data;
+    let DataFolder { calendar, geo, fees, deliveries, hubs, gazetteer } = data;
     let (terms, shipment) = match build::shipment(calendar, gazetteer, geo, raw) {
         Ok(built) => built,
         Err(reason) => return Ok(Err(reason)), // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
     };
-    match quote_core::process(ledger, &terms, fees, geo, hubs, shipment) {
+    match quote_core::process(ledger, &terms, fees, deliveries, geo, hubs, shipment) {
         Ok(booking) => Ok(Ok(booking)),
         Err(NotBooked::Rejected(r)) => Ok(Err(Reason::from(r))), // NO_ROUTE, TOO_HEAVY
         Err(NotBooked::OutOfCalendar) => Err(io::Error::other(OutOfCalendar)),

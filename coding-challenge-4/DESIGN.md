@@ -46,7 +46,7 @@ The spec asks for correct quotes, the listed tests, under 60 s for 1M orders, an
 6. **One owner of state.** Dedupe (the store) and the ledger are the only mutable state, and both are owned by the service `Engine`.
 7. **Data that varies is a struct. Behaviour that varies is a trait.** Traits only where two real implementations exist (`Scheme`, storage).
 
-8. **A type earns its place.** Add a type only when it removes a bug we can name or a check that would otherwise repeat. A unit (`Grams`, `Dong`, `Km`) is a plain newtype with a public field: it stops a `Dong` being passed as `Grams`, nothing more. A type that proves a step ran (`ChargeableGrams`, `Total`, `Quote`) keeps its field private. Otherwise a plain function or field is enough.
+8. **A type earns its place.** Add a type only when it removes a bug we can name or a check that would otherwise repeat. A unit (`Grams`, `Dong`, `Km`) is a plain newtype with a public field: it stops a `Dong` being passed as `Grams`, nothing more. A type that proves a step ran (`ChargeableGrams`, `RoundedTotal`, `Quote`) keeps its field private. Otherwise a plain function or field is enough.
 
 9. **No panics.** Failures are values (`Result`, `Option`), never a crash. Enforced crate-wide by `[lints.clippy]` in `Cargo.toml`: `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented`, `indexing_slicing` are `deny` (tests exempt via `clippy.toml`). Divisors are `NonZero` types, so division cannot fail; arithmetic on untrusted sizes saturates.
 
@@ -56,7 +56,7 @@ Section 8 maps each principle to the types that uphold it, and lists the gaps.
 
 A common belief is that strong typing costs verbosity, and that fast code costs readability. This design claims that in Rust, with a careful domain model, neither trade-off is large:
 
-- **No runtime cost.** Newtypes (`ProvinceId`, `Grams`, `ChargeableGrams`, `Total`), enums (`Lane`, `Parcel`, `Distance`) and generics compile away. Types often make the code faster: dense integer ids instead of strings, small `Copy` values, and no repeated validation downstream.
+- **No runtime cost.** Newtypes (`ProvinceId`, `Grams`, `ChargeableGrams`, `RoundedTotal`), enums (`Lane`, `Parcel`, `Distance`) and generics compile away. Types often make the code faster: dense integer ids instead of strings, small `Copy` values, and no repeated validation downstream.
 - **Readable.** Types are spec words (`Lane`, `Terms`, `Leg`, `Parcel`, `Shipment`, `Quote`, `Booking`), and the composer reads like spec section 2.2, one line per step.
 - **Not verbose.** Verbosity is the real cost of this style: newtype constructors and accessors, trait bounds, wrapper structs. Principle 8 keeps it in check. For example, the edge has no typestate struct per check; it is one function whose steps are ordered by data dependency, and the order inside a step is covered by tests.
 
@@ -103,8 +103,8 @@ quote-engine/              (repo root: ../quote-engine)
     geo.rs         where things are: ProvinceId, RegionId, Scheme/Legacy/Merged, Lane, Leg,
                    Geo { regions, distances }, shortest_km (Dijkstra)
     outcome.rs     Reason (all nine), From<Rejection>; an order gets Result<Booking, Reason>
-    pricing.rs     spec 2.2: Fees and friends, Parcel + ChargeableGrams, Shipment, Routing + route,
-                   Distance, base_fee, surcharge, Price + Total, Priced; stage price()
+    pricing.rs     spec 2.2: Fees (money only: Blocks, PerLane<Rate>, PerVehicle<FuelRule>, SurchargeRule), Parcel + ChargeableGrams, Shipment, Routing + route,
+                   Distance, base_fee, surcharge, Price + RoundedTotal, Priced; stage price()
     dispatch.rs    spec 2.3: Hubs (capacity boards + hub per province), Ledger, Quote, Booking;
                    stages quote() (TOO_HEAVY) and book()
   quote-service/   everything around the core (rusqlite, serde, tempfile)
@@ -116,7 +116,8 @@ quote-engine/              (repo root: ../quote-engine)
       name.rs      the one normalise function (identity stub first)
       text.rs      the date wire format: parse and print YYYY-MM-DD
       gazetteer.rs name → id tables, mapping indexes A and B
-      build.rs     RawOrder → (Terms, Shipment) (locate, measure, resolve, Leg::new)
+      build.rs     RawOrder → (Terms, Shipment): chains the checks, dated → located → measured → resolved
+      checks.rs    the input checks as a typestate; private states, so their order cannot change
       output.rs    the output line: write, replay (duplicate: true)
     tests/         worked examples, duplicates
   quote-cli/       the binary `quote-engine`: args, stdin/stdout loop, flush policy
@@ -135,24 +136,34 @@ pub struct Calendar {             // calendar.rs: every dated rule change, each 
     road_rules: RoadRules,        //   motorbike_max_km, extra_day_km
 }
 pub struct Geo {                  // geo.rs: nothing here changes with the date
-    region_of: Vec<RegionId>,     //   regions.json, by ProvinceId
+    region_of: PerProvince<RegionId>,   //   regions.json
     km: Vec<Option<Km>>,          //   roads.json: depot × depot, Dijkstra once per depot
 }
-pub struct Fees {                 // pricing.rs: fees.json
-    pub blocks: Blocks, pub lanes: [LaneFee; 4], pub fuel: [FuelRule; 2], pub surcharge: SurchargeRule,
+pub struct Fees {                 // pricing.rs: from fees.json, money only
+    pub blocks: Blocks, pub rates: PerLane<Rate>, pub fuel: PerVehicle<FuelRule>, pub surcharge: SurchargeRule,
 }
+pub struct Rate { pub first_block: Dong, pub per_extra_block: Dong }
+pub struct Delivery { pub vehicle: Vehicle, pub transit: Days }   // geo.rs: how a lane delivers, also from fees.json; not a fee
+pub type Deliveries = PerLane<Delivery>;
+pub struct PerLane<T> { pub local: T, pub same_province: T, pub same_region: T, pub cross_region: T }   // geo.rs; get(Lane), exhaustive
+pub struct PerVehicle<T> { pub motorbike: T, pub truck: T }                                         // lib.rs; get(Vehicle)
+pub struct FuelRule { pub fuel: Fuel, pub reference: Dong }   // what it burns; the price the surcharge starts above
 pub struct Hubs {                 // dispatch.rs
     boards: Timeline<HubRoom>,    //   capacity.json
     merger: Date,
-    served: Vec<Served>,          //   per province: motorbike hub before / from the merger, truck hub
+    served: PerProvince<Served>,  //   motorbike hub before / from the merger, truck hub
 }
+pub struct PerId<K: Id, T> { .. }  // geo.rs: one T per id of kind K, looked up by that kind only
+pub type PerProvince<T> = PerId<ProvinceId, T>;   // a RegionId cannot index it
+pub type PerRegion<T> = PerId<RegionId, T>;
+pub struct HubRoom { pub motorbike: PerProvince<Option<Grams>>, pub truck: PerRegion<Option<Grams>> }   // one capacity board
 ```
 
 | Composer | Takes |
 | --- | --- |
 | `calendar.terms(day)`, `calendar.address_form(day)` | `Calendar` |
 | `Leg::new(&geo, from, to)` | `Geo` |
-| `core::price(&terms, &fees, &geo, shipment)` | `Fees`, `Geo` |
+| `core::price(&terms, &fees, &deliveries, &geo, shipment)` | `Fees`, `Deliveries`, `Geo` |
 | `core::quote(&hubs, priced)` | `Hubs` |
 | `core::book(&mut ledger, &hubs, quote)` | `Hubs` |
 
@@ -254,7 +265,7 @@ Mixing schemes would also be broken functionally:
 
 ```rust
 pub enum Parcel {
-    Weighed(NonZeroU64),                               // grams, no dimensions sent
+    WeightOnly(NonZeroU64),                            // grams, no dimensions sent
     Measured { weight: NonZeroU64, dims: Dims },       // Dims: all three, positive
 }
 impl Parcel {
@@ -290,7 +301,7 @@ A plain `pub enum Routing { ByLane, ByRoad { km } }` would let any code write `R
 
 ### 5.6 Lifetimes
 
-Core types have **no lifetime parameters**. Everything they hold is owned and small (`Copy` ids, numbers, `FuelBoard`, `RoadRules`). The distance matrix and fee tables are passed as `&Geo` / `&Fees` / `&Hubs` arguments, not stored in values.
+Core types have **no lifetime parameters**. Everything they hold is owned and small (`Copy` ids, numbers, `FuelBoard`, `RoadRules`). The distance matrix and fee tables are passed as `&Geo` / `&Fees` / `&Deliveries` / `&Hubs` arguments, not stored in values.
 
 Only the edge borrows: `RawOrder<'a>` points into the current input line, so strings are not copied. It lives for one loop iteration and is gone before the core runs, because the core receives ids, not strings.
 
@@ -305,14 +316,14 @@ Only the edge borrows: `RawOrder<'a>` points into the current input line, so str
 | `book` | a `Quote`, routed to its hub | `Booking`: with its pickup and promised days | the ledger, in arrival order | `OutOfCalendar`: a machine error, the run stops |
 
 ```rust
-pub fn price(terms: &Terms, fees: &Fees, geo: &Geo, s: Shipment) -> Result<Priced, Rejection>;
+pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, geo: &Geo, s: Shipment) -> Result<Priced, Rejection>;
 pub fn quote(hubs: &Hubs, priced: Priced) -> Result<Quote, Rejection>;
 pub fn book(ledger: &mut Ledger, hubs: &Hubs, quote: Quote) -> Result<Booking, OutOfCalendar>;
 
 /// The whole flow for one order, in one process.
-pub fn process(ledger: &mut Ledger, terms: &Terms, fees: &Fees, geo: &Geo, hubs: &Hubs, s: Shipment)
+pub fn process(ledger: &mut Ledger, terms: &Terms, fees: &Fees, deliveries: &Deliveries, geo: &Geo, hubs: &Hubs, s: Shipment)
     -> Result<Booking, NotBooked> {
-    let priced = price(terms, fees, geo, s)?;
+    let priced = price(terms, fees, deliveries, geo, s)?;
     let quote = quote(hubs, priced)?;
     Ok(book(ledger, hubs, quote)?)
 }
@@ -330,25 +341,25 @@ Inside:
 ```rust
 // pricing.rs: vocabulary and the stage `Shipment → Priced`
 pub fn route(terms: &Terms, geo: &Geo, leg: &Leg) -> Result<Routing, Rejection>;       // NO_ROUTE
-pub fn base_fee(fee: &LaneFee, blocks: &Blocks, g: ChargeableGrams) -> Dong;          // first + started extra blocks
+pub fn base_fee(rate: &Rate, blocks: &Blocks, g: ChargeableGrams) -> Dong;           // first + started extra blocks
 pub fn surcharge(base: Dong, price: Dong, rule: &FuelRule, s: &SurchargeRule) -> Dong; // floor
 pub struct Priced { .. }               // opaque outside the core: only `price` builds it
 
 pub struct Shipment { leg: Leg, parcel: Parcel }   // private fields: only `price`, next to it, takes it apart
 
 /// Stage: spec 2.2, one line per step
-pub fn price(terms: &Terms, fees: &Fees, geo: &Geo, s: Shipment) -> Result<Priced, Rejection> {
+pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, geo: &Geo, s: Shipment) -> Result<Priced, Rejection> {
     let Shipment { leg, parcel } = s;
     let lane      = leg.lane();
-    let fee       = fees.lane(lane);
+    let delivery  = deliveries.get(lane);
     let routing   = route(terms, geo, &leg)?;                           // NO_ROUTE
-    let vehicle   = routing.vehicle(fee.vehicle);
+    let vehicle   = routing.vehicle(delivery.vehicle);
     let g         = parcel.chargeable();
-    let base      = base_fee(fee, &fees.blocks, g);
-    let fuel      = fees.fuel(vehicle);
+    let base      = base_fee(fees.rates.get(lane), &fees.blocks, g);
+    let fuel      = fees.fuel.get(vehicle);
     let surcharge = surcharge(base, terms.fuel().price(fuel.fuel), fuel, &fees.surcharge);
     Ok(Priced { lane, routing, vehicle, origin: leg.origin(), day: terms.day(), chargeable: g,
-                price: Price { base, surcharge }, transit: fee.transit + routing.extra_days() })
+                price: Price { base, surcharge }, transit: delivery.transit + routing.extra_days() })
 }
 
 // dispatch.rs: vocabulary and the stages `Priced → Quote` and `Quote → Booking`
@@ -373,7 +384,7 @@ pub struct Booking {                   // plain data, Copy: what the output prin
 
 Each step consumes its input whole, so one shipment books at most once: `Shipment → Priced → Quote → Booking` (`price` destructures the shipment, `fits` the priced, `book` the quote), every field moved on or dropped on purpose. No getters: a type that guards something is opaque (`Quote`), a type that is only data has public fields (`Booking`, `Price`). A second quote for the same order can only come from building a second shipment, which the service's `order_id` dedupe prevents.
 
-Derived values are methods, so they cannot disagree with their parts: `Price { base, surcharge }` gives `total()` (half up to 1,000, a `Total` only `Price::total` makes). `promised` is worked out once, in `book`, from the quote's transit.
+Derived values are methods, so they cannot disagree with their parts: `Price { base, surcharge }` gives `total()` (half up to 1,000, a `RoundedTotal` only `Price::total` makes). `promised` is worked out once, in `book`, from the quote's transit.
 
 `Booking` has public fields on purpose. A hand-built `Booking` takes no capacity, so it cannot corrupt the ledger; the guarantees sit on the inputs to booking (`Quote`, `Ledger`). `#[non_exhaustive]` was rejected: it says "more fields may come", not "only `book` makes this", and it does nothing inside the crate.
 
@@ -383,7 +394,7 @@ The run layer chains the steps in spec order:
 
 ```rust
 let (terms, shipment) = build::shipment(calendar, gazetteer, geo, &raw)?;  // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
-match core::process(&mut ledger, &terms, fees, geo, hubs, shipment) {
+match core::process(&mut ledger, &terms, fees, deliveries, geo, hubs, shipment) {
     Ok(booking) => Ok(booking),
     Err(NotBooked::Rejected(r)) => Err(Reason::from(r)),                    // NO_ROUTE, TOO_HEAVY: an output line
     Err(NotBooked::OutOfCalendar) => return Err(io::Error::other(OutOfCalendar)),  // the run stops
@@ -422,14 +433,17 @@ What an order gets is `Result<Booking, Reason>`, with no enum of our own: a reje
 
 ## 7. Edge
 
-| Step | Builds | Fails with |
-| --- | --- | --- |
-| serde | `RawOrder<'a>`; weight and dims kept as `&RawValue` | never (input JSON is valid by spec) |
-| `Calendar::terms` (core) | `Terms` | NO_PRICE_BOARD |
-| locate (both addresses per check) | `ProvinceId`s; before the merger also `DistrictId`s | UNKNOWN_PROVINCE, then MISSING_DISTRICT |
-| measure | `Parcel::Weighed` / `Parcel::Measured` | BAD_WEIGHT, then BAD_DIMENSIONS |
-| resolve (`from`, then `to`) | `Legacy` / `Merged`, picked by `address_form(day)` | UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS |
-| `Leg::new`, `Shipment::new` | `Shipment` | cannot fail |
+The spec fixes the order of the input checks and prints only the first failure (README 2.2 step 5: "Run the checks in this order and return the first that fails"; 2.3 step 5: "The mapping checks come after the input checks. Check `from` first, then `to`"). So the order is part of the answer, and it is a typestate (`edge/checks.rs`): each check takes the previous check's result, and the states have private fields, so `build::shipment` can only chain them in order. Swapping two checks is a compile error (`expected Located, found Dated`).
+
+| Step | Takes | Builds | Fails with |
+| --- | --- | --- | --- |
+| serde | the line | `RawOrder<'a>` | never (input JSON is valid by spec) |
+| `dated` | `RawOrder` | `Dated`: `Terms`, `AddressForm` (core's `Calendar`) | NO_PRICE_BOARD |
+| `located` (both addresses per check) | `Dated` | `Located`: province ids; before the merger the full `Legacy` addresses | UNKNOWN_PROVINCE, then MISSING_DISTRICT |
+| `measured` | `Located` | `Measured`: `Parcel::WeightOnly` / `Parcel::Measured` | BAD_WEIGHT, then BAD_DIMENSIONS |
+| `resolved` (`from`, then `to`) | `Measured` | `Merged` addresses from the merger, `Leg::new`, `Shipment::new` | UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS |
+
+Within a step, "both addresses before the next check" and "`from` before `to`" are still code, not types. `tests/check_order.rs` shows each step's reasons and covers both.
 
 ```rust
 fn parcel(raw: &RawOrder) -> Result<Parcel, Reason>;   // Grams::parse, Dims::parse
@@ -475,7 +489,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 
 | Invalid state | Ruled out by |
 | --- | --- |
-| one or two dimensions | `Parcel::{Weighed, Measured}`, `Dims` needs all three |
+| one or two dimensions | `Parcel::{WeightOnly, Measured}`, `Dims` needs all three |
 | zero, negative or fractional weight | `Parcel` holds a `NonZeroU64` |
 | `from` and `to` in different schemes | `Leg::new<L>`: one `L` for both |
 | a scheme that does not match the date | not a type any more: the edge picks the form from `address_form(day)` (section 5.3) |
@@ -487,7 +501,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | pre-merger code reading a ward | `Legacy` has no ward field |
 | `distance_km` set but vehicle from lane | `Routing` built only by `route` |
 | motorbike on diesel | no fuel field; `Vehicle::fuel()` |
-| unrounded total printed | `Total` only from `Price::total` |
+| unrounded total printed | `RoundedTotal` only from `Price::total` |
 | booking a parcel that never fits | `book` takes `Quote`, only from `quote`, which rejects TOO_HEAVY |
 | one quote booked twice | `Quote` is not `Clone`; `book` consumes it, and `quote` consumes the `Shipment` |
 | booked but not recorded, or recorded but not booked | both happen inside `Engine::handle`, the only path |
@@ -498,7 +512,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 ### Gaps
 
 1. Some guarantees rest on a bound, not a type: booking ends because `quote` bounds the parcel by the room its hub settles at, which holds for any data (section 4). Code that cannot fail by those invariants still has no panic path: a hub missing from a board has room 0 (TOO_HEAVY), and an id out of range reads as "none".
-2. Order *within* a step is discipline: both addresses per input check, `from` before `to` in the mapping group. Covered by one test per adjacent reason pair.
+2. The order *across* checks is a type (section 7). The order *within* a step is still code: both addresses per check, `from` before `to` in the mapping group. Covered by `tests/check_order.rs`.
 3. Ids from two loaded data folders could be mixed. There is one per process, so ids are not branded.
 4. Names are an identity stub until normalisation is designed.
 
@@ -692,7 +706,7 @@ Each step ends with green tests.
 | duplicate | repeated id with quoted and with rejected first outcomes; no capacity taken |
 | non-direct route | Bình Phước ↔ Đồng Nai = 110 km, not 120 |
 | number parsing | `1500`, `1500.0`, `1.5`, `"1500"`, `true`, `null`, `1e400`, negative, missing |
-| check order | one test per adjacent reason pair, including the `from`/`to` mapping cases |
+| check order | `quote-service/tests/check_order.rs`: one order per adjacent pair of reasons, each breaking two rules, expecting the first. It shows the order the typestate enforces, and covers what the types do not: both addresses per check, `from` before `to` |
 | ledger | proptest: segment tree equals naive scan |
 | determinism | run 1M twice: byte-identical output |
 | load | 1M file under 60 s |
@@ -725,7 +739,7 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
   - `Deref` to the inner number was rejected: it is for smart pointers, and it hides the unpacking.
 - `uom` was rejected: integer storage keeps SI base units, so grams and cm truncate (1,500 g stored as 1 kg, 30 cm as 0 m); `f64` storage breaks "integers only"; it has no currency; and l × w × h / 5 → grams needs a density, which no longer reads like the spec.
 - Money saturates instead of overflowing, visibly at the call sites in `pricing.rs` (`saturating_add`, `saturating_mul`, `u128` for the percentage).
-- Types that prove a step ran keep their field private and convert **one way** with `From`: `ChargeableGrams` → `Grams` (only `Parcel::chargeable` makes one), `Total` → `Dong` (only `Price::total` makes one, so an unrounded total cannot be printed). Also private: ids, `Quote`, `Terms`, `Routing`.
+- Types that prove a step ran keep their field private and convert **one way** with `From`: `ChargeableGrams` → `Grams` (only `Parcel::chargeable` makes one), `RoundedTotal` → `Dong` (only `Price::total` makes one, so an unrounded total cannot be printed). Also private: ids, `Quote`, `Terms`, `Routing`.
 - The volumetric divisor `5`, the fuel step `1,000` and the total step `1,000` are named constants: the spec fixes them and the data files do not hold them.
 - Dates are `time::Date` directly (4 bytes, `Copy`), built with `default-features = false`: no `std`, so no `now()` to call, and the spec's "nothing reads the system clock" holds by construction. Hand-rolled calendar math was dropped: the engine needs only parse, format, next and add, and a well-used crate is cheaper to trust than our own algorithm. `jiff` was rejected because its day arithmetic goes through spans; `time` gives Julian day numbers (`to_julian_day`), which the segment tree can use as indexes. Known leniency: `time` accepts `+2025-06-30`; harmless, since the spec promises real `YYYY-MM-DD` dates.
 - **Out of calendar [decided].** `Date` ends at year 9999, so stepping a day (`calendar::next`) and adding a span (`Days::after`) are checked and return `Result<Date, OutOfCalendar>`. An earlier `Day(i64)` wrapper saturated instead, so the core could not fail and the error appeared only when printing; it was dropped as a hand-rolled type that hid where things actually go wrong. `OutOfCalendar` is not a rejection (the spec has no such reason, and no real order gets there): `book` returns it (checking pickup and promised before it takes capacity), the service turns it into an `io::Error`, and the run stops with "date past the end of the calendar". `Option` is right at the source (`checked_add`, one way to fail); `Result` is right where it becomes an error the caller must see.
@@ -743,11 +757,14 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 | `Routing::vehicle(lane, fees, rules)` | `Mode::ByRoad { km, rules }`; `vehicle(by_lane)`, `extra_days()` | the rules travel with the mode, so callers cannot pass the wrong ones |
 | `DistrictId` from a table | numbered per order by the edge (equal names → equal ids) | districts are not in the data; a global table would grow with the input |
 | TOO_HEAVY inside `price` | its own stage, `quote`, after `price` | `price` needs no capacity; money saturates instead (section 6) |
-| `Priced` private | `pub`, opaque (fields `pub(super)`), consumed whole by `quote` | `Quote` holds its own fields rather than wrapping `Priced`; the full destructure means a new `Priced` field must be placed in the `Quote` or dropped on purpose. `Terms`, `Shipment`, `Routing`, `Total`, `ChargeableGrams` stay fully private |
+| `Priced` private | `pub`, opaque (fields `pub(super)`), consumed whole by `quote` | `Quote` holds its own fields rather than wrapping `Priced`; the full destructure means a new `Priced` field must be placed in the `Quote` or dropped on purpose. `Terms`, `Shipment`, `Routing`, `RoundedTotal`, `ChargeableGrams` stay fully private |
 | `Era<L>`, `Shipment<L>`, `AnyShipment` | `Terms`, `AddressForm`, `Leg::new<L: Scheme>`, `Shipment { leg, parcel }` | the merger is data, not a core concept (section 5.3) |
 | `Plan` → `Quote` (output record) | `Quote` (priced, ready) → `Booking` (with days) | two concerns: the order makes a quote, the capacity makes a booking (section 6) |
 | `Outcome::{Quoted, Rejected}` | `Result<Booking, Reason>` | the rejection is already the `Err` value everywhere else |
-| `Parcel { weight, dims: Option<Dims> }` | `Parcel::{Weighed, Measured}` | named cases instead of an `Option` |
+| `Fees { lanes: [LaneFee; 4], fuel: [FuelRule; 2] }` (order in a comment) | `Fees { blocks, rates: PerLane<Rate>, fuel: PerVehicle<FuelRule>, surcharge }` and `Deliveries = PerLane<Delivery { vehicle, transit }>` | shaped by concern, not by `fees.json`: `LaneFee` mixed money (rate) with how the lane delivers (vehicle, transit), so `Fees` held things that are not fees. `load` splits the file; `PerLane` / `PerVehicle` are built by name and looked up with an exhaustive `match` |
+| `Parcel { weight, dims: Option<Dims> }` | `Parcel::{WeightOnly, Measured}` | named cases instead of an `Option` |
+| `Vec<T>` tables with `// by ProvinceId` comments | `PerProvince<T>`, `PerRegion<T>` (`PerId<K, T>`) | indexing a province table with a `RegionId` is a compile error |
+| the edge's checks in one function, kept in order by care | `edge/checks.rs` typestate: `dated → located → measured → resolved` | the spec fixes the order and prints the first failure, so a reordering is a compile error |
 | type aliases for units | `Grams`, `Dong`, `Km` newtypes | signatures check the unit (above) |
 | `RefData::load` in core | `load.rs` shell | keeps file IO out of the core |
 
