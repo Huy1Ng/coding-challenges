@@ -59,7 +59,7 @@ impl Leg {
         self.from
     }
 
-    /// Road distance between the two ends; `None` when no road joins them. Used only from the roads date (`route`).
+    /// Road distance between the two ends; `None` when no road joins them. Used only once the distance rule starts (`route`).
     pub fn km(&self) -> Option<Km> {
         self.km
     }

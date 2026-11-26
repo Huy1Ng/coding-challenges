@@ -77,25 +77,25 @@ impl Shipment {
     }
 }
 
-// ---- Routing (spec 2.5): by lane before the roads date, by road distance from it
+// ---- Routing (spec 2.5): by lane before the distance rule starts, by road distance from then
 
-/// The distance a quote went by: none before the roads date, the road distance between the two depots from it.
+/// The distance a quote went by: none before the distance rule starts, the road distance between the two depots from then.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Distance {
     ByLane,
     ByRoad(Km),
 }
 
-/// How the order travels. Private, fields too: only `route` builds one and only `price` reads it, so no other code can pick the vehicle by lane for an order dated from the roads date. Vehicle, extra days and distance come from one branch, so they cannot disagree.
+/// How the order travels. Private, fields too: only `route` builds one and only `price` reads it, so no other code can pick the vehicle by lane for an order dated once the distance rule has started. Vehicle, extra days and distance come from one branch, so they cannot disagree.
 struct Route {
     distance: Distance,
     vehicle: Vehicle,
     extra_days: Days,
 }
 
-/// By lane before the roads date: the lane's vehicle, no extra days. From it, by road distance between the two depots (NO_ROUTE if none).
+/// Before the distance rule starts, by lane: the lane's vehicle, no extra days. From then, by road distance between the two depots (NO_ROUTE if none).
 fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection> {
-    let Some(rule) = terms.by_road() else {
+    let Some(rule) = terms.distance_rule() else {
         return Ok(Route { distance: Distance::ByLane, vehicle: by_lane, extra_days: Days(0) });
     };
     let km = leg.km().ok_or(Rejection::NoRoute)?;

@@ -51,7 +51,7 @@ impl Lanes {
     }
 }
 
-/// One row of fees.json `lanes`: what the lane costs, its vehicle before the roads date, and its transit time.
+/// One row of fees.json `lanes`: what the lane costs, its vehicle before the distance rule starts, and its transit time.
 pub struct Service {
     pub first_block_fee: Dong,
     pub per_extra_block_fee: Dong,
@@ -136,12 +136,12 @@ impl DistanceRule {
 pub struct Rulebook {
     fees: Fees,
     fuel: Schedule<FuelBoard>,
-    roads: Schedule<DistanceRule>,
+    distance: Schedule<DistanceRule>,
 }
 
 impl Rulebook {
-    pub fn new(fees: Fees, fuel: Schedule<FuelBoard>, roads: Schedule<DistanceRule>) -> Self {
-        Rulebook { fees, fuel, roads }
+    pub fn new(fees: Fees, fuel: Schedule<FuelBoard>, distance: Schedule<DistanceRule>) -> Self {
+        Rulebook { fees, fuel, distance }
     }
 
     /// Not dated: the same on every day.
@@ -152,7 +152,7 @@ impl Rulebook {
     /// The only way to obtain `Terms`. NO_PRICE_BOARD when no fuel board is in force yet.
     pub fn terms(&self, day: Date) -> Result<Terms, Rejection> {
         let fuel = *self.fuel.in_force(day).ok_or(Rejection::NoPriceBoard)?;
-        Ok(Terms { day, fuel, by_road: self.roads.in_force(day).copied() })
+        Ok(Terms { day, fuel, distance_rule: self.distance.in_force(day).copied() })
     }
 }
 
@@ -161,7 +161,7 @@ impl Rulebook {
 pub struct Terms {
     day: Date,
     fuel: FuelBoard,
-    by_road: Option<DistanceRule>, // Some from the roads date
+    distance_rule: Option<DistanceRule>, // Some once the distance rule starts
 }
 
 impl Terms {
@@ -173,8 +173,8 @@ impl Terms {
         self.fuel
     }
 
-    /// The distance rule, from its start date; `None` before it.
-    pub fn by_road(&self) -> Option<DistanceRule> {
-        self.by_road
+    /// The distance rule, once it starts; `None` before it.
+    pub fn distance_rule(&self) -> Option<DistanceRule> {
+        self.distance_rule
     }
 }

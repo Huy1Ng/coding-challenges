@@ -18,7 +18,7 @@ pub fn write(out: &mut Vec<u8>, id: &str, outcome: Result<Booking, Reason>, dupl
             let Price { base: Dong(base), surcharge: Dong(surcharge) } = price;
             let (Grams(g), Dong(total)) = (chargeable.into(), price.total().into());
             let km = match distance {
-                Distance::ByLane => None, // spec 2.7: null before the roads date
+                Distance::ByLane => None, // spec 2.7: null before the distance rule starts
                 Distance::ByRoad(Km(km)) => Some(km),
             };
             writeln!(

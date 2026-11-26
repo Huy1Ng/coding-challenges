@@ -41,7 +41,7 @@ The spec asks for correct quotes, the listed tests, under 60 s for 1M orders, an
 1. **Parse, don't validate.** Every check is a constructor that returns a more precise type or a `Reason`. Nothing downstream checks again.
 2. **Make invalid states unrepresentable.** Enums instead of flag and `Option` combinations. Private fields with smart constructors.
 3. **Functional core, edge at the boundary.** "Functional" means no IO, not no `mut`: a core function depends only on its arguments, so it needs no external component to complete. The core works only on resolved domain values: ids, grams, days. Names, JSON and numbers from input are handled at the edge.
-4. **Everything dated comes from data.** Fuel boards, capacity boards, the merger date and the roads date all come from files.
+4. **Everything dated comes from data.** Fuel boards, capacity boards, the merger date and the distance rule's start all come from files.
 5. **Integers only.** Grams, dong and km are whole numbers, each in its own unit type (section 18). Rounding happens only in the three places the spec names.
 6. **One owner of state.** Dedupe (the store) and the ledger are the only mutable state, and both are owned by the service `Engine`.
 7. **Data that varies is a struct. Behaviour that varies is a trait.** Traits only where two real implementations exist (`Scheme`, storage).
@@ -105,7 +105,7 @@ quote-engine/              (repo root: ../quote-engine)
     leg.rs         + Legacy::leg(LegacyAddress, LegacyAddress), Wards2025::leg(Wards2025Address, Wards2025Address): one scheme per edition
     leg.rs         one order's two addresses reduced: Lane, Leg (lane, origin, road km)
     rules.rs       facts (spec 2.2, 2.5): Fees { Blocks, Lanes (a Service per lane), FuelRules, SurchargeRule }, Fuel, FuelBoard, DistanceRule,
-                   Rulebook { fees, fuel, roads: Schedules } → fees(), terms (Terms)
+                   Rulebook { fees, fuel, distance: Schedules } → fees(), terms (Terms)
     pricing.rs     spec 2.2: Parcel + ChargeableGrams, Shipment, Route + route (private),
                    Distance, base_fee, surcharge, Price + RoundedTotal, Priced; stage price()
     dispatch.rs    spec 2.3: CapacityBoard, Hubs (capacity boards; which province or region a hub stands for is read from the edition), Ledger, Quote(Priced), Booking;
@@ -160,13 +160,13 @@ pub struct Schedule<T>(NonEmpty<Effective<T>>);           // calendar.rs: one en
 pub struct Rulebook {             // rules.rs, every pricing fact; the dated ones share one lookup, the latest in force on the order date
     fees: Fees,                     //   fees.json, not dated: a fee change is a relaunch with another file
     fuel: Schedule<FuelBoard>,      //   fuel-prices.json
-    roads: Schedule<DistanceRule>,  //   roads.json: one entry, from effective_from (motorbike_max_km, extra_day_km)
+    distance: Schedule<DistanceRule>, //   roads.json: one entry, from effective_from (motorbike_max_km, extra_day_km)
 }
 pub struct Fees { pub blocks: Blocks, pub lanes: Lanes, pub fuel: FuelRules, pub surcharge: SurchargeRule }
 pub struct Lanes { pub local: Service, pub same_province: Service, pub same_region: Service, pub cross_region: Service }   // get(Lane), exhaustive
 pub struct Service {              // one row of fees.json `lanes`, as the file has it
     pub first_block_fee: Dong, pub per_extra_block_fee: Dong,
-    pub vehicle: Vehicle,         //   before the roads date
+    pub vehicle: Vehicle,         //   before the distance rule starts
     pub transit_days: Days,       //   the lane's own; the distance rule adds extra days on top
 }
 pub struct FuelRules { pub motorbike: FuelRule, pub truck: FuelRule }   // get(Vehicle), exhaustive
@@ -191,7 +191,7 @@ Two data files split by use:
 - `mapping.csv`: the date and each depot's province become `Wards2025`; ward names go to the `Places`. A second `effective_from` stops the load: it would be a new edition, and editions are named in code.
 - `roads.json`: the date and the distance rule go to `Rulebook` as a one-entry `Schedule`, the roads to `Geo`.
 
-The distance rule, the fuel boards, the capacity boards and the editions are all a `Schedule`, so the merger and roads dates are looked up the same way, as spec 3.2 asks. The first edition has no date in the data; it sits on `Date::MIN`, and `in_force_or_first` makes the first board cover every earlier day anyway. `Schedule` wraps a `nonempty::NonEmpty`, so it is never empty by its type and `in_force_or_first` returns `&T`, not `Option<&T>`. A plain sorted `Vec` would make every caller handle a `None` that cannot happen; a hand-rolled first-plus-rest pair did the same job in more code. The crate is pure (no IO), so the core's no-IO rule still holds by its `Cargo.toml`.
+The distance rule, the fuel boards, the capacity boards and the editions are all a `Schedule`, so the merger date and the distance rule's start (spec 3.2's "merger and roads dates") are looked up the same way, as spec 3.2 asks. The first edition has no date in the data; it sits on `Date::MIN`, and `in_force_or_first` makes the first board cover every earlier day anyway. `Schedule` wraps a `nonempty::NonEmpty`, so it is never empty by its type and `in_force_or_first` returns `&T`, not `Option<&T>`. A plain sorted `Vec` would make every caller handle a `None` that cannot happen; a hand-rolled first-plus-rest pair did the same job in more code. The crate is pure (no IO), so the core's no-IO rule still holds by its `Cargo.toml`.
 
 **An edition is read against two days.** The order date picks the edition, and with it the address scheme, the lane and the price. The pickup day picks the edition the hub is read in. So an order dated before a redraw that slips past it is priced by the old edition and picked up by the new (spec 2.4 rule 6). Both readings go through the one `Schedule` lookup, so they cannot disagree about which day an edition starts.
 
@@ -232,7 +232,7 @@ impl<T> Schedule<T> {
 pub struct Terms {               // private fields: only `terms` builds one
     day:     Date,
     fuel:    FuelBoard,          // board for `day`, copied (two u64)
-    by_road: Option<DistanceRule>,  // roads.in_force(day): Some from the roads date, copied
+    distance_rule: Option<DistanceRule>,  // distance.in_force(day): Some once the distance rule starts, copied
 }
 ```
 
@@ -257,7 +257,7 @@ impl Legacy { pub fn leg(&self, geo: &Geo, from: LegacyAddress, to: LegacyAddres
 impl Wards2025 { pub fn leg(&self, geo: &Geo, from: Wards2025Address, to: Wards2025Address) -> Leg; }
 impl Leg {
     fn new<L: Scheme>(geo: &Geo, e: Edition, from: L, to: L) -> Leg;      // private: only the editions call it
-    pub fn km(&self) -> Option<Km>;                                         // used only from the roads date
+    pub fn km(&self) -> Option<Km>;                                         // used only once the distance rule starts
 }
 ```
 
@@ -322,7 +322,7 @@ struct Route { distance: Distance, vehicle: Vehicle, extra_days: Days }   // pri
 fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection>;  // NO_ROUTE
 ```
 
-A public route type would let any code pick the vehicle by lane for an order dated after the roads date, dropping the extra days. `Route` and `route` are private to `pricing.rs`: only `route` builds one, choosing by lane or by road from `terms.by_road()`, and only `price` reads it, right away. The three values come from one branch, so they cannot disagree. `Distance` is the public, rule-free view: `ByLane` prints as `null`, so the `Option` exists only at the JSON boundary.
+A public route type would let any code pick the vehicle by lane for an order dated after the distance rule starts, dropping the extra days. `Route` and `route` are private to `pricing.rs`: only `route` builds one, choosing by lane or by road from `terms.distance_rule()`, and only `price` reads it, right away. The three values come from one branch, so they cannot disagree. `Distance` is the public, rule-free view: `ByLane` prints as `null`, so the `Option` exists only at the JSON boundary.
 
 An earlier cut kept `Routing(Mode)` with `vehicle()`, `extra_days()` and `distance()` methods and stored it in `Priced`. It held the same guarantee with two types and three matches; the named struct says the same in one place.
 
