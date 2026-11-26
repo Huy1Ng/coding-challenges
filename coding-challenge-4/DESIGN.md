@@ -89,7 +89,7 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
 
 All nine rejections come from pure code. The core keeps the reasons that are **business rules** (NO_PRICE_BOARD, NO_ROUTE, TOO_HEAVY). The edge owns the reasons about **bad input**. The order of checks is orchestration: the edge calls `Rules::terms` first, then runs its own checks, then hands `Terms` and a `Shipment` to `core::process`, which prices, quotes and books. `book` is the only stateful step, and it rejects nothing.
 
-Crate layout: a Cargo workspace of three crates, dependencies in one direction, `quote-cli` → `quote-service` → `quote-core`. The core is its own crate so that "no IO" is enforced by its `Cargo.toml` (its only dependency is `time`) and `pub` means public: the service sees only the steps (`price`, `quote`, `book`, `process`) and the types and constructors it needs. Lints, the release profile and dependency versions live once in the workspace `Cargo.toml`; `clippy.toml` and `rustfmt.toml` at the workspace root apply to all three.
+Crate layout: a Cargo workspace of three crates, dependencies in one direction, `quote-cli` → `quote-service` → `quote-core`. The core is its own crate so that "no IO" is enforced by its `Cargo.toml` (its only dependencies are `time` and `nonempty`, both pure) and `pub` means public: the service sees only the steps (`price`, `quote`, `book`, `process`) and the types and constructors it needs. Lints, the release profile and dependency versions live once in the workspace `Cargo.toml`; `clippy.toml` and `rustfmt.toml` at the workspace root apply to all three.
 
 ```
 quote-engine/              (repo root: ../quote-engine)
@@ -189,7 +189,7 @@ Two data files split by use:
 - `mapping.csv`: the date and each depot's province become `Wards2025`; ward names go to the `Places`. A second `effective_from` stops the load: it would be a new edition, and editions are named in code.
 - `roads.json`: the date and rules go to `Rules` as a one-board `Timeline`, the roads to `Geo`.
 
-The distance rule, the fuel boards, the capacity boards and the editions are all a `Timeline`, so the merger and roads dates are looked up the same way, as spec 3.2 asks. The first edition has no date in the data; it sits on `Date::MIN`, and `at_or_first` makes the first board cover every earlier day anyway. `Timeline` holds its first board apart from the rest, so it is never empty and `at_or_first` returns `&T`, not `Option<&T>`.
+The distance rule, the fuel boards, the capacity boards and the editions are all a `Timeline`, so the merger and roads dates are looked up the same way, as spec 3.2 asks. The first edition has no date in the data; it sits on `Date::MIN`, and `at_or_first` makes the first board cover every earlier day anyway. `Timeline` wraps a `nonempty::NonEmpty`, so it is never empty by its type and `at_or_first` returns `&T`, not `Option<&T>`. A plain sorted `Vec` would make every caller handle a `None` that cannot happen; a hand-rolled first-plus-rest pair did the same job in more code. The crate is pure (no IO), so the core's no-IO rule still holds by its `Cargo.toml`.
 
 **An edition is read against two days.** The order date picks the edition, and with it the address scheme, the lane and the price. The pickup day picks the edition the hub is read in. So an order dated before a redraw that slips past it is priced by the old edition and picked up by the new (spec 2.4 rule 6). Both readings go through the one `Timeline` lookup, so they cannot disagree about which day an edition starts.
 

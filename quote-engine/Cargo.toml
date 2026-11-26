@@ -8,6 +8,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+nonempty = "0.12"
 quote-core = { path = "quote-core" }
 quote-service = { path = "quote-service" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
