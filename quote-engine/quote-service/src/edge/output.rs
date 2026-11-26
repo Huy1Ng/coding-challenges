@@ -3,9 +3,9 @@
 use std::fmt::Display;
 use std::io::{self, Write};
 
+use super::reason::Reason;
 use super::text::Ymd;
 use quote_core::dispatch::Booking;
-use quote_core::outcome::Reason;
 use quote_core::pricing::{Distance, Price};
 use quote_core::{Dong, Grams, Km};
 

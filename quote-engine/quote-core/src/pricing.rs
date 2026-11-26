@@ -4,9 +4,9 @@ use std::num::NonZeroU64;
 
 use time::Date;
 
-use super::calendar::{Fuel, RoadRules, Terms};
-use super::geo::{Geo, ProvinceId};
+use super::geo::ProvinceId;
 use super::leg::{Deliveries, Lane, Leg, PerLane};
+use super::rules::{Fuel, Terms};
 use super::{Days, Dong, Grams, Km, PerVehicle, Percent, Rejection, Vehicle};
 
 // Money stays in whole dong and saturates instead of overflowing: only an absurd parcel gets near `u64::MAX`, and TOO_HEAVY rejects it right after pricing, so a saturated amount is never printed.
@@ -18,7 +18,7 @@ const FUEL_STEP: u64 = 1_000;
 /// Spec 2.2 step 4: the total is rounded to the nearest 1,000 VND, half up.
 const TOTAL_STEP: u64 = 1_000;
 
-// ---- Fees (from fees.json): money only. Fuel prices are dated (`calendar::FuelBoard`); how a lane delivers is `leg::Delivery`.
+// ---- Fees (from fees.json): money only. Fuel prices are dated (`rules::FuelBoard`); how a lane delivers is `leg::Delivery`.
 
 pub struct Fees {
     pub blocks: Blocks,
@@ -117,13 +117,6 @@ impl Shipment {
 
 // ---- Routing (spec 2.5): by lane before the roads date, by road distance from it
 
-/// By lane before the roads date; by road distance between the two old provinces from it (NO_ROUTE if none).
-pub fn route(terms: &Terms, geo: &Geo, leg: &Leg) -> Result<Routing, Rejection> {
-    let Some(rules) = terms.by_road() else { return Ok(Routing(Mode::ByLane)) };
-    let km = leg.km(geo).ok_or(Rejection::NoRoute)?;
-    Ok(Routing(Mode::ByRoad { km, rules }))
-}
-
 /// The distance a quote went by: none before the roads date, the road distance between the two old provinces from it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Distance {
@@ -131,38 +124,20 @@ pub enum Distance {
     ByRoad(Km),
 }
 
-/// How the vehicle is chosen. The field is private, so only `route` can make one, and it picks the mode from the terms. Code outside this file cannot write "by lane" for an order dated after the roads date.
-#[derive(Clone, Copy, Debug)]
-pub struct Routing(Mode);
-
-#[derive(Clone, Copy, Debug)]
-enum Mode {
-    ByLane,
-    ByRoad { km: Km, rules: RoadRules },
+/// How the order travels. Private, fields too: only `route` builds one and only `price` reads it, so no other code can pick the vehicle by lane for an order dated from the roads date. Vehicle, extra days and distance come from one branch, so they cannot disagree.
+struct Route {
+    distance: Distance,
+    vehicle: Vehicle,
+    extra_days: Days,
 }
 
-impl Routing {
-    /// `distance_km` in the output.
-    pub fn distance(&self) -> Distance {
-        match self.0 {
-            Mode::ByLane => Distance::ByLane,
-            Mode::ByRoad { km, .. } => Distance::ByRoad(km),
-        }
-    }
-
-    pub fn vehicle(&self, by_lane: Vehicle) -> Vehicle {
-        match self.0 {
-            Mode::ByLane => by_lane,
-            Mode::ByRoad { km, rules } => rules.vehicle(km),
-        }
-    }
-
-    pub fn extra_days(&self) -> Days {
-        match self.0 {
-            Mode::ByLane => Days(0),
-            Mode::ByRoad { km, rules } => rules.extra_days(km),
-        }
-    }
+/// By lane before the roads date: the lane's vehicle, no extra days. From it, by road distance between the two old provinces (NO_ROUTE if none).
+fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection> {
+    let Some(rules) = terms.by_road() else {
+        return Ok(Route { distance: Distance::ByLane, vehicle: by_lane, extra_days: Days(0) });
+    };
+    let km = leg.km().ok_or(Rejection::NoRoute)?;
+    Ok(Route { distance: Distance::ByRoad(km), vehicle: rules.vehicle(km), extra_days: rules.extra_days(km) })
 }
 
 // ---- The steps
@@ -209,11 +184,11 @@ impl From<RoundedTotal> for Dong {
     }
 }
 
-/// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `dispatch::quote` takes it apart, every field, into a `Quote`. Not `Clone`: one shipment, one priced, one quote.
+/// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `dispatch::quote` wraps it into a `Quote`. Not `Clone`: one shipment, one priced, one quote.
 #[derive(Debug)]
 pub struct Priced {
     pub(super) lane: Lane,
-    pub(super) routing: Routing,
+    pub(super) distance: Distance,
     pub(super) vehicle: Vehicle,
     pub(super) origin: ProvinceId, // the hub follows it
     pub(super) day: Date,
@@ -223,25 +198,24 @@ pub struct Priced {
 }
 
 /// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. Rejects with NO_ROUTE.
-pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, geo: &Geo, s: Shipment) -> Result<Priced, Rejection> {
+pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, s: Shipment) -> Result<Priced, Rejection> {
     let Shipment { leg, parcel } = s;
     let lane = leg.lane();
     let delivery = deliveries.get(lane);
-    let routing = route(terms, geo, &leg)?;
-    let vehicle = routing.vehicle(delivery.vehicle);
+    let Route { distance, vehicle, extra_days } = route(terms, &leg, delivery.vehicle)?;
     let g = parcel.chargeable();
     let base = base_fee(fees.rates.get(lane), &fees.blocks, g);
     let fuel = fees.fuel.get(vehicle);
     let surcharge = surcharge(base, terms.fuel().price(fuel.fuel), fuel, &fees.surcharge);
     Ok(Priced {
         lane,
-        routing,
+        distance,
         vehicle,
         origin: leg.origin(),
         day: terms.day(),
         chargeable: g,
         price: Price { base, surcharge },
-        transit: Days(delivery.transit.0.saturating_add(routing.extra_days().0)),
+        transit: Days(delivery.transit.0.saturating_add(extra_days.0)),
     })
 }
 

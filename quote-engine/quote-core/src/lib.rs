@@ -1,24 +1,28 @@
 /*! The functional core: no IO and no names. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`book(&mut Ledger, ..)`); reaching outside the arguments is not.
 
+The data comes in three layers, each built on the ones before. Substrate never changes: places and roads (`geo`), days (`calendar`). Containers group it: boundaries in space (`boundary`, redrawn once by the merger) and effective periods in time (`calendar::Timeline`). Facts live inside the containers: fees and deliveries per lane (`pricing`, `leg`), dated rules (`rules`), hub capacity per boundary and period (`dispatch`).
+
 Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`pricing::price`: `Shipment → Priced`; `dispatch::quote`: `Priced → Quote`; `dispatch::book`: `Quote → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
 */
 #![forbid(unsafe_code)]
 
+pub mod boundary;
 pub mod calendar;
 pub mod dispatch;
 pub mod geo;
 pub mod leg;
-pub mod outcome;
 pub mod pricing;
+pub mod rules;
 
 pub use dispatch::{book, quote};
 pub use pricing::price;
 
-use calendar::{OutOfCalendar, Terms};
+use boundary::Boundaries;
+use calendar::OutOfCalendar;
 use dispatch::{Booking, Hubs, Ledger};
-use geo::Geo;
 use leg::Deliveries;
 use pricing::{Fees, Shipment};
+use rules::Terms;
 
 /* The shared vocabulary. Each unit is its own type, so a signature that takes `Grams` rejects `Dong`. The field is public: any number is a valid amount, and a body that mixes units unpacks them on purpose (`let Grams(g) = ..`).
 Arithmetic stays on the unpacked numbers, saturating, as before; the types add no operators.
@@ -97,13 +101,13 @@ pub fn process(
     terms: &Terms,
     fees: &Fees,
     deliveries: &Deliveries,
-    geo: &Geo,
+    bounds: &Boundaries,
     hubs: &Hubs,
     s: Shipment,
 ) -> Result<Booking, NotBooked> {
-    let priced = price(terms, fees, deliveries, geo, s)?;
-    let quote = quote(hubs, geo, priced)?;
-    Ok(book(ledger, hubs, geo, quote)?)
+    let priced = price(terms, fees, deliveries, s)?;
+    let quote = quote(hubs, bounds, priced)?;
+    Ok(book(ledger, hubs, bounds, quote)?)
 }
 
 #[cfg(test)]
@@ -113,11 +117,13 @@ mod tests {
     use time::macros::date;
 
     use super::*;
-    use calendar::{Calendar, Fuel, FuelBoard, RoadRules, Timeline};
+    use boundary::{DistrictId, Legacy, Province, RegionId};
+    use calendar::Timeline;
     use dispatch::{Hub, HubRoom};
-    use geo::{Province, ProvinceId, Provinces, RegionId};
-    use leg::{Delivery, DistrictId, Leg, Legacy, PerLane};
+    use geo::{Geo, ProvinceId};
+    use leg::{Delivery, Leg, PerLane};
     use pricing::{Blocks, FuelRule, Parcel, Rate, SurchargeRule};
+    use rules::{Fuel, FuelBoard, RoadRules, Rules};
 
     /** The whole flow on order-0001 of the worked examples: 1,500 g from Bình Dương to Hồ Chí Minh on 2025-06-30. A tutorial: it builds every input from public constructors, the way `load` and the edge do.
 
@@ -129,17 +135,16 @@ mod tests {
         let (binh_duong, ho_chi_minh, south) = (ProvinceId::new(0), ProvinceId::new(1), RegionId::new(0));
         let fuel =
             Timeline::new(vec![(date!(2025 - 06 - 26), FuelBoard { petrol: Dong(21_507), diesel: Dong(19_707) })]);
-        let calendar = Calendar::new(
-            fuel.unwrap(),
+        let roads = Timeline::new(vec![(date!(2025 - 09 - 01), RoadRules::new(Km(100), Km(200)).unwrap())]);
+        let rules = Rules::new(fuel.unwrap(), roads.unwrap());
+        let bounds = Boundaries::new(
             date!(2025 - 07 - 01),
-            date!(2025 - 09 - 01),
-            RoadRules::new(Km(100), Km(200)).unwrap(),
+            vec![
+                Province { region: south, merge_into: ho_chi_minh }, // Bình Dương joins Hồ Chí Minh at the merger
+                Province { region: south, merge_into: ho_chi_minh },
+            ],
         );
-        let provinces = Provinces::new(vec![
-            Province { region: south, successor: ho_chi_minh }, // Bình Dương joins Hồ Chí Minh at the merger
-            Province { region: south, successor: ho_chi_minh },
-        ]);
-        let geo = Geo::new(provinces, &[]);
+        let geo = Geo::new(2, &[]);
         let rate = |first, extra| Rate { first_block: Dong(first), per_extra_block: Dong(extra) };
         let fees = Fees {
             blocks: Blocks::new(Grams(1000), Grams(500)).unwrap(),
@@ -167,16 +172,16 @@ mod tests {
         board.set(Hub::Province(ho_chi_minh), Grams(60_000)).unwrap();
         board.set(Hub::Region(south), Grams(500_000)).unwrap();
         let boards = Timeline::new(vec![(date!(2025 - 06 - 26), board)]).unwrap();
-        let hubs = Hubs::new(boards, date!(2025 - 07 - 01));
+        let hubs = Hubs::new(boards, &bounds);
 
         // The order, as the edge builds it from JSON.
-        let terms = calendar.terms(date!(2025 - 06 - 30)).unwrap();
+        let terms = rules.terms(date!(2025 - 06 - 30)).unwrap();
         let from = Legacy::new(binh_duong, DistrictId::new(0)); // Thủ Dầu Một
         let to = Legacy::new(ho_chi_minh, DistrictId::new(1)); // Quận 1
         let parcel = Parcel::WeightOnly(NonZeroU64::new(1500).unwrap());
-        let shipment = Shipment::new(Leg::new(&geo, from, to), parcel);
+        let shipment = Shipment::new(Leg::new(&geo, &bounds, from, to), parcel);
 
-        let booking = process(&mut Ledger::default(), &terms, &fees, &deliveries, &geo, &hubs, shipment).unwrap();
+        let booking = process(&mut Ledger::default(), &terms, &fees, &deliveries, &bounds, &hubs, shipment).unwrap();
         assert_eq!(booking.lane, leg::Lane::SameRegion); // two provinces, one region
         assert_eq!(booking.price, pricing::Price { base: Dong(35_000), surcharge: Dong(1_050) }); // 30,000 + one extra block; diesel 19,707: one step of 3%
         assert_eq!(Dong::from(booking.price.total()), Dong(36_000));

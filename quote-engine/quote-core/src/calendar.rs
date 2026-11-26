@@ -1,11 +1,10 @@
-//! Time: dates and spans, dated boards, and what applies on an order date (spec 2.4, 2.5). No text: the wire format lives in `edge::text`.
+//! Substrate, time: dates and spans, and `Timeline`, the effective period of a dated board (spec 2.1). No text: the wire format lives in `edge::text`. What is in force on a day is `rules` and `boundary`.
 
 use std::fmt;
-use std::num::NonZeroU32;
 
 use time::{Date, Duration};
 
-use super::{Days, Dong, Km, Rejection, Vehicle};
+use super::Days;
 
 // ---- Days: dates are `time::Date`; a span of days is `Days`
 
@@ -52,7 +51,7 @@ impl<T> Timeline<T> {
         self.boards.iter().map(|(d, _)| *d)
     }
 
-    /// The latest board on or before `day`; `None` before the first. Fuel: no board, no price.
+    /// The latest board on or before `day`; `None` before the first. Fuel: no board, no price; roads: no board, no distance rule.
     pub fn at(&self, day: Date) -> Option<&T> {
         let after = self.boards.partition_point(|(d, _)| *d <= day);
         after.checked_sub(1).and_then(|i| self.boards.get(i)).map(|(_, t)| t)
@@ -61,108 +60,6 @@ impl<T> Timeline<T> {
     /// Like `at`, but the first board also covers every earlier day. Capacity: the spec promises a board for every priced day, so there is no gap to check or fall into.
     pub fn at_or_first(&self, day: Date) -> Option<&T> {
         self.at(day).or_else(|| self.boards.first().map(|(_, t)| t))
-    }
-}
-
-// ---- Rule changes
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Fuel {
-    Petrol,
-    Diesel,
-}
-
-/// One fuel price board.
-#[derive(Clone, Copy, Debug)]
-pub struct FuelBoard {
-    pub petrol: Dong,
-    pub diesel: Dong,
-}
-
-impl FuelBoard {
-    pub fn price(&self, f: Fuel) -> Dong {
-        match f {
-            Fuel::Petrol => self.petrol,
-            Fuel::Diesel => self.diesel,
-        }
-    }
-}
-
-/// The settings of the distance rule.
-#[derive(Clone, Copy, Debug)]
-pub struct RoadRules {
-    motorbike_max: Km,
-    extra_day: NonZeroU32, // km; it divides
-}
-
-impl RoadRules {
-    pub fn new(motorbike_max: Km, extra_day: Km) -> Option<Self> {
-        Some(RoadRules { motorbike_max, extra_day: NonZeroU32::new(extra_day.0)? })
-    }
-
-    /// A motorbike up to `motorbike_max_km`, a truck beyond.
-    pub fn vehicle(&self, km: Km) -> Vehicle {
-        if km <= self.motorbike_max { Vehicle::Motorbike } else { Vehicle::Truck }
-    }
-
-    /// One day per full `extra_day_km`.
-    pub fn extra_days(&self, Km(km): Km) -> Days {
-        Days(km / self.extra_day) // by a non-zero: cannot fail
-    }
-}
-
-/// Every dated rule change, each with its date from the data: fuel boards, the merger, the distance rule.
-pub struct Calendar {
-    fuel: Timeline<FuelBoard>,
-    merger: Date,
-    roads: Date,
-    road_rules: RoadRules,
-}
-
-/// Which address form an order date reads.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum AddressForm {
-    Old, // before the merger: province and district
-    New, // from the merger: province and ward
-}
-
-impl Calendar {
-    pub fn new(fuel: Timeline<FuelBoard>, merger: Date, roads: Date, road_rules: RoadRules) -> Self {
-        Calendar { fuel, merger, roads, road_rules }
-    }
-
-    /// The only way to obtain `Terms`. NO_PRICE_BOARD when no fuel board is in force yet.
-    pub fn terms(&self, day: Date) -> Result<Terms, Rejection> {
-        let fuel = *self.fuel.at(day).ok_or(Rejection::NoPriceBoard)?;
-        let by_road = (day >= self.roads).then_some(self.road_rules);
-        Ok(Terms { day, fuel, by_road })
-    }
-
-    pub fn address_form(&self, day: Date) -> AddressForm {
-        if day < self.merger { AddressForm::Old } else { AddressForm::New }
-    }
-}
-
-/// The pricing rules in force on one order day. The fields are private and only `Calendar::terms` builds one.
-#[derive(Clone, Copy)]
-pub struct Terms {
-    day: Date,
-    fuel: FuelBoard,
-    by_road: Option<RoadRules>, // Some from the roads date
-}
-
-impl Terms {
-    pub fn day(&self) -> Date {
-        self.day
-    }
-
-    pub fn fuel(&self) -> FuelBoard {
-        self.fuel
-    }
-
-    /// The distance rule, from its start date; `None` before it.
-    pub fn by_road(&self) -> Option<RoadRules> {
-        self.by_road
     }
 }
 

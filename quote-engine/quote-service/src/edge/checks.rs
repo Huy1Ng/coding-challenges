@@ -3,15 +3,16 @@
 Each check takes the previous check's result: `dated → located → measured → resolved`. The states have private fields, so only the check before can make one, and the code that chains them (`build::shipment`) cannot skip or reorder a check. Inside a check, "both addresses before the next check" and "`from` before `to`" are still code.
 */
 
-use quote_core::calendar::{AddressForm, Calendar, Terms};
+use quote_core::boundary::{AddressForm, Boundaries, Current, DistrictId, Legacy};
 use quote_core::geo::{Geo, ProvinceId};
-use quote_core::leg::{Current, DistrictId, Leg, Legacy};
-use quote_core::outcome::Reason;
+use quote_core::leg::Leg;
 use quote_core::pricing::{Dims, Parcel, Shipment};
+use quote_core::rules::{Rules, Terms};
 
 use super::name::Scratch;
 use super::places::Places;
 use super::raw::{RawAddress, RawOrder, positive_whole};
+use super::reason::Reason;
 
 /// NO_PRICE_BOARD passed: a fuel board is in force on the order day.
 pub struct Dated<'r> {
@@ -40,9 +41,9 @@ pub struct Measured<'r> {
 }
 
 /// NO_PRICE_BOARD.
-pub fn dated<'r>(calendar: &Calendar, raw: &'r RawOrder<'r>) -> Result<Dated<'r>, Reason> {
-    let terms = calendar.terms(raw.created_at)?;
-    Ok(Dated { raw, terms, form: calendar.address_form(raw.created_at) })
+pub fn dated<'r>(rules: &Rules, bounds: &Boundaries, raw: &'r RawOrder<'r>) -> Result<Dated<'r>, Reason> {
+    let terms = rules.terms(raw.created_at)?;
+    Ok(Dated { raw, terms, form: bounds.form(raw.created_at) })
 }
 
 /// UNKNOWN_PROVINCE, then MISSING_DISTRICT (only before the merger, where the ward is not used).
@@ -80,14 +81,20 @@ pub fn measured(located: Located<'_>) -> Result<Measured<'_>, Reason> {
 }
 
 /// From the merger: UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS, `from` first, then `to`. Then the shipment.
-pub fn resolved(places: &Places, names: &mut Scratch, geo: &Geo, m: Measured<'_>) -> Result<(Terms, Shipment), Reason> {
+pub fn resolved(
+    places: &Places,
+    names: &mut Scratch,
+    geo: &Geo,
+    bounds: &Boundaries,
+    m: Measured<'_>,
+) -> Result<(Terms, Shipment), Reason> {
     let Measured { located: Located { raw, terms, ends }, parcel } = m;
     let leg = match ends {
-        Ends::Old { from, to } => Leg::new(geo, from, to),
+        Ends::Old { from, to } => Leg::new(geo, bounds, from, to),
         Ends::New { from, to } => {
             let from = current(places, names, from, &raw.from)?;
             let to = current(places, names, to, &raw.to)?;
-            Leg::new(geo, from, to)
+            Leg::new(geo, bounds, from, to)
         }
     };
     Ok((terms, Shipment::new(leg, parcel)))

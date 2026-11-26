@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use super::name::Scratch;
+use quote_core::boundary::Current;
 use quote_core::geo::ProvinceId;
-use quote_core::leg::Current;
 
 /// Keys are normalised names. Nested maps let a lookup borrow `&str` keys.
 #[derive(Default)]

@@ -1,6 +1,6 @@
-//! Why an order is rejected. What an order gets is `Result<Booking, Reason>`: a rejection is a business answer in the `Err` slot, so `?` short-circuits the checks.
+//! Why an order is rejected: all nine reasons. The core produces three (`Rejection`), the edge checks the other six. What an order gets is `Result<Booking, Reason>`: a rejection is a business answer in the `Err` slot, so `?` short-circuits the checks.
 
-use super::Rejection;
+use quote_core::Rejection;
 
 /// All nine reasons, in spec check order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

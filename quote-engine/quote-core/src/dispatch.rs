@@ -4,11 +4,12 @@ use std::collections::HashMap;
 
 use time::Date;
 
+use super::boundary::{Boundaries, RegionId};
 use super::calendar::{self, OutOfCalendar, Timeline};
-use super::geo::{Geo, ProvinceId, RegionId};
+use super::geo::ProvinceId;
 use super::leg::Lane;
 use super::pricing::{ChargeableGrams, Distance, Price, Priced};
-use super::{Days, Grams, Rejection, Vehicle};
+use super::{Grams, Rejection, Vehicle};
 
 /// A motorbike hub is a province, a truck hub is a region.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -53,27 +54,26 @@ impl HubRoom {
     }
 }
 
-/// Capacity boards, and the day motorbike hubs switch to the new provinces. Which province a hub belongs to is `Geo`'s; this holds only the room.
+/// Capacity boards: the room of every hub, by effective period. Which province or region a hub stands for on a day is the `Boundaries`'; this holds only the room.
 pub struct Hubs {
     boards: Timeline<HubRoom>,
-    merger: Date,
     settled: Date, // the last day anything changes: from it, every hub's room is constant
 }
 
 impl Hubs {
-    /// Hubs follow provinces: from the merger a motorbike order uses the hub of its new province (`successor`), even when the order itself is older. Truck hubs never change. Cannot fail: nothing about the boards is checked here (see `quote`).
-    pub fn new(boards: Timeline<HubRoom>, merger: Date) -> Self {
+    /// Cannot fail: nothing about the boards is checked here (see `quote`). The boundaries are asked only for the merger date, the last day hubs can change besides the boards.
+    pub fn new(boards: Timeline<HubRoom>, bounds: &Boundaries) -> Self {
+        let merger = bounds.merger();
         let settled = boards.days().chain([merger]).max().unwrap_or(merger);
-        Hubs { boards, merger, settled }
+        Hubs { boards, settled }
     }
 
-    fn hub_on(&self, geo: &Geo, vehicle: Vehicle, origin: ProvinceId, day: Date) -> Option<Hub> {
-        let p = geo.province(origin)?;
-        Some(match vehicle {
-            Vehicle::Motorbike if day >= self.merger => Hub::Province(p.successor),
-            Vehicle::Motorbike => Hub::Province(origin),
-            Vehicle::Truck => Hub::Region(p.region),
-        })
+    /// Hubs follow provinces: a motorbike hub is the province its origin belongs to on `day`, so from the merger it is the new province's, even when the order itself is older. Truck hubs never change.
+    fn hub_on(&self, bounds: &Boundaries, vehicle: Vehicle, origin: ProvinceId, day: Date) -> Option<Hub> {
+        match vehicle {
+            Vehicle::Motorbike => Some(Hub::Province(bounds.province_on(origin, day))),
+            Vehicle::Truck => bounds.region(origin).map(Hub::Region),
+        }
     }
 
     /// Daily room of `hub` on `day`. `None` when the hub is not on the board.
@@ -82,45 +82,33 @@ impl Hubs {
     }
 
     /// Room of the hub that serves `origin` by `vehicle` on `day`. A hub that is not on the board has no room.
-    fn room_for(&self, geo: &Geo, vehicle: Vehicle, origin: ProvinceId, day: Date) -> Grams {
-        self.hub_on(geo, vehicle, origin, day).and_then(|hub| self.room(hub, day)).unwrap_or_default()
+    fn room_for(&self, bounds: &Boundaries, vehicle: Vehicle, origin: ProvinceId, day: Date) -> Grams {
+        self.hub_on(bounds, vehicle, origin, day).and_then(|hub| self.room(hub, day)).unwrap_or_default()
     }
 
     /// The heaviest parcel that can be quoted on `day`: the room on that day, or the room it settles at if smaller.
-    fn ceiling(&self, geo: &Geo, vehicle: Vehicle, origin: ProvinceId, day: Date) -> Grams {
-        self.room_for(geo, vehicle, origin, day).min(self.room_for(geo, vehicle, origin, self.settled))
+    fn ceiling(&self, bounds: &Boundaries, vehicle: Vehicle, origin: ProvinceId, day: Date) -> Grams {
+        self.room_for(bounds, vehicle, origin, day).min(self.room_for(bounds, vehicle, origin, self.settled))
     }
 }
 
 /** Stage `Priced → Quote`: TOO_HEAVY, the last check. Pure and independent of bookings, so quotes can be made in parallel and never go stale.
 
 Heavier than the daily room of its hub on the order day, or than the room it settles at, is TOO_HEAVY. The second bound is what lets `book` end for any data. From `settled` on, the room is constant forever, so a parcel that fits it finds an empty day. The spec promises a hub never gets smaller (2.1), so on real data the settled room is never the smaller one and the answer is the spec's; on data that breaks the promise it is still an answer, not a hang.
-
-Takes `Priced` apart with no `..`, so a field added to it must be placed in the `Quote` or dropped here on purpose.
 */
-pub fn quote(hubs: &Hubs, geo: &Geo, priced: Priced) -> Result<Quote, Rejection> {
-    let Priced { lane, routing, vehicle, origin, day, chargeable, price, transit } = priced;
-    if Grams::from(chargeable) > hubs.ceiling(geo, vehicle, origin, day) {
+pub fn quote(hubs: &Hubs, bounds: &Boundaries, priced: Priced) -> Result<Quote, Rejection> {
+    if Grams::from(priced.chargeable) > hubs.ceiling(bounds, priced.vehicle, priced.origin, priced.day) {
         return Err(Rejection::TooHeavy);
     }
-    Ok(Quote { lane, distance: routing.distance(), vehicle, origin, day, chargeable, price, transit })
+    Ok(Quote(priced))
 }
 
 /** A priced order that fits its hub on the order day: valid, and ready to send on the earliest day with room. Only `quote` makes one, and it depends on no booking, so quotes can be made in parallel and never go stale.
 
-Opaque: private fields, no methods. It goes into `book` and comes out as a `Booking`, so nothing can change the weight `book` takes capacity by. Not `Clone`: `book` consumes it, so one quote books at most once.
+Opaque: a private field, no methods. It goes into `book` and comes out as a `Booking`, so nothing can change the weight `book` takes capacity by. Not `Clone`: `book` consumes it, so one quote books at most once.
 */
 #[derive(Debug)]
-pub struct Quote {
-    lane: Lane,
-    distance: Distance,
-    vehicle: Vehicle,
-    origin: ProvinceId, // the hub follows it
-    day: Date,          // the order day: the pickup search starts here
-    chargeable: ChargeableGrams,
-    price: Price,
-    transit: Days, // lane transit plus extra days for distance
-}
+pub struct Quote(Priced);
 
 /// Room taken per hub and day. Naive first-fit scan for now; the segment tree of DESIGN §9 replaces it behind the same `book`.
 #[derive(Default)]
@@ -132,14 +120,14 @@ pub struct Ledger {
 
 Fails only with `OutOfCalendar`, a machine error, not a rejection: the pickup or promised day lies past year 9999. Both days are worked out before capacity is taken, so a failure leaves the ledger as it was.
 */
-pub fn book(ledger: &mut Ledger, hubs: &Hubs, geo: &Geo, quote: Quote) -> Result<Booking, OutOfCalendar> {
-    let Quote { lane, distance, vehicle, origin, day: order_day, chargeable, price, transit } = quote;
+pub fn book(ledger: &mut Ledger, hubs: &Hubs, bounds: &Boundaries, quote: Quote) -> Result<Booking, OutOfCalendar> {
+    let Quote(Priced { lane, distance, vehicle, origin, day: order_day, chargeable, price, transit }) = quote;
     let Grams(g) = chargeable.into();
     let mut day = order_day;
     loop {
-        if let Some(hub) = hubs.hub_on(geo, vehicle, origin, day) {
+        if let Some(hub) = hubs.hub_on(bounds, vehicle, origin, day) {
             let after = Grams(ledger.taken.get(&(hub, day)).map_or(0, |t| t.0).saturating_add(g));
-            if after <= hubs.room_for(geo, vehicle, origin, day) {
+            if after <= hubs.room_for(bounds, vehicle, origin, day) {
                 let promised = transit.after(day)?;
                 ledger.taken.insert((hub, day), after);
                 return Ok(Booking { lane, chargeable, price, distance, pickup: day, promised });
@@ -167,12 +155,18 @@ mod tests {
     use time::macros::date;
 
     use super::*;
-    use crate::Dong;
-    use crate::geo::{Province, Provinces};
+    use crate::boundary::Province;
     use crate::pricing::Parcel;
+    use crate::{Days, Dong};
 
-    /// One province in one region. Its motorbike hub has 60 kg a day from 06-26, then only 10 kg from 06-28: data that breaks the spec's promise that a hub never gets smaller.
-    fn shrinking() -> Hubs {
+    /// The one province, alone in its region. The merger is far off, so it never moves the hub.
+    fn alone() -> Boundaries {
+        let p = Province { region: RegionId::new(0), merge_into: ProvinceId::new(0) };
+        Boundaries::new(date!(2030 - 01 - 01), vec![p])
+    }
+
+    /// Its motorbike hub has 60 kg a day from 06-26, then only 10 kg from 06-28: data that breaks the spec's promise that a hub never gets smaller.
+    fn shrinking(bounds: &Boundaries) -> Hubs {
         let board = |kg: u64| {
             let mut room = HubRoom::new(1, 1);
             room.set(Hub::Province(ProvinceId::new(0)), Grams(kg * 1000)).unwrap();
@@ -181,17 +175,11 @@ mod tests {
         };
         let boards =
             Timeline::new(vec![(date!(2025 - 06 - 26), board(60)), (date!(2025 - 06 - 28), board(10))]).unwrap();
-        Hubs::new(boards, date!(2030 - 01 - 01))
-    }
-
-    /// The one province, alone in its region.
-    fn alone() -> Geo {
-        let p = Province { region: RegionId::new(0), successor: ProvinceId::new(0) };
-        Geo::new(Provinces::new(vec![p]), &[])
+        Hubs::new(boards, bounds)
     }
 
     fn quoted(kg: u64, day: Date) -> Quote {
-        Quote {
+        Quote(Priced {
             lane: Lane::Local,
             distance: Distance::ByLane,
             vehicle: Vehicle::Motorbike,
@@ -200,22 +188,24 @@ mod tests {
             chargeable: Parcel::WeightOnly(NonZeroU64::new(kg * 1000).unwrap()).chargeable(),
             price: Price { base: Dong(0), surcharge: Dong(0) },
             transit: Days(1),
-        }
+        })
     }
 
     #[test]
     fn the_ceiling_is_the_room_it_settles_at_when_that_is_smaller() {
-        let (hubs, geo) = (shrinking(), alone());
-        let ceiling = |day| hubs.ceiling(&geo, Vehicle::Motorbike, ProvinceId::new(0), day);
+        let bounds = alone();
+        let hubs = shrinking(&bounds);
+        let ceiling = |day| hubs.ceiling(&bounds, Vehicle::Motorbike, ProvinceId::new(0), day);
         assert_eq!(ceiling(date!(2025 - 06 - 26)), Grams(10_000)); // 60 kg that day, but it settles at 10
         assert_eq!(ceiling(date!(2025 - 06 - 20)), Grams(10_000)); // before the first board: the first board covers it
     }
 
     #[test]
     fn booking_ends_even_when_the_room_shrinks() {
-        let (hubs, geo, mut ledger) = (shrinking(), alone(), Ledger::default());
+        let bounds = alone();
+        let (hubs, mut ledger) = (shrinking(&bounds), Ledger::default());
         let pickups: Vec<Date> = (0..14)
-            .map(|_| book(&mut ledger, &hubs, &geo, quoted(10, date!(2025 - 06 - 26))).unwrap().pickup)
+            .map(|_| book(&mut ledger, &hubs, &bounds, quoted(10, date!(2025 - 06 - 26))).unwrap().pickup)
             .collect();
         let on = |day| pickups.iter().filter(|&&d| d == day).count();
         assert_eq!((on(date!(2025 - 06 - 26)), on(date!(2025 - 06 - 27))), (6, 6)); // 60 kg a day

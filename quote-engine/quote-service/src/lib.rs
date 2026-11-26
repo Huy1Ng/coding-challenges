@@ -15,12 +15,11 @@ pub mod store;
 use std::io;
 use std::path::Path;
 
-use crate::edge::{build, name::Scratch, output, raw::RawOrder};
+use crate::edge::{build, name::Scratch, output, raw::RawOrder, reason::Reason};
 use crate::load::{DataFolder, LoadError};
 use quote_core::NotBooked;
 use quote_core::calendar::OutOfCalendar;
 use quote_core::dispatch::{Booking, Ledger};
-use quote_core::outcome::Reason;
 use store::Store;
 
 pub struct Engine {
@@ -70,12 +69,12 @@ fn evaluate(
     names: &mut Scratch,
     raw: &RawOrder,
 ) -> io::Result<Result<Booking, Reason>> {
-    let DataFolder { calendar, geo, fees, deliveries, hubs, places } = data;
-    let (terms, shipment) = match build::shipment(calendar, places, names, geo, raw) {
+    let DataFolder { rules, bounds, geo, fees, deliveries, hubs, places } = data;
+    let (terms, shipment) = match build::shipment(rules, bounds, places, names, geo, raw) {
         Ok(built) => built,
         Err(reason) => return Ok(Err(reason)), // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
     };
-    match quote_core::process(ledger, &terms, fees, deliveries, geo, hubs, shipment) {
+    match quote_core::process(ledger, &terms, fees, deliveries, bounds, hubs, shipment) {
         Ok(booking) => Ok(Ok(booking)),
         Err(NotBooked::Rejected(r)) => Ok(Err(Reason::from(r))), // NO_ROUTE, TOO_HEAVY
         Err(NotBooked::OutOfCalendar) => Err(io::Error::other(OutOfCalendar)),

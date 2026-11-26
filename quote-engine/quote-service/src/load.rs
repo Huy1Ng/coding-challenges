@@ -13,11 +13,13 @@ use serde::de::DeserializeOwned;
 
 use crate::edge::name::normalise;
 use crate::edge::places::Places;
-use quote_core::calendar::{Calendar, Fuel, FuelBoard, RoadRules, Timeline};
+use quote_core::boundary::{Boundaries, Current, Province, RegionId, WardId};
+use quote_core::calendar::Timeline;
 use quote_core::dispatch::{Hub, HubRoom, Hubs};
-use quote_core::geo::{Geo, Province, ProvinceId, Provinces, RegionId};
-use quote_core::leg::{Current, Deliveries, Delivery, Lane, PerLane, WardId};
+use quote_core::geo::{Geo, ProvinceId};
+use quote_core::leg::{Deliveries, Delivery, Lane, PerLane};
 use quote_core::pricing::{Blocks, Fees, FuelRule, Rate, SurchargeRule};
+use quote_core::rules::{Fuel, FuelBoard, RoadRules, Rules};
 use quote_core::{Days, Dong, Grams, Km, PerVehicle, Vehicle};
 use time::Date;
 
@@ -40,7 +42,8 @@ fn fail<T>(msg: impl Into<String>) -> Result<T> {
 
 /// Everything in the data folder, compiled: one part per core concern, plus the edge's names. The core never sees this bundle, only its parts.
 pub struct DataFolder {
-    pub calendar: Calendar,
+    pub rules: Rules,
+    pub bounds: Boundaries,
     pub geo: Geo,
     pub fees: Fees,
     pub deliveries: Deliveries,
@@ -69,23 +72,26 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let capacity = capacity(json(dir, "capacity.json")?, names.len(), regions.len(), &province, &region)?;
     let roads = roads(json(dir, "roads.json")?, &province)?;
 
-    let Mapping { merger, successor, old_wards, new_wards } = mapping;
+    let Mapping { merger, merge_into, old_wards, new_wards } = mapping;
     places.old_wards = old_wards;
     places.new_wards = new_wards;
-    let provinces = Provinces::new(
-        region_of
-            .into_iter()
-            .enumerate()
-            .map(|(i, region)| {
-                let p = ProvinceId::new(i);
-                Province { region, successor: successor.get(&p).copied().unwrap_or(p) }
-            })
-            .collect(),
-    );
+    let provinces = region_of
+        .into_iter()
+        .enumerate()
+        .map(|(i, region)| {
+            let p = ProvinceId::new(i);
+            Province { region, merge_into: merge_into.get(&p).copied().unwrap_or(p) }
+        })
+        .collect();
+    let bounds = Boundaries::new(merger, provinces);
+    let Some(road_rules) = Timeline::new(vec![(roads.from, roads.rules)]) else {
+        return fail("roads.json: no distance rule"); // one board: cannot fail
+    };
     Ok(DataFolder {
-        calendar: Calendar::new(fuel, merger, roads.from, roads.rules),
-        hubs: Hubs::new(capacity, merger),
-        geo: Geo::new(provinces, &roads.edges),
+        rules: Rules::new(fuel, road_rules),
+        hubs: Hubs::new(capacity, &bounds),
+        bounds,
+        geo: Geo::new(names.len(), &roads.edges),
         fees,
         deliveries,
         places,
@@ -248,7 +254,7 @@ fn capacity(
 
 struct Mapping {
     merger: Date,
-    successor: HashMap<ProvinceId, ProvinceId>, // old → new province; only provinces with rows
+    merge_into: HashMap<ProvinceId, ProvinceId>, // old → new province; only provinces with rows
     old_wards: HashMap<ProvinceId, HashMap<String, HashMap<String, Current>>>,
     new_wards: HashMap<ProvinceId, HashMap<String, Current>>,
 }
@@ -270,7 +276,7 @@ fn mapping(csv: &str, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<
     ];
 
     let mut merger = None;
-    let mut successor: HashMap<ProvinceId, ProvinceId> = HashMap::new();
+    let mut merge_into: HashMap<ProvinceId, ProvinceId> = HashMap::new();
     let mut new_wards: HashMap<ProvinceId, HashMap<String, Current>> = HashMap::new();
     let mut old_wards: HashMap<ProvinceId, HashMap<String, HashMap<String, Current>>> = HashMap::new();
     let mut ward_count = 0;
@@ -284,7 +290,7 @@ fn mapping(csv: &str, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<
         let [op, od, ow, np, nw, eff] = [field(op)?, field(od)?, field(ow)?, field(np)?, field(nw)?, field(eff)?];
         let (old_p, new_p, date) = (province(op)?, province(np)?, day(eff)?);
         merger.get_or_insert(date);
-        successor.entry(old_p).or_insert(new_p);
+        merge_into.entry(old_p).or_insert(new_p);
         let ward = *new_wards.entry(new_p).or_default().entry(normalise(nw)).or_insert_with(|| {
             ward_count += 1;
             Current::new(old_p, WardId::new(ward_count - 1))
@@ -295,7 +301,7 @@ fn mapping(csv: &str, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<
     let Some(merger) = merger else {
         return fail("mapping.csv: no rows, so no merger date");
     };
-    Ok(Mapping { merger, successor, old_wards, new_wards })
+    Ok(Mapping { merger, merge_into, old_wards, new_wards })
 }
 
 #[derive(Deserialize)]
@@ -313,7 +319,7 @@ struct RoadFile {
     km: u32,
 }
 
-/// roads.json splits in two: the date and rules go to `Calendar`, the roads to `Geo`.
+/// roads.json splits in two: the date and rules go to `Rules`, the roads to `Geo`.
 struct Roads {
     from: Date,
     rules: RoadRules,

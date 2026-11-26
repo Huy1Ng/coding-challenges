@@ -87,7 +87,7 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
                                        stdout, events.jsonl (optional)
 ```
 
-All nine rejections come from pure code. The core keeps the reasons that are **business rules** (NO_PRICE_BOARD, NO_ROUTE, TOO_HEAVY). The edge owns the reasons about **bad input**. The order of checks is orchestration: the edge calls `Calendar::terms` first, then runs its own checks, then hands `Terms` and a `Shipment` to `core::process`, which prices, quotes and books. `book` is the only stateful step, and it rejects nothing.
+All nine rejections come from pure code. The core keeps the reasons that are **business rules** (NO_PRICE_BOARD, NO_ROUTE, TOO_HEAVY). The edge owns the reasons about **bad input**. The order of checks is orchestration: the edge calls `Rules::terms` first, then runs its own checks, then hands `Terms` and a `Shipment` to `core::process`, which prices, quotes and books. `book` is the only stateful step, and it rejects nothing.
 
 Crate layout: a Cargo workspace of three crates, dependencies in one direction, `quote-cli` → `quote-service` → `quote-core`. The core is its own crate so that "no IO" is enforced by its `Cargo.toml` (its only dependency is `time`) and `pub` means public: the service sees only the steps (`price`, `quote`, `book`, `process`) and the types and constructors it needs. Lints, the release profile and dependency versions live once in the workspace `Cargo.toml`; `clippy.toml` and `rustfmt.toml` at the workspace root apply to all three.
 
@@ -98,16 +98,15 @@ quote-engine/              (repo root: ../quote-engine)
   quote-core/      the domain. Ids, units and days only; no names, no IO
     src/lib.rs     the entry point: re-exports the stages, chains them in process, NotBooked;
                    shared vocabulary: Grams, Dong, Km, Days (units), Percent, Vehicle, Rejection
-    calendar.rs    everything dated (spec 2.4, 2.5): Days::after, OutOfCalendar, Timeline<T>, FuelBoard, RoadRules,
-                   Calendar → terms (Terms), address_form (AddressForm)
-    geo.rs         where things are, fixed at load: ProvinceId, RegionId, Province(s) { region, successor },
-                   Geo { provinces, distances }, shortest_km (Dijkstra)
-    leg.rs         one order's two addresses: Scheme/Legacy/Current, DistrictId, WardId, Lane, PerLane,
-                   Delivery, Leg (lane + the old provinces of both ends)
-    outcome.rs     Reason (all nine), From<Rejection>; an order gets Result<Booking, Reason>
-    pricing.rs     spec 2.2: Fees (money only: Blocks, PerLane<Rate>, PerVehicle<FuelRule>, SurchargeRule), Parcel + ChargeableGrams, Shipment, Routing + route,
+    calendar.rs    substrate, time: Days::after, next, OutOfCalendar, Timeline<T> (the effective period of a board)
+    geo.rs         substrate, space: ProvinceId (an old province: a place), Geo (road km), shortest_km (Dijkstra)
+    boundary.rs    containers, space (spec 2.4): RegionId, Province { region, merge_into }, Boundaries { merger, provinces }
+                   → form (AddressForm), region, new_province, province_on; Scheme/Legacy/Current, DistrictId, WardId
+    leg.rs         one order's two addresses reduced: Lane, PerLane, Delivery, Leg (lane, origin, road km)
+    rules.rs       dated facts (spec 2.2 step 3, 2.5): Fuel, FuelBoard, RoadRules, Rules { fuel, roads: Timelines } → terms (Terms)
+    pricing.rs     spec 2.2: Fees (money only: Blocks, PerLane<Rate>, PerVehicle<FuelRule>, SurchargeRule), Parcel + ChargeableGrams, Shipment, Route + route (private),
                    Distance, base_fee, surcharge, Price + RoundedTotal, Priced; stage price()
-    dispatch.rs    spec 2.3: HubRoom, Hubs (capacity boards; the hub of a province is read from Geo), Ledger, Quote, Booking;
+    dispatch.rs    spec 2.3: HubRoom, Hubs (capacity boards; which province or region a hub stands for is read from Boundaries), Ledger, Quote(Priced), Booking;
                    stages quote() (TOO_HEAVY) and book()
   quote-service/   everything around the core (rusqlite, serde, tempfile)
     src/lib.rs     Engine { data, ledger, store }: dedupe → evaluate → plan → book → record (spec 2.8)
@@ -118,6 +117,7 @@ quote-engine/              (repo root: ../quote-engine)
       name.rs      the one normalise function
       text.rs      the date wire format: parse and print YYYY-MM-DD
       places.rs    name → id tables, mapping indexes A and B
+      reason.rs    Reason (all nine), From<Rejection>; an order gets Result<Booking, Reason>
       build.rs     RawOrder → (Terms, Shipment): chains the checks, dated → located → measured → resolved
       checks.rs    the input checks as a typestate; private states, so their order cannot change
       output.rs    the output line: write, replay (duplicate: true)
@@ -129,18 +129,31 @@ quote-engine/              (repo root: ../quote-engine)
 
 ## 4. Reference data, one part per concern
 
-The data folder compiles into four parts, each owned by the core module that uses it. There is no bundle in the core: each composer takes the parts it needs. The shell keeps them together in `load::DataFolder`, with the edge's `Places`.
+The data comes in three layers, each built on the ones before:
+
+| Layer | Space | Time |
+| --- | --- | --- |
+| substrate: never changes | places and roads (`Geo`) | days (`calendar`: `Date`, `Days`) |
+| containers: group the substrate | boundaries: region, province before and after the merger, district or ward (`Boundaries`, `Scheme`) | effective periods: `Timeline<T>`, a board from its day until the next; the merger date |
+| facts: live inside the containers | fees and deliveries per lane, hub room per boundary unit | fuel boards, the distance rule, capacity boards, each for a period |
+
+`Terms` is the facts resolved on one order date. A lane is a relation between two addresses' boundaries, which is why fees per lane sit on top of `Boundaries`.
+
+The data folder compiles into parts, each owned by the core module that uses it. There is no bundle in the core: each composer takes the parts it needs. The shell keeps them together in `load::DataFolder`, with the edge's `Places`.
 
 ```rust
-pub struct Calendar {             // calendar.rs: every dated rule change, each with its date from the data
-    fuel: Timeline<FuelBoard>,    //   fuel-prices.json
-    merger: Date,                 //   mapping.csv effective_from
-    roads: Date,                  //   roads.json effective_from
-    road_rules: RoadRules,        //   motorbike_max_km, extra_day_km
-}
-pub struct Geo {                  // geo.rs: nothing here changes with the date
-    provinces: Provinces,         //   provinces.json, regions.json, mapping.csv (successor)
+pub struct Geo {                  // geo.rs, substrate: nothing here changes with the date
+    provinces: usize,             //   provinces.json
     km: Vec<Option<Km>>,          //   roads.json: province × province, Dijkstra once per province
+}
+pub struct Boundaries {           // boundary.rs, containers: how provinces group, and the day the merger redraws them
+    merger: Date,                 //   mapping.csv effective_from
+    provinces: Vec<Province>,     //   in provinces.json order, ProvinceId(i) is entry i
+}
+pub struct Province { pub region: RegionId, pub merge_into: ProvinceId }   // regions.json; mapping.csv (merge_into: itself when the merger kept it)
+pub struct Rules {                // rules.rs, dated facts: one lookup for both, the latest board on or before the order date
+    fuel: Timeline<FuelBoard>,    //   fuel-prices.json
+    roads: Timeline<RoadRules>,   //   roads.json: one board, from effective_from (motorbike_max_km, extra_day_km)
 }
 pub struct Fees {                 // pricing.rs: from fees.json, money only
     pub blocks: Blocks, pub rates: PerLane<Rate>, pub fuel: PerVehicle<FuelRule>, pub surcharge: SurchargeRule,
@@ -153,26 +166,27 @@ pub struct PerVehicle<T> { pub motorbike: T, pub truck: T }                     
 pub struct FuelRule { pub fuel: Fuel, pub reference: Dong }   // what it burns; the price the surcharge starts above
 pub struct Hubs {                 // dispatch.rs
     boards: Timeline<HubRoom>,    //   capacity.json
-    merger: Date,                 //   room only: which province a hub belongs to is read from Geo
+    settled: Date,                //   room only: which province or region a hub stands for is read from Boundaries
 }
-pub struct Provinces(Vec<Province>);   // geo.rs: in provinces.json order, ProvinceId(i) is entry i
-pub struct Province { pub region: RegionId, pub successor: ProvinceId }   // successor: itself when the merger kept it
 pub struct HubRoom { motorbike: Vec<Option<Grams>>, truck: Vec<Option<Grams>> }   // one capacity board; set/get by Hub only
 ```
 
 | Composer | Takes |
 | --- | --- |
-| `calendar.terms(day)`, `calendar.address_form(day)` | `Calendar` |
-| `Leg::new(&geo, from, to)` | `Geo` |
-| `core::price(&terms, &fees, &deliveries, &geo, shipment)` | `Fees`, `Deliveries`, `Geo` |
-| `core::quote(&hubs, &geo, priced)` | `Hubs`, `Geo` |
-| `core::book(&mut ledger, &hubs, &geo, quote)` | `Hubs`, `Geo` |
+| `rules.terms(day)` | `Rules` |
+| `bounds.form(day)` | `Boundaries` |
+| `Leg::new(&geo, &bounds, from, to)` | `Geo` (km), `Boundaries` (lane) |
+| `core::price(&terms, &fees, &deliveries, shipment)` | `Fees`, `Deliveries` |
+| `core::quote(&hubs, &bounds, priced)` | `Hubs`, `Boundaries` |
+| `core::book(&mut ledger, &hubs, &bounds, quote)` | `Hubs`, `Boundaries` |
 
 Two data files split by use:
-- `mapping.csv`: the date goes to `Calendar` (it picks the address form); the successor of each province goes into `Province` (hubs follow provinces; `Hubs` is its only user); ward names go to the `Places`.
-- `roads.json`: the date and rules go to `Calendar`, the roads to `Geo`.
+- `mapping.csv`: the date and each province's `merge_into` go to `Boundaries`; ward names go to the `Places`.
+- `roads.json`: the date and rules go to `Rules` as a one-board `Timeline`, the roads to `Geo`.
 
-So both dated rule changes live in `Calendar` and are handled the same way, as spec 3.2 asks.
+The distance rule and the fuel boards are both a `Timeline` in `Rules`, so they are looked up the same way, as spec 3.2 asks. The merger is a date in `Boundaries`: it redraws containers rather than starting a board of facts, and nothing would sit on a board before it.
+
+**The merger is read against two days.** The order date picks the address form, and with it the lane and the price. The pickup day picks the motorbike hub. So an order dated before the merger that slips past it is priced by the old boundaries and picked up by the new (spec 2.4 rule 6). `Boundaries::form` holds the one comparison, so the two readings cannot disagree about which day the new boundaries start.
 
 The edge keeps its own tables (`Places`: name → id, mapping indexes). The core never needs names.
 
@@ -191,20 +205,22 @@ What load still refuses is what it cannot build: files that do not parse, unknow
 
 ## 5. Terms, legs and shipments
 
-The merger is one event in the data: a date and a mapping file. It is not a concept the core prices by. So the core has no era or scheme type downstream of the addresses: two address forms meet in one `Leg`, and everything after it is the same for both.
+The merger is one event in the data: a date and a mapping file, held by `Boundaries`. It is not a concept the core prices by. So the core has no era or scheme type downstream of the addresses: two address forms meet in one `Leg`, and everything after it is the same for both.
 
 ### 5.1 What applies on a day: `Terms`
 
 ```rust
-impl Calendar {
+impl Rules {
     pub fn terms(&self, day: Date) -> Result<Terms, Rejection>;   // NO_PRICE_BOARD
-    pub fn address_form(&self, day: Date) -> AddressForm;          // Old before the merger, New from it
+}
+impl Boundaries {
+    pub fn form(&self, day: Date) -> AddressForm;                  // Old before the merger, New from it
 }
 
 pub struct Terms {               // private fields: only `terms` builds one
     day:     Date,
     fuel:    FuelBoard,          // board for `day`, copied (two u64)
-    by_road: Option<RoadRules>,  // Some if day >= roads.from, copied
+    by_road: Option<RoadRules>,  // roads.at(day): Some from the roads date, copied
 }
 ```
 
@@ -216,7 +232,7 @@ pub struct Terms {               // private fields: only `terms` builds one
 pub trait Scheme: Copy {
     type Locality: Eq + Copy;                        // what LOCAL compares
     fn province(&self) -> ProvinceId;                // always the old province: road node, hub origin
-    fn lane_province(&self, geo: &Geo) -> ProvinceId; // what the lane compares: itself, or its successor from the merger
+    fn lane_province(&self, b: &Boundaries) -> ProvinceId; // what the lane compares: itself, or its merge_into from the merger
     fn locality(&self) -> Self::Locality;
 }
 
@@ -224,25 +240,25 @@ pub struct Legacy { province: ProvinceId, district: DistrictId }
 pub struct Current { province: ProvinceId, ward: WardId }     // province: the old one its ward came from (the spec's depot)
 
 /// What pricing needs from the two addresses, whatever form they came in.
-pub struct Leg { lane: Lane, from: ProvinceId, to: ProvinceId }   // old provinces: road ends; the hub follows `from`
+pub struct Leg { lane: Lane, from: ProvinceId, km: Option<Km> }   // the hub follows `from`; km between the two old provinces
 
 impl Leg {
-    pub fn new<L: Scheme>(geo: &Geo, from: L, to: L) -> Leg;     // one `L` for both ends
-    pub fn km(&self, geo: &Geo) -> Option<Km>;                   // asked only from the roads date
+    pub fn new<L: Scheme>(geo: &Geo, b: &Boundaries, from: L, to: L) -> Leg;  // one `L` for both ends
+    pub fn km(&self) -> Option<Km>;                                         // used only from the roads date
 }
 ```
 
 | Order date | `province` (stored) | `lane_province` | `locality` |
 | --- | --- | --- | --- |
 | before merger | old province | the same | `DistrictId` |
-| after, old-format input | old province | its `successor` | `WardId` (new ward, mapping) |
-| after, new-format input | old province of that ward (mapping) | its `successor` | `WardId` |
+| after, old-format input | old province | its `merge_into` | `WardId` (new ward, mapping) |
+| after, new-format input | old province of that ward (mapping) | its `merge_into` | `WardId` |
 
-One province per address, always the old one. The spec's depot is that province, and the new province is derived from it: all wards of an old province go to one new province, so `successor` decides it. The hub follows the same province, and dispatch applies `successor` from the merger date, so a slipping pre-merger order and a post-merger order go through one rule.
+One province per address, always the old one. The spec's depot is that province, and the new province is derived from it: all wards of an old province go to one new province, so `merge_into` decides it. The hub follows the same province, and dispatch asks `Boundaries::province_on(origin, pickup day)`, so a slipping pre-merger order and a post-merger order go through one rule.
 
 - `Scheme` is the extension point: a future address form is a new `impl Scheme`, not a new constructor or a new variant downstream.
-- `from` and `to` are both `L`, so `Leg::new(geo, legacy, merged)` does not compile. `From` impls could not do this: `From::from` takes one value, and a leg also needs `geo`.
-- Distance is a function, not an `Option` field. A missing road is not an error until the terms say roads apply (section 5.5).
+- `from` and `to` are both `L`, so `Leg::new(geo, bounds, legacy, merged)` does not compile. `From` impls could not do this: `From::from` takes one value, and a leg also needs the boundaries and the roads.
+- Distance is looked up when the leg is built (one table read), so `price` needs no `Geo`. `None` is not an error until the terms say roads apply (section 5.5).
 
 ### 5.3 Why one order never mixes schemes
 
@@ -262,7 +278,7 @@ Mixing schemes would also be broken functionally:
 - Locality: `District("1")` compared with `Ward("sài gòn")` has no answer.
 - Conversion only works one way. Old → new is total for mapped addresses. New → old is lossy (Tân Hưng ← Tân Phong + Tân Quy), and the spec promises only one old *province* per new ward, not one district.
 
-**Trade-off, accepted.** An earlier design tied the date to the scheme in the type (`Era<L>`, `Shipment<L>`, `AnyShipment`), so a scheme that did not match the date could not compile. That made the merger a permanent concept of every core type. Now the edge reads `address_form(day)` and builds both ends in that form; a mismatch would be an edge bug, covered by the worked examples and AC-07. The core trusts well-typed input; the edge is what knows about the merger.
+**Trade-off, accepted.** An earlier design tied the date to the scheme in the type (`Era<L>`, `Shipment<L>`, `AnyShipment`), so a scheme that did not match the date could not compile. That made the merger a permanent concept of every core type. Now the edge reads `bounds.form(day)` and builds both ends in that form; a mismatch would be an edge bug, covered by the worked examples and AC-07. The core trusts well-typed input; the edge is what knows about the merger.
 
 ### 5.4 Parcel and shipment
 
@@ -286,25 +302,20 @@ Every field of `Parcel` is a checked type, so any `Parcel` that compiles is vali
 
 ```rust
 // pricing.rs
-pub struct Routing(Mode);                // private field: cannot be built outside pricing.rs
-enum Mode { ByLane, ByRoad { km: Km, rules: RoadRules } }
-
 pub enum Distance { ByLane, ByRoad(Km) } // what a quote went by; `distance_km` in the output
 
-impl Routing {
-    pub fn distance(&self) -> Distance;
-    pub fn vehicle(&self, by_lane: Vehicle) -> Vehicle;    // ByRoad: rules.vehicle(km)
-    pub fn extra_days(&self) -> Days;                      // ByRoad: rules.extra_days(km)
-}
+struct Route { distance: Distance, vehicle: Vehicle, extra_days: Days }   // private, fields too
 
-pub fn route(terms: &Terms, geo: &Geo, leg: &Leg) -> Result<Routing, Rejection>;  // NO_ROUTE
+fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection>;  // NO_ROUTE
 ```
 
-A plain `pub enum Routing { ByLane, ByRoad { km } }` would let any code write `Routing::ByLane` for an order dated after the roads date. That would pick the vehicle from the lane and drop the extra days. Rust cannot make single enum variants private, so the enum is wrapped in a struct with a private field. Only `route` creates a `Routing`, and it chooses `ByLane` or `ByRoad` from `terms.by_road()`; only then does it ask `leg.km(geo)`. `Distance` is the public, rule-free view of the mode: `ByLane` prints as `null`, so the `Option` exists only at the JSON boundary.
+A public route type would let any code pick the vehicle by lane for an order dated after the roads date, dropping the extra days. `Route` and `route` are private to `pricing.rs`: only `route` builds one, choosing by lane or by road from `terms.by_road()`, and only `price` reads it, right away. The three values come from one branch, so they cannot disagree. `Distance` is the public, rule-free view: `ByLane` prints as `null`, so the `Option` exists only at the JSON boundary.
+
+An earlier cut kept `Routing(Mode)` with `vehicle()`, `extra_days()` and `distance()` methods and stored it in `Priced`. It held the same guarantee with two types and three matches; the named struct says the same in one place.
 
 ### 5.6 Lifetimes
 
-Core types have **no lifetime parameters**. Everything they hold is owned and small (`Copy` ids, numbers, `FuelBoard`, `RoadRules`). The distance matrix and fee tables are passed as `&Geo` / `&Fees` / `&Deliveries` / `&Hubs` arguments, not stored in values.
+Core types have **no lifetime parameters**. Everything they hold is owned and small (`Copy` ids, numbers, `FuelBoard`, `RoadRules`). The distance matrix, boundaries and fee tables are passed as `&Geo` / `&Boundaries` / `&Fees` / `&Deliveries` / `&Hubs` arguments, not stored in values.
 
 Only the edge borrows: `RawOrder<'a>` points into the current input line, so strings are not copied. It lives for one loop iteration and is gone before the core runs, because the core receives ids, not strings.
 
@@ -315,20 +326,20 @@ Only the edge borrows: `RawOrder<'a>` points into the current input line, so str
 | Step | From | Produces | Depends on | Fails with |
 | --- | --- | --- | --- | --- |
 | `price` | the order: `Terms`, `Shipment` | `Priced`: lane, route, vehicle, money, transit | the tables only | `Rejection` (NO_ROUTE): a business answer, an output line |
-| `quote` | `Priced` | `Quote`: fits its hub, ready to send on the earliest day with room | `Hubs` only | `Rejection` (TOO_HEAVY) |
+| `quote` | `Priced` | `Quote`: fits its hub, ready to send on the earliest day with room | `Hubs`, `Boundaries` | `Rejection` (TOO_HEAVY) |
 | `book` | a `Quote`, routed to its hub | `Booking`: with its pickup and promised days | the ledger, in arrival order | `OutOfCalendar`: a machine error, the run stops |
 
 ```rust
-pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, geo: &Geo, s: Shipment) -> Result<Priced, Rejection>;
-pub fn quote(hubs: &Hubs, geo: &Geo, priced: Priced) -> Result<Quote, Rejection>;
-pub fn book(ledger: &mut Ledger, hubs: &Hubs, geo: &Geo, quote: Quote) -> Result<Booking, OutOfCalendar>;
+pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, s: Shipment) -> Result<Priced, Rejection>;
+pub fn quote(hubs: &Hubs, bounds: &Boundaries, priced: Priced) -> Result<Quote, Rejection>;
+pub fn book(ledger: &mut Ledger, hubs: &Hubs, bounds: &Boundaries, quote: Quote) -> Result<Booking, OutOfCalendar>;
 
 /// The whole flow for one order, in one process.
-pub fn process(ledger: &mut Ledger, terms: &Terms, fees: &Fees, deliveries: &Deliveries, geo: &Geo, hubs: &Hubs, s: Shipment)
+pub fn process(ledger: &mut Ledger, terms: &Terms, fees: &Fees, deliveries: &Deliveries, bounds: &Boundaries, hubs: &Hubs, s: Shipment)
     -> Result<Booking, NotBooked> {
-    let priced = price(terms, fees, deliveries, geo, s)?;
-    let quote = quote(hubs, geo, priced)?;
-    Ok(book(ledger, hubs, geo, quote)?)
+    let priced = price(terms, fees, deliveries, s)?;
+    let quote = quote(hubs, bounds, priced)?;
+    Ok(book(ledger, hubs, bounds, quote)?)
 }
 
 /// Why no booking: a business answer (an output line) or a machine failure (the run stops).
@@ -343,7 +354,7 @@ Inside:
 
 ```rust
 // pricing.rs: vocabulary and the stage `Shipment → Priced`
-pub fn route(terms: &Terms, geo: &Geo, leg: &Leg) -> Result<Routing, Rejection>;       // NO_ROUTE
+fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection>;    // NO_ROUTE; private
 pub fn base_fee(rate: &Rate, blocks: &Blocks, g: ChargeableGrams) -> Dong;           // first + started extra blocks
 pub fn surcharge(base: Dong, price: Dong, rule: &FuelRule, s: &SurchargeRule) -> Dong; // floor
 pub struct Priced { .. }               // opaque outside the core: only `price` builds it
@@ -351,29 +362,26 @@ pub struct Priced { .. }               // opaque outside the core: only `price` 
 pub struct Shipment { leg: Leg, parcel: Parcel }   // private fields: only `price`, next to it, takes it apart
 
 /// Stage: spec 2.2, one line per step
-pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, geo: &Geo, s: Shipment) -> Result<Priced, Rejection> {
+pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, s: Shipment) -> Result<Priced, Rejection> {
     let Shipment { leg, parcel } = s;
     let lane      = leg.lane();
     let delivery  = deliveries.get(lane);
-    let routing   = route(terms, geo, &leg)?;                           // NO_ROUTE
-    let vehicle   = routing.vehicle(delivery.vehicle);
+    let Route { distance, vehicle, extra_days } = route(terms, &leg, delivery.vehicle)?;   // NO_ROUTE
     let g         = parcel.chargeable();
     let base      = base_fee(fees.rates.get(lane), &fees.blocks, g);
     let fuel      = fees.fuel.get(vehicle);
     let surcharge = surcharge(base, terms.fuel().price(fuel.fuel), fuel, &fees.surcharge);
-    Ok(Priced { lane, routing, vehicle, origin: leg.origin(), day: terms.day(), chargeable: g,
-                price: Price { base, surcharge }, transit: delivery.transit + routing.extra_days() })
+    Ok(Priced { lane, distance, vehicle, origin: leg.origin(), day: terms.day(), chargeable: g,
+                price: Price { base, surcharge }, transit: delivery.transit + extra_days })
 }
 
 // dispatch.rs: vocabulary and the stages `Priced → Quote` and `Quote → Booking`
-pub fn quote(hubs: &Hubs, geo: &Geo, priced: Priced) -> Result<Quote, Rejection>;  // TOO_HEAVY: hub room on the order day, and once settled
-pub struct Quote {                     // opaque: private fields, no methods, not Clone; only quote() makes one
-    lane, distance, vehicle, origin, day, chargeable, price, transit,
-}
+pub fn quote(hubs: &Hubs, bounds: &Boundaries, priced: Priced) -> Result<Quote, Rejection>;  // TOO_HEAVY: hub room on the order day, and once settled
+pub struct Quote(Priced);              // opaque: private field, no methods, not Clone; only quote() makes one
 /// Finds room for sure: the quote fits the room its hub settles at, and from then on every day has that room.
 /// Works out pickup and promised before taking capacity, so `OutOfCalendar` leaves the ledger as it was.
 /// Takes the quote apart, every field, and moves what the answer needs into the Booking.
-pub fn book(ledger: &mut Ledger, hubs: &Hubs, geo: &Geo, quote: Quote) -> Result<Booking, OutOfCalendar>;
+pub fn book(ledger: &mut Ledger, hubs: &Hubs, bounds: &Boundaries, quote: Quote) -> Result<Booking, OutOfCalendar>;
 
 // lib.rs: the entry point
 pub use pricing::price;
@@ -396,15 +404,15 @@ Derived values are methods, so they cannot disagree with their parts: `Price { b
 The run layer chains the steps in spec order:
 
 ```rust
-let (terms, shipment) = build::shipment(calendar, places, geo, &raw)?;  // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
-match core::process(&mut ledger, &terms, fees, deliveries, geo, hubs, shipment) {
+let (terms, shipment) = build::shipment(rules, bounds, places, names, geo, &raw)?;  // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
+match core::process(&mut ledger, &terms, fees, deliveries, bounds, hubs, shipment) {
     Ok(booking) => Ok(booking),
     Err(NotBooked::Rejected(r)) => Err(Reason::from(r)),                    // NO_ROUTE, TOO_HEAVY: an output line
     Err(NotBooked::OutOfCalendar) => return Err(io::Error::other(OutOfCalendar)),  // the run stops
 }
 ```
 
-Fuel is looked up with the order date (it lives in the terms). TOO_HEAVY uses room on the order date and needs only `Hubs`, so it is pure and has its own step, the last check. The pickup search uses room on later days and runs in `book`.
+Fuel is looked up with the order date (it lives in the terms). TOO_HEAVY uses room on the order date and needs only `Hubs` and `Boundaries`, so it is pure and has its own step, the last check. The pickup search uses room on later days and runs in `book`.
 
 The money arithmetic runs before TOO_HEAVY, on a weight with no upper bound, so `Dong` saturates instead of overflowing. Only an absurd parcel gets there, and `fits` rejects it right after, so a saturated amount is never printed.
 
@@ -422,7 +430,7 @@ pub enum Reason {                                           // all nine, in spec
 impl From<Rejection> for Reason { /* one arm per variant */ }
 ```
 
-`Rejection` sits in the `Err` slot of `Result` so that `?` short-circuits the chain, the same pattern as `std::sync::mpsc::TryRecvError::Empty`. It is a business answer, not a failure: it becomes a normal output line and the run continues. Because the core returns `Rejection` and not `Reason`, it cannot produce an edge reason such as UNKNOWN_WARD.
+`Rejection` sits in the `Err` slot of `Result` so that `?` short-circuits the chain, the same pattern as `std::sync::mpsc::TryRecvError::Empty`. It is a business answer, not a failure: it becomes a normal output line and the run continues. Because the core returns `Rejection` and not `Reason`, it cannot produce an edge reason such as UNKNOWN_WARD. `Reason` lives in the edge (`edge/reason.rs`): six of its nine variants are edge checks, and the core never names them.
 
 Three kinds of "not ok" are kept apart:
 
@@ -441,7 +449,7 @@ The spec fixes the order of the input checks and prints only the first failure (
 | Step | Takes | Builds | Fails with |
 | --- | --- | --- | --- |
 | serde | the line | `RawOrder<'a>` | never (input JSON is valid by spec) |
-| `dated` | `RawOrder` | `Dated`: `Terms`, `AddressForm` (core's `Calendar`) | NO_PRICE_BOARD |
+| `dated` | `RawOrder` | `Dated`: `Terms` (core's `Rules`), `AddressForm` (core's `Boundaries`) | NO_PRICE_BOARD |
 | `located` (both addresses per check) | `Dated` | `Located`: province ids; before the merger the full `Legacy` addresses | UNKNOWN_PROVINCE, then MISSING_DISTRICT |
 | `measured` | `Located` | `Measured`: `Parcel::WeightOnly` / `Parcel::Measured` | BAD_WEIGHT, then BAD_DIMENSIONS |
 | `resolved` (`from`, then `to`) | `Measured` | `Current` addresses from the merger, `Leg::new`, `Shipment::new` | UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS |
@@ -476,14 +484,14 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | --- | --- | --- |
 | startup | `load::load` | every file parses into typed parts; the spec's data promises are built in, not checked (section 4) |
 | edge | serde → `RawOrder` | JSON shape |
-| core | `Calendar::terms` → `Terms` | a fuel board exists, and so a capacity board |
+| core | `Rules::terms` → `Terms` | a fuel board exists, and so a capacity board |
 | edge | province lookup → `ProvinceId` | province exists |
 | edge | locate → `Legacy` address | district present before the merger |
 | edge | `positive_whole` → `Parcel` variant | positive whole numbers, three dims or none |
 | edge | resolve → `Current` | address is a mapping row |
 | core | `Leg::new` → `Leg` | both ends in one form; lane and road ends worked out |
 | core | `Parcel::chargeable` → `ChargeableGrams` | the weight the spec charges |
-| core | `route` → `Routing` | a route exists |
+| core | `route` → `Route` | a route exists |
 | core | `price` → `Priced` | route and money are worked out |
 | core | `dispatch::quote` → `Quote` | parcel fits the hub on the order date, so booking always finds room |
 | state | `core::book` → `Booking` | capacity was found and taken |
@@ -495,14 +503,15 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | one or two dimensions | `Parcel::{WeightOnly, Measured}`, `Dims` needs all three |
 | zero, negative or fractional weight | `Parcel` holds a `NonZeroU64` |
 | `from` and `to` in different schemes | `Leg::new<L>`: one `L` for both |
-| a scheme that does not match the date | not a type any more: the edge picks the form from `address_form(day)` (section 5.3) |
+| a scheme that does not match the date | not a type any more: the edge picks the form from `bounds.form(day)` (section 5.3) |
 | a `Dong` passed as `Grams` | unit newtypes `Grams`, `Dong`, `Km` |
 | a raw weight priced as chargeable | `base_fee` takes `ChargeableGrams`, only from `Parcel::chargeable` |
 | total disagreeing with its parts | derived: `Price::total()`; `promised` worked out once, in `book` |
 | `distance_km` null but routed by road | `Distance::{ByLane, ByRoad(Km)}` |
 | comparing a district with a ward | `L::Locality` is one type per scheme |
 | pre-merger code reading a ward | `Legacy` has no ward field |
-| `distance_km` set but vehicle from lane | `Routing` built only by `route` |
+| `distance_km` set but vehicle from lane | `Route` is private to `pricing.rs`, built only by `route` |
+| address form and hub disagreeing about the merger day | one comparison, `Boundaries::form` |
 | motorbike on diesel | no fuel field; `Vehicle::fuel()` |
 | unrounded total printed | `RoundedTotal` only from `Price::total` |
 | booking a parcel that never fits | `book` takes `Quote`, only from `quote`, which rejects TOO_HEAVY |
@@ -522,13 +531,13 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 ## 9. Ledger
 
 ```
-hub_on(day) = motorbike ? (day >= merger ? geo.province(origin).successor : origin)
-            : geo.province(origin).region
+hub_on(day) = motorbike ? bounds.province_on(origin, day)     // origin before the merger, its merge_into from it
+            : bounds.region(origin)
 TOO_HEAVY   if g > capacity(hub_on(order day), order day)      checked in quote(), pure
 pickup      = first day d >= order day with remaining(hub_on(d), d) >= g      in book()
 ```
 
-The origin is always an old province, for both schemes, so `successor` turns it into the new province's hub from the merger. Truck hubs use the old province's region; the spec promises they do not change, so it is the new province's region too.
+The origin is always an old province, for both schemes, so `merge_into` turns it into the new province's hub from the merger. Truck hubs use the old province's region; the spec promises they do not change, so it is the new province's region too.
 
 - **Per-hub max segment tree** of remaining grams by day. "First day ≥ d with remaining ≥ g" is O(log D). A linear scan is O(n²) on adversarial input (capacity close to parcel weight). **[decided]** Hand-rolled (about 50 lines, iterative), tested against a naive scan with proptest. Build order: naive scan first, then the tree.
 - The tree grows by doubling and fills new days lazily from `Capacity`.
@@ -687,7 +696,7 @@ Each step ends with green tests.
 | --- | --- | --- |
 | 1 | dates, `Timeline`, data parts from data files (exact-string interning) | unit tests |
 | 2 | pricing functions | spec 2.2 tables, worked-example numbers |
-| 3 | `lane`, Dijkstra, `DistanceMatrix`, `Routing` | 110 km route, NO_ROUTE |
+| 3 | `lane`, Dijkstra, `DistanceMatrix`, `Route` | 110 km route, NO_ROUTE |
 | 4 | `Ledger` (naive scan, infallible `book`) and `hub_on` | 60 kg hub; Bình Dương → Hồ Chí Minh slip (0016/0017) |
 | 5 | `Terms`, `Leg`, `Shipment`, `quote`, `book`, `Booking` | worked examples as hand-built typed shipments, no JSON |
 | 6 | thin edge: JSON with strict integers, identity names, mapping lookup | worked examples end to end: 21/22 |
@@ -744,13 +753,13 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
   - `Deref` to the inner number was rejected: it is for smart pointers, and it hides the unpacking.
 - `uom` was rejected: integer storage keeps SI base units, so grams and cm truncate (1,500 g stored as 1 kg, 30 cm as 0 m); `f64` storage breaks "integers only"; it has no currency; and l × w × h / 5 → grams needs a density, which no longer reads like the spec.
 - Money saturates instead of overflowing, visibly at the call sites in `pricing.rs` (`saturating_add`, `saturating_mul`, `u128` for the percentage).
-- Types that prove a step ran keep their field private and convert **one way** with `From`: `ChargeableGrams` → `Grams` (only `Parcel::chargeable` makes one), `RoundedTotal` → `Dong` (only `Price::total` makes one, so an unrounded total cannot be printed). Also private: ids, `Quote`, `Terms`, `Routing`.
+- Types that prove a step ran keep their field private and convert **one way** with `From`: `ChargeableGrams` → `Grams` (only `Parcel::chargeable` makes one), `RoundedTotal` → `Dong` (only `Price::total` makes one, so an unrounded total cannot be printed). Also private: ids, `Quote`, `Terms`, `Route`.
 - The volumetric divisor `5`, the fuel step `1,000` and the total step `1,000` are named constants: the spec fixes them and the data files do not hold them.
 - Dates are `time::Date` directly (4 bytes, `Copy`), built with `default-features = false`: no `std`, so no `now()` to call, and the spec's "nothing reads the system clock" holds by construction. Hand-rolled calendar math was dropped: the engine needs only parse, format, next and add, and a well-used crate is cheaper to trust than our own algorithm. `jiff` was rejected because its day arithmetic goes through spans; `time` gives Julian day numbers (`to_julian_day`), which the segment tree can use as indexes. Known leniency: `time` accepts `+2025-06-30`; harmless, since the spec promises real `YYYY-MM-DD` dates.
 - **Out of calendar [decided].** `Date` ends at year 9999, so stepping a day (`calendar::next`) and adding a span (`Days::after`) are checked and return `Result<Date, OutOfCalendar>`. An earlier `Day(i64)` wrapper saturated instead, so the core could not fail and the error appeared only when printing; it was dropped as a hand-rolled type that hid where things actually go wrong. `OutOfCalendar` is not a rejection (the spec has no such reason, and no real order gets there): `book` returns it (checking pickup and promised before it takes capacity), the service turns it into an `io::Error`, and the run stops with "date past the end of the calendar". `Option` is right at the source (`checked_add`, one way to fail); `Result` is right where it becomes an error the caller must see.
-- No reference-data bundle in the core (section 4). Files follow the spec's sections: `calendar.rs` (time and dated rules), `geo.rs`, `leg.rs`, `pricing.rs`, `dispatch.rs`.
+- No reference-data bundle in the core (section 4). Files follow the data layers and the spec's sections: `calendar.rs` (time), `geo.rs` (space), `boundary.rs` (containers and the merger), `rules.rs` (dated facts), `leg.rs`, `pricing.rs`, `dispatch.rs`.
 - **Modules own stages, `lib.rs` chains them [decided].** Each module holds a stage's vocabulary and its stage function: `pricing::price` (`Shipment → Priced`), `dispatch::quote` (`Priced → Quote`), `dispatch::book` (`Quote → Booking`), all free functions of the same shape, `stage(inputs, previous) -> Result<Next, Err>`. `lib.rs` re-exports them and chains them in `process`. An earlier cut put `price` in `lib.rs`; it moved back so each stage sits with the private fields it builds and unpacks, and can be tested alone.
-- Core modules form a chain, no cycles: `lib.rs` (the story and shared vocabulary) ← `geo` ← `leg` ← `calendar` ← `pricing` ← `dispatch` ← `outcome`. Dated things (`FuelBoard`, `RoadRules`) live in `calendar`; what pricing works on (`Parcel`, `Shipment`, `Routing`) lives in `pricing`; `geo` is reference data only (provinces, distances); `Leg` lives in `leg`, with the address forms and the lane it is made of.
+- Core modules form a chain, no cycles, each layer on the ones before: `lib.rs` (the story and shared vocabulary) ← `calendar`, `geo` (substrate) ← `boundary` (containers) ← `leg`, `rules` ← `pricing` ← `dispatch`. Dated facts (`FuelBoard`, `RoadRules`) live in `rules`; what pricing works on (`Parcel`, `Shipment`, `Route`) lives in `pricing`; `geo` is places and roads only; the address forms live in `boundary`, and `Leg` in `leg`, with the lane it is made of.
 - TOO_HEAVY is its own stage, `quote` → `Quote`; `book` takes the `Quote` and returns a `Booking`.
 - The core has no date text. `YYYY-MM-DD` is a wire format, so parsing and printing live in `edge::text` (used by the edge, the loader and the writer). The core only compares, steps (`next`) and adds `Days`. Core tests use `time::macros::date!`, which checks dates at compile time.
 
@@ -759,19 +768,21 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 | Draft | Code | Why |
 | --- | --- | --- |
 | `Vehicle::fuel()` | `FuelRule.fuel`, from `fees.json` | the data file holds the fuel type per vehicle (principle 4) |
-| `Routing::vehicle(lane, fees, rules)` | `Mode::ByRoad { km, rules }`; `vehicle(by_lane)`, `extra_days()` | the rules travel with the mode, so callers cannot pass the wrong ones |
+| `Routing::vehicle(lane, fees, rules)` | private `Route { distance, vehicle, extra_days }`, from one branch of `route` | callers cannot pass the wrong rules, and the three values cannot disagree |
 | `DistrictId` from a table | numbered per order by the edge (equal names → equal ids) | districts are not in the data; a global table would grow with the input |
 | TOO_HEAVY inside `price` | its own stage, `quote`, after `price` | `price` needs no capacity; money saturates instead (section 6) |
-| `Priced` private | `pub`, opaque (fields `pub(super)`), consumed whole by `quote` | `Quote` holds its own fields rather than wrapping `Priced`; the full destructure means a new `Priced` field must be placed in the `Quote` or dropped on purpose. `Terms`, `Shipment`, `Routing`, `RoundedTotal`, `ChargeableGrams` stay fully private |
-| `Era<L>`, `Shipment<L>`, `AnyShipment` | `Terms`, `AddressForm`, `Leg::new<L: Scheme>`, `Shipment { leg, parcel }` | the merger is data, not a core concept (section 5.3) |
+| `Priced` private | `pub`, opaque (fields `pub(super)`), consumed whole by `quote` | `Quote(Priced)` wraps it: the two had the same fields, so a second list only had to be kept in step. `book` destructures the whole `Priced`, so a new field must be used or dropped on purpose. `Terms`, `Shipment`, `Route`, `RoundedTotal`, `ChargeableGrams` stay fully private |
+| `Era<L>`, `Shipment<L>`, `AnyShipment` | `Terms`, `Boundaries::form` → `AddressForm`, `Leg::new<L: Scheme>`, `Shipment { leg, parcel }` | the merger is data, not a core concept (section 5.3) |
 | `Plan` → `Quote` (output record) | `Quote` (priced, ready) → `Booking` (with days) | two concerns: the order makes a quote, the capacity makes a booking (section 6) |
 | `Outcome::{Quoted, Rejected}` | `Result<Booking, Reason>` | the rejection is already the `Err` value everywhere else |
 | `Fees { lanes: [LaneFee; 4], fuel: [FuelRule; 2] }` (order in a comment) | `Fees { blocks, rates: PerLane<Rate>, fuel: PerVehicle<FuelRule>, surcharge }` and `Deliveries = PerLane<Delivery { vehicle, transit }>` | shaped by concern, not by `fees.json`: `LaneFee` mixed money (rate) with how the lane delivers (vehicle, transit), so `Fees` held things that are not fees. `load` splits the file; `PerLane` / `PerVehicle` are built by name and looked up with an exhaustive `match` |
 | `Parcel { weight, dims: Option<Dims> }` | `Parcel::{WeightOnly, Measured}` | named cases instead of an `Option` |
-| `PerProvince<T>`, `PerRegion<T>` (`PerId<K, T>` + an `Id` trait): one parallel column per fact | `Provinces(Vec<Province { region, successor }>)`; `HubRoom` keyed by `Hub` | one table that an id is a row of, instead of columns spread over modules that line up only by load order. `HubRoom` takes a `Hub`, so a `RegionId` still cannot reach the motorbike column |
+| `PerProvince<T>`, `PerRegion<T>` (`PerId<K, T>` + an `Id` trait): one parallel column per fact | `Boundaries { provinces: Vec<Province { region, merge_into }> }`; `HubRoom` keyed by `Hub` | one table that an id is a row of, instead of columns spread over modules that line up only by load order. `HubRoom` takes a `Hub`, so a `RegionId` still cannot reach the motorbike column |
 | the edge's checks in one function, kept in order by care | `edge/checks.rs` typestate: `dated → located → measured → resolved` | the spec fixes the order and prints the first failure, so a reordering is a compile error |
 | type aliases for units | `Grams`, `Dong`, `Km` newtypes | signatures check the unit (above) |
 | `RefData::load` in core | `load.rs` shell | keeps file IO out of the core |
+| `Calendar { fuel, merger, roads, road_rules }`; `Geo { provinces, km }` | `calendar` (time), `Geo` (roads), `Boundaries` (regions, `merge_into`, merger), `Rules` (fuel and roads `Timeline`s) | one layer per part: substrate, containers, facts (section 4). The merger was held twice (`Calendar`, `Hubs`) and compared twice; now once |
+| `Reason` in core (`outcome.rs`) | `edge/reason.rs` | the core makes three of the nine; the other six are edge checks |
 
 ### Known gaps in this cut
 
