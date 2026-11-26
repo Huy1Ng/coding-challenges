@@ -7,6 +7,7 @@ Each module owns a stage: its vocabulary and the one function from the previous 
 pub mod calendar;
 pub mod dispatch;
 pub mod geo;
+pub mod leg;
 pub mod outcome;
 pub mod pricing;
 
@@ -15,7 +16,8 @@ pub use pricing::price;
 
 use calendar::{OutOfCalendar, Terms};
 use dispatch::{Booking, Hubs, Ledger};
-use geo::{Deliveries, Geo};
+use geo::Geo;
+use leg::Deliveries;
 use pricing::{Fees, Shipment};
 
 /* The shared vocabulary. Each unit is its own type, so a signature that takes `Grams` rejects `Dong`. The field is public: any number is a valid amount, and a body that mixes units unpacks them on purpose (`let Grams(g) = ..`).
@@ -100,8 +102,8 @@ pub fn process(
     s: Shipment,
 ) -> Result<Booking, NotBooked> {
     let priced = price(terms, fees, deliveries, geo, s)?;
-    let quote = quote(hubs, priced)?;
-    Ok(book(ledger, hubs, quote)?)
+    let quote = quote(hubs, geo, priced)?;
+    Ok(book(ledger, hubs, geo, quote)?)
 }
 
 #[cfg(test)]
@@ -112,8 +114,9 @@ mod tests {
 
     use super::*;
     use calendar::{Calendar, Fuel, FuelBoard, RoadRules, Timeline};
-    use dispatch::HubRoom;
-    use geo::{Delivery, DistrictId, Leg, Legacy, PerLane, PerProvince, PerRegion, ProvinceId, RegionId};
+    use dispatch::{Hub, HubRoom};
+    use geo::{Province, ProvinceId, Provinces, RegionId};
+    use leg::{Delivery, DistrictId, Leg, Legacy, PerLane};
     use pricing::{Blocks, FuelRule, Parcel, Rate, SurchargeRule};
 
     /** The whole flow on order-0001 of the worked examples: 1,500 g from Bình Dương to Hồ Chí Minh on 2025-06-30. A tutorial: it builds every input from public constructors, the way `load` and the edge do.
@@ -132,7 +135,11 @@ mod tests {
             date!(2025 - 09 - 01),
             RoadRules::new(Km(100), Km(200)).unwrap(),
         );
-        let geo = Geo::new(PerProvince::from_vec(vec![south, south]), &[]);
+        let provinces = Provinces::new(vec![
+            Province { region: south, successor: ho_chi_minh }, // Bình Dương joins Hồ Chí Minh at the merger
+            Province { region: south, successor: ho_chi_minh },
+        ]);
+        let geo = Geo::new(provinces, &[]);
         let rate = |first, extra| Rate { first_block: Dong(first), per_extra_block: Dong(extra) };
         let fees = Fees {
             blocks: Blocks::new(Grams(1000), Grams(500)).unwrap(),
@@ -155,17 +162,12 @@ mod tests {
             same_region: delivery(Vehicle::Truck, 2),
             cross_region: delivery(Vehicle::Truck, 3),
         };
-        let board = HubRoom {
-            motorbike: PerProvince::filled(2, Some(Grams(60_000))),
-            truck: PerRegion::from_vec(vec![Some(Grams(500_000))]),
-        };
+        let mut board = HubRoom::new(2, 1);
+        board.set(Hub::Province(binh_duong), Grams(60_000)).unwrap();
+        board.set(Hub::Province(ho_chi_minh), Grams(60_000)).unwrap();
+        board.set(Hub::Region(south), Grams(500_000)).unwrap();
         let boards = Timeline::new(vec![(date!(2025 - 06 - 26), board)]).unwrap();
-        let hubs = Hubs::new(
-            boards,
-            date!(2025 - 07 - 01),
-            &PerProvince::from_vec(vec![ho_chi_minh, ho_chi_minh]),
-            &PerProvince::from_vec(vec![south, south]),
-        );
+        let hubs = Hubs::new(boards, date!(2025 - 07 - 01));
 
         // The order, as the edge builds it from JSON.
         let terms = calendar.terms(date!(2025 - 06 - 30)).unwrap();
@@ -175,7 +177,7 @@ mod tests {
         let shipment = Shipment::new(Leg::new(&geo, from, to), parcel);
 
         let booking = process(&mut Ledger::default(), &terms, &fees, &deliveries, &geo, &hubs, shipment).unwrap();
-        assert_eq!(booking.lane, geo::Lane::SameRegion); // two provinces, one region
+        assert_eq!(booking.lane, leg::Lane::SameRegion); // two provinces, one region
         assert_eq!(booking.price, pricing::Price { base: Dong(35_000), surcharge: Dong(1_050) }); // 30,000 + one extra block; diesel 19,707: one step of 3%
         assert_eq!(Dong::from(booking.price.total()), Dong(36_000));
         assert_eq!((booking.pickup, booking.promised), (date!(2025 - 06 - 30), date!(2025 - 07 - 02))); // SAME_REGION: 2 days

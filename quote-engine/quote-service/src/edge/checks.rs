@@ -4,7 +4,8 @@ Each check takes the previous check's result: `dated → located → measured �
 */
 
 use quote_core::calendar::{AddressForm, Calendar, Terms};
-use quote_core::geo::{DistrictId, Geo, Leg, Legacy, Merged, ProvinceId};
+use quote_core::geo::{Geo, ProvinceId};
+use quote_core::leg::{Current, DistrictId, Leg, Legacy};
 use quote_core::outcome::Reason;
 use quote_core::pricing::{Dims, Parcel, Shipment};
 
@@ -84,8 +85,8 @@ pub fn resolved(places: &Places, names: &mut Scratch, geo: &Geo, m: Measured<'_>
     let leg = match ends {
         Ends::Old { from, to } => Leg::new(geo, from, to),
         Ends::New { from, to } => {
-            let from = merged(places, names, from, &raw.from)?;
-            let to = merged(places, names, to, &raw.to)?;
+            let from = current(places, names, from, &raw.from)?;
+            let to = current(places, names, to, &raw.to)?;
             Leg::new(geo, from, to)
         }
     };
@@ -99,7 +100,7 @@ fn districts(names: &mut Scratch, from: &str, to: &str) -> (DistrictId, District
 }
 
 /// With a district: old format, must be a mapping row. Without: new format, must be a new address of the mapping.
-fn merged(places: &Places, names: &mut Scratch, province: ProvinceId, a: &RawAddress) -> Result<Merged, Reason> {
+fn current(places: &Places, names: &mut Scratch, province: ProvinceId, a: &RawAddress) -> Result<Current, Reason> {
     match a.district() {
         Some(d) => a.ward().and_then(|w| places.old_address(province, d, w, names)).ok_or(Reason::UnknownWard),
         None => a.ward().and_then(|w| places.new_address(province, w, names)).ok_or(Reason::UnknownNewAddress),

@@ -5,7 +5,8 @@ use std::num::NonZeroU64;
 use time::Date;
 
 use super::calendar::{Fuel, RoadRules, Terms};
-use super::geo::{Deliveries, Geo, Lane, Leg, PerLane, ProvinceId};
+use super::geo::{Geo, ProvinceId};
+use super::leg::{Deliveries, Lane, Leg, PerLane};
 use super::{Days, Dong, Grams, Km, PerVehicle, Percent, Rejection, Vehicle};
 
 // Money stays in whole dong and saturates instead of overflowing: only an absurd parcel gets near `u64::MAX`, and TOO_HEAVY rejects it right after pricing, so a saturated amount is never printed.
@@ -17,7 +18,7 @@ const FUEL_STEP: u64 = 1_000;
 /// Spec 2.2 step 4: the total is rounded to the nearest 1,000 VND, half up.
 const TOTAL_STEP: u64 = 1_000;
 
-// ---- Fees (from fees.json): money only. Fuel prices are dated (`calendar::FuelBoard`); how a lane delivers is `geo::Delivery`.
+// ---- Fees (from fees.json): money only. Fuel prices are dated (`calendar::FuelBoard`); how a lane delivers is `leg::Delivery`.
 
 pub struct Fees {
     pub blocks: Blocks,
@@ -116,14 +117,14 @@ impl Shipment {
 
 // ---- Routing (spec 2.5): by lane before the roads date, by road distance from it
 
-/// By lane before the roads date; by road distance between the depots from it (NO_ROUTE if none).
+/// By lane before the roads date; by road distance between the two old provinces from it (NO_ROUTE if none).
 pub fn route(terms: &Terms, geo: &Geo, leg: &Leg) -> Result<Routing, Rejection> {
     let Some(rules) = terms.by_road() else { return Ok(Routing(Mode::ByLane)) };
     let km = leg.km(geo).ok_or(Rejection::NoRoute)?;
     Ok(Routing(Mode::ByRoad { km, rules }))
 }
 
-/// The distance a quote went by: none before the roads date, the road distance between the depots from it.
+/// The distance a quote went by: none before the roads date, the road distance between the two old provinces from it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Distance {
     ByLane,

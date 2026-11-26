@@ -14,10 +14,9 @@ use serde::de::DeserializeOwned;
 use crate::edge::name::normalise;
 use crate::edge::places::Places;
 use quote_core::calendar::{Calendar, Fuel, FuelBoard, RoadRules, Timeline};
-use quote_core::dispatch::{HubRoom, Hubs};
-use quote_core::geo::{
-    Deliveries, Delivery, Geo, Id, Lane, Merged, PerId, PerLane, PerProvince, ProvinceId, RegionId, WardId,
-};
+use quote_core::dispatch::{Hub, HubRoom, Hubs};
+use quote_core::geo::{Geo, Province, ProvinceId, Provinces, RegionId};
+use quote_core::leg::{Current, Deliveries, Delivery, Lane, PerLane, WardId};
 use quote_core::pricing::{Blocks, Fees, FuelRule, Rate, SurchargeRule};
 use quote_core::{Days, Dong, Grams, Km, PerVehicle, Vehicle};
 use time::Date;
@@ -66,26 +65,31 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
 
     let (fees, deliveries) = fees(json(dir, "fees.json")?)?;
     let fuel = fuel_boards(json(dir, "fuel-prices.json")?)?;
-    let mapping = mapping(&read(dir, "mapping.csv")?, names.len(), &province)?;
+    let mapping = mapping(&read(dir, "mapping.csv")?, &province)?;
     let capacity = capacity(json(dir, "capacity.json")?, names.len(), regions.len(), &province, &region)?;
     let roads = roads(json(dir, "roads.json")?, &province)?;
 
     let Mapping { merger, successor, old_wards, new_wards } = mapping;
     places.old_wards = old_wards;
     places.new_wards = new_wards;
+    let provinces = Provinces::new(
+        region_of
+            .into_iter()
+            .enumerate()
+            .map(|(i, region)| {
+                let p = ProvinceId::new(i);
+                Province { region, successor: successor.get(&p).copied().unwrap_or(p) }
+            })
+            .collect(),
+    );
     Ok(DataFolder {
         calendar: Calendar::new(fuel, merger, roads.from, roads.rules),
-        hubs: Hubs::new(capacity, merger, &successor, &region_of),
-        geo: Geo::new(region_of, &roads.edges),
+        hubs: Hubs::new(capacity, merger),
+        geo: Geo::new(provinces, &roads.edges),
         fees,
         deliveries,
         places,
     })
-}
-
-/// The entry for an id this loader made; out of range only through a loader bug.
-fn slot<K: Id + Debug, T>(table: &mut PerId<K, T>, k: K) -> Result<&mut T> {
-    table.get_mut(k).ok_or_else(|| LoadError(format!("id {k:?} out of range")))
 }
 
 fn read(dir: &Path, file: &str) -> Result<String> {
@@ -104,11 +108,8 @@ fn kg(kg: u64) -> Result<Grams> {
     kg.checked_mul(1000).map(Grams).ok_or_else(|| LoadError(format!("{kg} kg is too large")))
 }
 
-/// Region ids in the order of provinces.json, so ids do not depend on hashing.
-fn regions(
-    provinces: &[String],
-    of: HashMap<String, String>,
-) -> Result<(PerProvince<RegionId>, HashMap<String, RegionId>)> {
+/// The region of each province, in provinces.json order. Region ids follow that order too, so they do not depend on hashing.
+fn regions(provinces: &[String], of: HashMap<String, String>) -> Result<(Vec<RegionId>, HashMap<String, RegionId>)> {
     let mut ids = HashMap::new();
     let mut region_of = Vec::with_capacity(provinces.len());
     for p in provinces {
@@ -118,7 +119,7 @@ fn regions(
         let next = RegionId::new(ids.len());
         region_of.push(*ids.entry(r.clone()).or_insert(next));
     }
-    Ok((PerProvince::from_vec(region_of), ids))
+    Ok((region_of, ids))
 }
 
 #[derive(Deserialize)]
@@ -228,12 +229,16 @@ fn capacity(
     region: &impl Fn(&str) -> Result<RegionId>,
 ) -> Result<Timeline<HubRoom>> {
     let board = |b: CapacityFile| -> Result<(Date, HubRoom)> {
-        let mut room = HubRoom { motorbike: PerId::filled(provinces, None), truck: PerId::filled(regions, None) };
+        let mut room = HubRoom::new(provinces, regions);
+        let mut put = |hub: Hub, n: u64| {
+            // out of range only through a loader bug: every id here comes from the same names
+            room.set(hub, kg(n)?).ok_or_else(|| LoadError(format!("hub {hub:?} out of range")))
+        };
         for (name, n) in b.motorbike_kg_per_day {
-            *slot(&mut room.motorbike, province(&name)?)? = Some(kg(n)?);
+            put(Hub::Province(province(&name)?), n)?;
         }
         for (name, n) in b.truck_kg_per_day {
-            *slot(&mut room.truck, region(&name)?)? = Some(kg(n)?);
+            put(Hub::Region(region(&name)?), n)?;
         }
         Ok((day(&b.effective_from)?, room))
     };
@@ -243,13 +248,13 @@ fn capacity(
 
 struct Mapping {
     merger: Date,
-    successor: PerProvince<ProvinceId>, // old → new province; identity for provinces with no rows
-    old_wards: HashMap<ProvinceId, HashMap<String, HashMap<String, Merged>>>,
-    new_wards: HashMap<ProvinceId, HashMap<String, Merged>>,
+    successor: HashMap<ProvinceId, ProvinceId>, // old → new province; only provinces with rows
+    old_wards: HashMap<ProvinceId, HashMap<String, HashMap<String, Current>>>,
+    new_wards: HashMap<ProvinceId, HashMap<String, Current>>,
 }
 
 /// mapping.csv. The spec promises one merger date, one new province per old province, and one old province per new ward: the mapping is a function. Taken at its word: the first row for each key wins, nothing is checked.
-fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<Mapping> {
+fn mapping(csv: &str, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<Mapping> {
     let mut lines = csv.lines().filter(|l| !l.trim().is_empty());
     let header: Vec<&str> = lines.next().unwrap_or_default().split(',').map(str::trim).collect();
     let col = |name: &str| {
@@ -266,8 +271,8 @@ fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<Provi
 
     let mut merger = None;
     let mut successor: HashMap<ProvinceId, ProvinceId> = HashMap::new();
-    let mut new_wards: HashMap<ProvinceId, HashMap<String, Merged>> = HashMap::new();
-    let mut old_wards: HashMap<ProvinceId, HashMap<String, HashMap<String, Merged>>> = HashMap::new();
+    let mut new_wards: HashMap<ProvinceId, HashMap<String, Current>> = HashMap::new();
+    let mut old_wards: HashMap<ProvinceId, HashMap<String, HashMap<String, Current>>> = HashMap::new();
     let mut ward_count = 0;
 
     for line in lines {
@@ -282,7 +287,7 @@ fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<Provi
         successor.entry(old_p).or_insert(new_p);
         let ward = *new_wards.entry(new_p).or_default().entry(normalise(nw)).or_insert_with(|| {
             ward_count += 1;
-            Merged::new(new_p, WardId::new(ward_count - 1), old_p)
+            Current::new(old_p, WardId::new(ward_count - 1))
         });
         old_wards.entry(old_p).or_default().entry(normalise(od)).or_default().insert(normalise(ow), ward);
     }
@@ -290,11 +295,7 @@ fn mapping(csv: &str, provinces: usize, province: &impl Fn(&str) -> Result<Provi
     let Some(merger) = merger else {
         return fail("mapping.csv: no rows, so no merger date");
     };
-    let mut succ = PerProvince::from_vec((0..provinces).map(ProvinceId::new).collect());
-    for (old, new) in successor {
-        *slot(&mut succ, old)? = new;
-    }
-    Ok(Mapping { merger, successor: succ, old_wards, new_wards })
+    Ok(Mapping { merger, successor, old_wards, new_wards })
 }
 
 #[derive(Deserialize)]
