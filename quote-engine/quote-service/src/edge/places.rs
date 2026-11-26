@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::name::Scratch;
-use quote_core::edition::{Current, ProvinceId};
+use quote_core::edition::{ProvinceId, Wards2025Address};
 use quote_core::geo::Depot;
 
 /// A name of provinces.json: row `i`. The file names the depots, and the provinces of every edition are among those names, so a name is either the depot of that name or the province of that name. Which one is the caller's to say.
@@ -27,9 +27,9 @@ impl Named {
 pub struct Places {
     pub(crate) provinces: HashMap<String, Named>,
     /// depot → district → ward → `Wards2025` address (mapping rows, old side)
-    pub(crate) old_wards: HashMap<Depot, HashMap<String, HashMap<String, Current>>>,
+    pub(crate) old_wards: HashMap<Depot, HashMap<String, HashMap<String, Wards2025Address>>>,
     /// `Wards2025` province → ward → address (mapping rows, new side)
-    pub(crate) new_wards: HashMap<ProvinceId, HashMap<String, Current>>,
+    pub(crate) new_wards: HashMap<ProvinceId, HashMap<String, Wards2025Address>>,
 }
 
 impl Places {
@@ -38,12 +38,18 @@ impl Places {
     }
 
     /// An old-format address that is a row of the mapping.
-    pub fn old_address(&self, depot: Depot, district: &str, ward: &str, names: &mut Scratch) -> Option<Current> {
+    pub fn old_address(
+        &self,
+        depot: Depot,
+        district: &str,
+        ward: &str,
+        names: &mut Scratch,
+    ) -> Option<Wards2025Address> {
         self.old_wards.get(&depot)?.get(names.one(district))?.get(names.one(ward)).copied()
     }
 
     /// A new-format address that is a new address of the mapping.
-    pub fn new_address(&self, province: ProvinceId, ward: &str, names: &mut Scratch) -> Option<Current> {
+    pub fn new_address(&self, province: ProvinceId, ward: &str, names: &mut Scratch) -> Option<Wards2025Address> {
         self.new_wards.get(&province)?.get(names.one(ward)).copied()
     }
 }

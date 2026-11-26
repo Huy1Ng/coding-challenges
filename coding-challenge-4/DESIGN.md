@@ -100,9 +100,9 @@ quote-engine/              (repo root: ../quote-engine)
                    shared vocabulary: Grams, Dong, Km, Days (units), Percent, Vehicle, Rejection
     calendar.rs    substrate, time: Days::after, next, OutOfCalendar, Timeline<T> (the effective period of a board)
     geo.rs         substrate, space: Depot (the invariant place: a stable name, a road node), Geo (road km), shortest_km (Dijkstra)
-    edition.rs     containers, space (spec 2.4): ProvinceId, RegionId; Edition { Districts(..), Wards2025(..) }, each owning its data;
-                   Grouping (crate-private: province(depot), region(province)); Scheme/Legacy/Current, DistrictId, WardId
-    leg.rs         + Districts::leg(Legacy, Legacy), Wards2025::leg(Current, Current): one scheme per edition
+    edition.rs     containers, space (spec 2.4): ProvinceId, RegionId; Edition { Legacy(..), Wards2025(..) }, each owning its data;
+                   Grouping (crate-private: province(depot), region(province)); Scheme/LegacyAddress/Wards2025Address, DistrictId, WardId
+    leg.rs         + Legacy::leg(LegacyAddress, LegacyAddress), Wards2025::leg(Wards2025Address, Wards2025Address): one scheme per edition
     leg.rs         one order's two addresses reduced: Lane, Leg (lane, origin, road km)
     rules.rs       facts (spec 2.2, 2.5): Fees { Blocks, Lanes (a Service per lane), FuelRules, SurchargeRule }, Fuel, FuelBoard, RoadRules,
                    Rules { fees, fuel, roads: Timelines } → fees(), terms (Terms)
@@ -149,14 +149,14 @@ pub struct Geo {                  // geo.rs, substrate: nothing here changes wit
     km: Vec<Option<Km>>,          //   roads.json: depot × depot, Dijkstra once per depot
 }
 pub enum Edition {                // edition.rs, containers: one drawing of the map, owning its data
-    Districts(Districts),         //   63 provinces + district, from the beginning of time (board day Date::MIN)
+    Legacy(Legacy),               //   63 provinces + district, from the beginning of time (board day Date::MIN)
     Wards2025(Wards2025),         //   34 provinces + ward, from mapping.csv effective_from
 }
-pub struct Districts { region_of: Vec<RegionId> }                // regions.json; every depot is its own province
+pub struct Legacy { region_of: Vec<RegionId> }                // regions.json; every depot is its own province
 pub struct Wards2025 { province_of: Vec<ProvinceId>, region_of: Vec<RegionId> }   // mapping.csv: depot → province
 editions: Timeline<Edition>       // load::DataFolder: the editions in force over time, like fuel and capacity
 pub struct Rules {                // rules.rs, every pricing fact; the dated ones share one lookup, the latest board on or before the order date
-    fees: Fees,                   //   fees.json, not dated yet
+    fees: Fees,                   //   fees.json, not dated: a fee change is a relaunch with another file
     fuel: Timeline<FuelBoard>,    //   fuel-prices.json
     roads: Timeline<RoadRules>,   //   roads.json: one board, from effective_from (motorbike_max_km, extra_day_km)
 }
@@ -245,14 +245,14 @@ pub trait Scheme: Copy {
     fn locality(&self) -> Self::Locality;
 }
 
-pub struct Legacy { depot: Depot, district: DistrictId }     // an address of `Districts`
-pub struct Current { depot: Depot, ward: WardId }            // an address of `Wards2025`; depot: where its ward came from
+pub struct LegacyAddress { depot: Depot, district: DistrictId }     // an address of `Legacy`
+pub struct Wards2025Address { depot: Depot, ward: WardId }            // an address of `Wards2025`; depot: where its ward came from
 
 /// What pricing needs from the two addresses, whatever edition they came in.
 pub struct Leg { lane: Lane, from: Depot, km: Option<Km> }   // the hub follows `from`; km between the two depots
 
-impl Districts { pub fn leg(&self, geo: &Geo, from: Legacy, to: Legacy) -> Leg; }
-impl Wards2025 { pub fn leg(&self, geo: &Geo, from: Current, to: Current) -> Leg; }
+impl Legacy { pub fn leg(&self, geo: &Geo, from: LegacyAddress, to: LegacyAddress) -> Leg; }
+impl Wards2025 { pub fn leg(&self, geo: &Geo, from: Wards2025Address, to: Wards2025Address) -> Leg; }
 impl Leg {
     fn new<L: Scheme>(geo: &Geo, e: Edition, from: L, to: L) -> Leg;      // private: only the editions call it
     pub fn km(&self) -> Option<Km>;                                         // used only from the roads date
@@ -261,14 +261,14 @@ impl Leg {
 
 | Order date | edition | `depot` (stored) | province the lane compares | `locality` |
 | --- | --- | --- | --- | --- |
-| before merger | `Districts` | the input province | the depot itself | `DistrictId` |
+| before merger | `Legacy` | the input province | the depot itself | `DistrictId` |
 | after, old-format input | `Wards2025` | the input province | `Wards2025` province of the depot | `WardId` (mapping) |
 | after, new-format input | `Wards2025` | depot of that ward (mapping) | `Wards2025` province of the depot | `WardId` |
 
 An address stores only its depot and locality. The province is the edition's fact about the depot: all wards of an old province go to one new province, so the depot decides it. The hub asks the same fact on the pickup day, so a slipping pre-merger order and a post-merger order go through one rule.
 
 - An edition is the extension point: a new drawing is a new struct with its own `leg`, taking its own scheme.
-- Each edition's `leg` takes only its scheme, so `wards_2025.leg(geo, legacy, current)` does not compile, and neither does reading `Districts` addresses with `Wards2025` provinces. `Leg::new` is private, so there is no way around them.
+- Each edition's `leg` takes only its scheme, so `wards_2025.leg(geo, legacy_address, ward_address)` does not compile, and neither does reading `Legacy` addresses with `Wards2025` provinces. `Leg::new` is private, so there is no way around them.
 - Distance is looked up when the leg is built (one table read), so `price` needs no `Geo`. `None` is not an error until the terms say roads apply (section 5.5).
 
 ### 5.3 Why one order never mixes schemes
@@ -277,11 +277,11 @@ The *input format* can be mixed (spec 2.4: "One order may mix the two formats").
 
 | Order date | `from` input | `to` input | Result |
 | --- | --- | --- | --- |
-| before merger | old | old | `districts.leg(Legacy, Legacy)` |
+| before merger | old | old | `legacy.leg(LegacyAddress, LegacyAddress)` |
 | before merger | old or new | new | MISSING_DISTRICT (AC-06.3) |
-| on/after merger | old | old | both converted → `wards_2025.leg(Current, Current)` |
-| on/after merger | old | new | `from` converted → `wards_2025.leg(Current, Current)` |
-| on/after merger | new | new | `wards_2025.leg(Current, Current)` |
+| on/after merger | old | old | both converted → `wards_2025.leg(Wards2025Address, Wards2025Address)` |
+| on/after merger | old | new | `from` converted → `wards_2025.leg(Wards2025Address, Wards2025Address)` |
+| on/after merger | new | new | `wards_2025.leg(Wards2025Address, Wards2025Address)` |
 
 Mixing schemes would also be broken functionally:
 
@@ -461,9 +461,9 @@ The spec fixes the order of the input checks and prints only the first failure (
 | --- | --- | --- | --- |
 | serde | the line | `RawOrder<'a>` | never (input JSON is valid by spec) |
 | `dated` | `RawOrder` | `Dated`: `Terms` (core's `Rules`), the order's `Edition` (`editions.at_or_first`) | NO_PRICE_BOARD |
-| `located` (both addresses per check) | `Dated` | `Located`: province ids; before the merger the full `Legacy` addresses | UNKNOWN_PROVINCE, then MISSING_DISTRICT |
+| `located` (both addresses per check) | `Dated` | `Located`: province ids; before the merger the full `LegacyAddress`es | UNKNOWN_PROVINCE, then MISSING_DISTRICT |
 | `measured` | `Located` | `Measured`: `Parcel::WeightOnly` / `Parcel::Measured` | BAD_WEIGHT, then BAD_DIMENSIONS |
-| `resolved` (`from`, then `to`) | `Measured` | `Current` addresses in `Wards2025`, the edition's `leg`, `Shipment::new` | UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS |
+| `resolved` (`from`, then `to`) | `Measured` | `Wards2025Address`es, the edition's `leg`, `Shipment::new` | UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS |
 
 Within a step, "both addresses before the next check" and "`from` before `to`" are still code, not types. `tests/check_order.rs` shows each step's reasons and covers both.
 
@@ -497,10 +497,10 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | edge | serde → `RawOrder` | JSON shape |
 | core | `Rules::terms` → `Terms` | a fuel board exists, and so a capacity board |
 | edge | province lookup → `Named` (a provinces.json row: its depot or its province, as the caller says) | province exists |
-| edge | locate → `Legacy` address | district present before the merger |
+| edge | locate → `LegacyAddress` | district present before the merger |
 | edge | `positive_whole` → `Parcel` variant | positive whole numbers, three dims or none |
-| edge | resolve → `Current` | address is a mapping row |
-| core | `Districts::leg` / `Wards2025::leg` → `Leg` | both ends in the order's edition; lane and road ends worked out |
+| edge | resolve → `Wards2025Address` | address is a mapping row |
+| core | `Legacy::leg` / `Wards2025::leg` → `Leg` | both ends in the order's edition; lane and road ends worked out |
 | core | `Parcel::chargeable` → `ChargeableGrams` | the weight the spec charges |
 | core | `route` → `Route` | a route exists |
 | core | `price` → `Priced` | route and money are worked out |
@@ -523,7 +523,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | total disagreeing with its parts | derived: `Price::total()`; `promised` worked out once, in `book` |
 | `distance_km` null but routed by road | `Distance::{ByLane, ByRoad(Km)}` |
 | comparing a district with a ward | `L::Locality` is one type per scheme |
-| pre-merger code reading a ward | `Legacy` has no ward field |
+| pre-merger code reading a ward | `LegacyAddress` has no ward field |
 | `distance_km` set but vehicle from lane | `Route` is private to `pricing.rs`, built only by `route` |
 | address scheme and hub disagreeing about a redraw day | one lookup, `Timeline::at_or_first` |
 | motorbike on diesel | no fuel field; `Vehicle::fuel()` |
@@ -797,7 +797,7 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 | type aliases for units | `Grams`, `Dong`, `Km` newtypes | signatures check the unit (above) |
 | `RefData::load` in core | `load.rs` shell | keeps file IO out of the core |
 | `Calendar { fuel, merger, roads, road_rules }`; `Geo { provinces, km }` | `calendar` (time), `Geo` (roads between depots), `Timeline<Edition>` (one struct per edition), `Rules` (fees, fuel and roads `Timeline`s) | one layer per part: substrate, containers, facts (section 4). The merger was held twice (`Calendar`, `Hubs`) and compared twice; now once |
-| `ProvinceId` for places and provinces; `Boundaries { merger, Vec<Province { region, merge_into }> }`, `AddressForm { Old, New }` | `Depot` (place) and `ProvinceId` (container); `Districts`, `Wards2025`, `Edition` | the one-merger shape was spread over fields the compiler cannot see (a single date, a single hop, an `if`); a second redraw would compile half done. Now each edition is a type and a redraw breaks every site that must decide |
+| `ProvinceId` for places and provinces; `Boundaries { merger, Vec<Province { region, merge_into }> }`, `AddressForm { Old, New }` | `Depot` (place) and `ProvinceId` (container); `Legacy`, `Wards2025`, `Edition` | the one-merger shape was spread over fields the compiler cannot see (a single date, a single hop, an `if`); a second redraw would compile half done. Now each edition is a type and a redraw breaks every site that must decide |
 | `Reason` in core (`outcome.rs`) | `edge/reason.rs` | the core makes three of the nine; the other six are edge checks |
 
 ### Known gaps in this cut

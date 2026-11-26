@@ -15,7 +15,7 @@ use crate::edge::name::normalise;
 use crate::edge::places::{Named, Places};
 use quote_core::calendar::Timeline;
 use quote_core::dispatch::{Hub, HubRoom, Hubs};
-use quote_core::edition::{Current, Districts, Edition, ProvinceId, RegionId, WardId, Wards2025};
+use quote_core::edition::{Edition, Legacy, ProvinceId, RegionId, WardId, Wards2025, Wards2025Address};
 use quote_core::geo::{Depot, Geo};
 use quote_core::leg::Lane;
 use quote_core::rules::{
@@ -78,7 +78,7 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
         .map(|i| merge_into.get(&Depot::new(i)).copied().unwrap_or(ProvinceId::new(i))) // kept by the merger: itself
         .collect();
     let editions = vec![
-        (Date::MIN, Edition::Districts(Districts::new(region_of.clone()))), // from the beginning of time
+        (Date::MIN, Edition::Legacy(Legacy::new(region_of.clone()))), // from the beginning of time
         (merger, Edition::Wards2025(Wards2025::new(province_of, region_of))),
     ];
     let Some(editions) = Timeline::new(editions) else {
@@ -249,8 +249,8 @@ fn capacity(
 struct Mapping {
     merger: Date,
     merge_into: HashMap<Depot, ProvinceId>, // depot → its `Wards2025` province; only depots with rows
-    old_wards: HashMap<Depot, HashMap<String, HashMap<String, Current>>>,
-    new_wards: HashMap<ProvinceId, HashMap<String, Current>>,
+    old_wards: HashMap<Depot, HashMap<String, HashMap<String, Wards2025Address>>>,
+    new_wards: HashMap<ProvinceId, HashMap<String, Wards2025Address>>,
 }
 
 /** mapping.csv: the `Wards2025` edition. The spec promises one new province per old province and one old province per new ward: the mapping is a function. Taken at its word: the first row for each key wins, nothing is checked.
@@ -274,8 +274,8 @@ fn mapping(csv: &str, province: &impl Fn(&str) -> Result<Named>) -> Result<Mappi
 
     let mut merger = None;
     let mut merge_into: HashMap<Depot, ProvinceId> = HashMap::new();
-    let mut new_wards: HashMap<ProvinceId, HashMap<String, Current>> = HashMap::new();
-    let mut old_wards: HashMap<Depot, HashMap<String, HashMap<String, Current>>> = HashMap::new();
+    let mut new_wards: HashMap<ProvinceId, HashMap<String, Wards2025Address>> = HashMap::new();
+    let mut old_wards: HashMap<Depot, HashMap<String, HashMap<String, Wards2025Address>>> = HashMap::new();
     let mut ward_count = 0;
 
     for line in lines {
@@ -294,7 +294,7 @@ fn mapping(csv: &str, province: &impl Fn(&str) -> Result<Named>) -> Result<Mappi
         merge_into.entry(old_p).or_insert(new_p);
         let ward = *new_wards.entry(new_p).or_default().entry(normalise(nw)).or_insert_with(|| {
             ward_count += 1;
-            Current::new(old_p, WardId::new(ward_count - 1))
+            Wards2025Address::new(old_p, WardId::new(ward_count - 1))
         });
         old_wards.entry(old_p).or_default().entry(normalise(od)).or_default().insert(normalise(ow), ward);
     }

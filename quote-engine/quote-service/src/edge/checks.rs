@@ -4,7 +4,7 @@ Each check takes the previous check's result: `dated → located → measured �
 */
 
 use quote_core::calendar::Timeline;
-use quote_core::edition::{Current, DistrictId, Districts, Edition, Legacy, Wards2025};
+use quote_core::edition::{DistrictId, Edition, Legacy, LegacyAddress, Wards2025, Wards2025Address};
 use quote_core::geo::Geo;
 use quote_core::pricing::{Dims, Parcel, Shipment};
 use quote_core::rules::{Rules, Terms};
@@ -28,9 +28,9 @@ pub struct Located<'r> {
     ends: Ends<'r>,
 }
 
-/// The two ends, per edition. In `Districts` the addresses are complete here. In `Wards2025` the province names are known and the wards are still to be looked up.
+/// The two ends, per edition. In `Legacy` the addresses are complete here. In `Wards2025` the province names are known and the wards are still to be looked up.
 enum Ends<'r> {
-    Districts { edition: &'r Districts, from: Legacy, to: Legacy },
+    Legacy { edition: &'r Legacy, from: LegacyAddress, to: LegacyAddress },
     Wards2025 { edition: &'r Wards2025, from: Named, to: Named },
 }
 
@@ -46,7 +46,7 @@ pub fn dated<'r>(rules: &Rules, editions: &'r Timeline<Edition>, raw: &'r RawOrd
     Ok(Dated { raw, terms, edition: editions.at_or_first(raw.created_at) })
 }
 
-/// UNKNOWN_PROVINCE, then MISSING_DISTRICT (only in `Districts`, where the ward is not used).
+/// UNKNOWN_PROVINCE, then MISSING_DISTRICT (only in `Legacy`, where the ward is not used).
 pub fn located<'r>(places: &Places, names: &mut Scratch, d: Dated<'r>) -> Result<Located<'r>, Reason> {
     let Dated { raw, terms, edition } = d;
     let (Some(from), Some(to)) = (places.province(&raw.from.province, names), places.province(&raw.to.province, names))
@@ -54,12 +54,16 @@ pub fn located<'r>(places: &Places, names: &mut Scratch, d: Dated<'r>) -> Result
         return Err(Reason::UnknownProvince);
     };
     let ends = match edition {
-        Edition::Districts(edition) => {
+        Edition::Legacy(edition) => {
             let (Some(from_d), Some(to_d)) = (raw.from.district(), raw.to.district()) else {
                 return Err(Reason::MissingDistrict);
             };
             let (from_d, to_d) = districts(names, from_d, to_d);
-            Ends::Districts { edition, from: Legacy::new(from.depot(), from_d), to: Legacy::new(to.depot(), to_d) }
+            Ends::Legacy {
+                edition,
+                from: LegacyAddress::new(from.depot(), from_d),
+                to: LegacyAddress::new(to.depot(), to_d),
+            }
         }
         Edition::Wards2025(edition) => Ends::Wards2025 { edition, from, to },
     };
@@ -84,10 +88,10 @@ pub fn measured(located: Located<'_>) -> Result<Measured<'_>, Reason> {
 pub fn resolved(places: &Places, names: &mut Scratch, geo: &Geo, m: Measured<'_>) -> Result<(Terms, Shipment), Reason> {
     let Measured { located: Located { raw, terms, ends }, parcel } = m;
     let leg = match ends {
-        Ends::Districts { edition, from, to } => edition.leg(geo, from, to),
+        Ends::Legacy { edition, from, to } => edition.leg(geo, from, to),
         Ends::Wards2025 { edition, from, to } => {
-            let from = current(places, names, from, &raw.from)?;
-            let to = current(places, names, to, &raw.to)?;
+            let from = wards_2025_address(places, names, from, &raw.from)?;
+            let to = wards_2025_address(places, names, to, &raw.to)?;
             edition.leg(geo, from, to)
         }
     };
@@ -101,7 +105,12 @@ fn districts(names: &mut Scratch, from: &str, to: &str) -> (DistrictId, District
 }
 
 /// With a district: old format, the name is a depot and the address must be a mapping row. Without: new format, the name is a province and the address must be a new address of the mapping.
-fn current(places: &Places, names: &mut Scratch, name: Named, a: &RawAddress) -> Result<Current, Reason> {
+fn wards_2025_address(
+    places: &Places,
+    names: &mut Scratch,
+    name: Named,
+    a: &RawAddress,
+) -> Result<Wards2025Address, Reason> {
     match a.district() {
         Some(d) => a.ward().and_then(|w| places.old_address(name.depot(), d, w, names)).ok_or(Reason::UnknownWard),
         None => a.ward().and_then(|w| places.new_address(name.province(), w, names)).ok_or(Reason::UnknownNewAddress),

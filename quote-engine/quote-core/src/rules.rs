@@ -1,6 +1,6 @@
 /*! Facts: the fees (fees.json), fuel price boards and the distance rule (spec 2.2, 2.5). `Rules::terms` reads the dated ones on an order date.
 
-Fuel and the distance rule are each a `Timeline`, so both dated rule changes are looked up the same way: the latest board on or before the order date. The distance rule is a timeline of one board; before it there is no board, and so no rule. Fees are not dated yet.
+Fuel and the distance rule are each a `Timeline`, so both dated rule changes are looked up the same way: the latest board on or before the order date. The distance rule is a timeline of one board; before it there is no board, and so no rule. Fees are not dated: fees.json has no effective period, and a fee change is a relaunch with another file.
 */
 
 use std::num::{NonZeroU32, NonZeroU64};

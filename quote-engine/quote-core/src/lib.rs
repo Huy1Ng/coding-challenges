@@ -101,7 +101,7 @@ mod tests {
 
     use super::*;
     use dispatch::{Hub, HubRoom};
-    use edition::{DistrictId, Districts, Legacy, ProvinceId, RegionId, Wards2025};
+    use edition::{DistrictId, Legacy, LegacyAddress, ProvinceId, RegionId, Wards2025};
     use geo::{Depot, Geo};
     use pricing::Parcel;
     use rules::{Blocks, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, RoadRules, Rules, Service, SurchargeRule};
@@ -120,7 +120,7 @@ mod tests {
         let roads = Timeline::new(vec![(date!(2025 - 09 - 01), RoadRules::new(Km(100), Km(200)).unwrap())]);
         let wards = Wards2025::new(vec![ho_chi_minh; 2], vec![south; 2]); // Bình Dương joins Hồ Chí Minh
         let editions = Timeline::new(vec![
-            (Date::MIN, Edition::Districts(Districts::new(vec![south; 2]))),
+            (Date::MIN, Edition::Legacy(Legacy::new(vec![south; 2]))),
             (date!(2025 - 07 - 01), Edition::Wards2025(wards)),
         ])
         .unwrap();
@@ -155,11 +155,11 @@ mod tests {
 
         // The order, as the edge builds it from JSON.
         let terms = rules.terms(date!(2025 - 06 - 30)).unwrap();
-        let Edition::Districts(districts) = editions.at_or_first(terms.day()) else { panic!("before the merger") };
-        let from = Legacy::new(Depot::new(0), DistrictId::new(0)); // Thủ Dầu Một, Bình Dương
-        let to = Legacy::new(Depot::new(1), DistrictId::new(1)); // Quận 1, Hồ Chí Minh
+        let Edition::Legacy(legacy) = editions.at_or_first(terms.day()) else { panic!("before the merger") };
+        let from = LegacyAddress::new(Depot::new(0), DistrictId::new(0)); // Thủ Dầu Một, Bình Dương
+        let to = LegacyAddress::new(Depot::new(1), DistrictId::new(1)); // Quận 1, Hồ Chí Minh
         let parcel = Parcel::WeightOnly(NonZeroU64::new(1500).unwrap());
-        let shipment = Shipment::new(districts.leg(&geo, from, to), parcel);
+        let shipment = Shipment::new(legacy.leg(&geo, from, to), parcel);
 
         let booking = process(&mut Ledger::default(), &terms, rules.fees(), &editions, &hubs, shipment).unwrap();
         assert_eq!(booking.lane, leg::Lane::SameRegion); // two provinces, one region

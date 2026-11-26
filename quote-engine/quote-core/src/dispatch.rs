@@ -161,7 +161,7 @@ mod tests {
     use time::macros::date;
 
     use super::*;
-    use crate::edition::{Districts, Wards2025};
+    use crate::edition::{Legacy, Wards2025};
     use crate::pricing::Parcel;
     use crate::{Days, Dong};
 
@@ -169,10 +169,8 @@ mod tests {
     fn alone() -> Timeline<Edition> {
         let regions = vec![RegionId::new(0)];
         let wards = Wards2025::new(vec![ProvinceId::new(0)], regions.clone());
-        let editions = [
-            (Date::MIN, Edition::Districts(Districts::new(regions))),
-            (date!(2030 - 01 - 01), Edition::Wards2025(wards)),
-        ];
+        let editions =
+            [(Date::MIN, Edition::Legacy(Legacy::new(regions))), (date!(2030 - 01 - 01), Edition::Wards2025(wards))];
         Timeline::new(editions.into()).unwrap()
     }
 

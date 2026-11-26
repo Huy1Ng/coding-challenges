@@ -40,13 +40,13 @@ impl RegionId {
 /// One drawing of the map. Matching on it is how code says what differs between editions; the facts every edition has are its `Grouping`.
 #[derive(Debug)]
 pub enum Edition {
-    Districts(Districts),
+    Legacy(Legacy),
     Wards2025(Wards2025),
 }
 
 /// 63 provinces, addressed by province and district. Every depot is its own province.
 #[derive(Debug)]
-pub struct Districts {
+pub struct Legacy {
     region_of: Vec<RegionId>, // entry `i` is the region of `ProvinceId(i)`
 }
 
@@ -57,9 +57,9 @@ pub struct Wards2025 {
     region_of: Vec<RegionId>,     // entry `i` is the region of `ProvinceId(i)`
 }
 
-impl Districts {
+impl Legacy {
     pub fn new(region_of: Vec<RegionId>) -> Self {
-        Districts { region_of }
+        Legacy { region_of }
     }
 }
 
@@ -77,7 +77,7 @@ pub(crate) trait Grouping {
     fn region(&self, p: ProvinceId) -> Option<RegionId>;
 }
 
-impl Grouping for Districts {
+impl Grouping for Legacy {
     fn province(&self, d: Depot) -> ProvinceId {
         ProvinceId::new(d.index())
     }
@@ -98,13 +98,13 @@ impl Grouping for Wards2025 {
 impl Grouping for Edition {
     fn province(&self, d: Depot) -> ProvinceId {
         match self {
-            Edition::Districts(e) => e.province(d),
+            Edition::Legacy(e) => e.province(d),
             Edition::Wards2025(e) => e.province(d),
         }
     }
     fn region(&self, p: ProvinceId) -> Option<RegionId> {
         match self {
-            Edition::Districts(e) => e.region(p),
+            Edition::Legacy(e) => e.region(p),
             Edition::Wards2025(e) => e.region(p),
         }
     }
@@ -114,7 +114,7 @@ impl Grouping for Edition {
 
 /// Both schemes store the depot an address is in: where road distance starts and ends, and the origin its hub follows. Its province is the edition's to say, not the address's.
 pub trait Scheme: Copy + Debug {
-    /// What LOCAL compares: a district in `Districts`, a ward in `Wards2025`.
+    /// What LOCAL compares: a district in `Legacy`, a ward in `Wards2025`.
     type Locality: Eq + Copy;
     fn depot(&self) -> Depot;
     fn locality(&self) -> Self::Locality;
@@ -140,33 +140,33 @@ impl WardId {
     }
 }
 
-/// An address of `Districts`: depot and district. No ward field, so code for this edition cannot read one.
+/// An address of `Legacy`: depot and district. No ward field, so code for this edition cannot read one.
 #[derive(Clone, Copy, Debug)]
-pub struct Legacy {
+pub struct LegacyAddress {
     depot: Depot,
     district: DistrictId,
 }
 
 /// An address of `Wards2025`: a ward, and the depot its wards came from (spec 2.5). Both input formats resolve to it, so a mixed order prices like an unmixed one.
 #[derive(Clone, Copy, Debug)]
-pub struct Current {
+pub struct Wards2025Address {
     depot: Depot,
     ward: WardId,
 }
 
-impl Legacy {
+impl LegacyAddress {
     pub fn new(depot: Depot, district: DistrictId) -> Self {
-        Legacy { depot, district }
+        LegacyAddress { depot, district }
     }
 }
 
-impl Current {
+impl Wards2025Address {
     pub fn new(depot: Depot, ward: WardId) -> Self {
-        Current { depot, ward }
+        Wards2025Address { depot, ward }
     }
 }
 
-impl Scheme for Legacy {
+impl Scheme for LegacyAddress {
     type Locality = DistrictId;
     fn depot(&self) -> Depot {
         self.depot
@@ -176,7 +176,7 @@ impl Scheme for Legacy {
     }
 }
 
-impl Scheme for Current {
+impl Scheme for Wards2025Address {
     type Locality = WardId;
     fn depot(&self) -> Depot {
         self.depot
@@ -193,10 +193,10 @@ mod tests {
     #[test]
     fn an_edition_says_which_province_a_depot_is_in() {
         let regions = vec![RegionId::new(0); 2];
-        let districts = Edition::Districts(Districts::new(regions.clone()));
+        let legacy = Edition::Legacy(Legacy::new(regions.clone()));
         let wards = Edition::Wards2025(Wards2025::new(vec![ProvinceId::new(1); 2], regions));
         let bd = Depot::new(0);
-        assert_eq!(districts.province(bd), ProvinceId::new(0));
+        assert_eq!(legacy.province(bd), ProvinceId::new(0));
         assert_eq!(wards.province(bd), ProvinceId::new(1)); // Bình Dương joins Hồ Chí Minh
         assert_eq!(wards.region(ProvinceId::new(1)), Some(RegionId::new(0)));
     }
