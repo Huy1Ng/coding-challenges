@@ -1,8 +1,8 @@
 /*! Containers, space: one edition per drawing of the map (spec 2.4). An edition groups depots into provinces and regions, and says what its addresses are made of.
 
-Substrate (`geo`: depots and roads; `calendar`: days) never changes. An edition wraps it and makes new facts on it: the province and region of every depot. Lanes, hubs and fees refer only to those facts. Editions follow each other in a `Timeline<Edition>`, like any dated fact: the order date reads one for the addresses and the price, the pickup day one for the hub. So an order dated before a redraw that slips past it is priced by the old edition and picked up by the new (spec 2.4 rule 6).
+Substrate (`geo`: depots and roads; `calendar`: days) never changes. An edition wraps it and makes new facts on it: the province and region of every depot. Lanes, hubs and fees refer only to those facts. Editions follow each other in a `Schedule<Edition>`, like any dated fact: the order date reads one for the addresses and the price, the pickup day one for the hub. So an order dated before a redraw that slips past it is priced by the old edition and picked up by the new (spec 2.4 rule 6).
 
-Every edition is named in code. A redraw is a new struct and a new `Edition` variant: the compiler then flags every `match` on `Edition`. The loader must also put it on the timeline; that is the one step it cannot check.
+Every edition is named in code. A redraw is a new struct and a new `Edition` variant: the compiler then flags every `match` on `Edition`. The loader must also put it on the schedule; that is the one step it cannot check.
 */
 
 use std::fmt::Debug;

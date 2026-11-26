@@ -3,11 +3,11 @@
 Each check takes the previous check's result: `dated → located → measured → resolved`. The states have private fields, so only the check before can make one, and the code that chains them (`build::shipment`) cannot skip or reorder a check. Inside a check, "both addresses before the next check" and "`from` before `to`" are still code.
 */
 
-use quote_core::calendar::Timeline;
+use quote_core::calendar::Schedule;
 use quote_core::edition::{DistrictId, Edition, Legacy, LegacyAddress, Wards2025, Wards2025Address};
 use quote_core::geo::Geo;
 use quote_core::pricing::{Dims, Parcel, Shipment};
-use quote_core::rules::{Rules, Terms};
+use quote_core::rules::{Rulebook, Terms};
 
 use super::name::Scratch;
 use super::places::{Named, Places};
@@ -41,9 +41,13 @@ pub struct Measured<'r> {
 }
 
 /// NO_PRICE_BOARD.
-pub fn dated<'r>(rules: &Rules, editions: &'r Timeline<Edition>, raw: &'r RawOrder<'r>) -> Result<Dated<'r>, Reason> {
-    let terms = rules.terms(raw.created_at)?;
-    Ok(Dated { raw, terms, edition: editions.at_or_first(raw.created_at) })
+pub fn dated<'r>(
+    rulebook: &Rulebook,
+    editions: &'r Schedule<Edition>,
+    raw: &'r RawOrder<'r>,
+) -> Result<Dated<'r>, Reason> {
+    let terms = rulebook.terms(raw.created_at)?;
+    Ok(Dated { raw, terms, edition: editions.in_force_or_first(raw.created_at) })
 }
 
 /// UNKNOWN_PROVINCE, then MISSING_DISTRICT (only in `Legacy`, where the ward is not used).

@@ -95,11 +95,11 @@ struct Route {
 
 /// By lane before the roads date: the lane's vehicle, no extra days. From it, by road distance between the two depots (NO_ROUTE if none).
 fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection> {
-    let Some(rules) = terms.by_road() else {
+    let Some(rule) = terms.by_road() else {
         return Ok(Route { distance: Distance::ByLane, vehicle: by_lane, extra_days: Days(0) });
     };
     let km = leg.km().ok_or(Rejection::NoRoute)?;
-    Ok(Route { distance: Distance::ByRoad(km), vehicle: rules.vehicle(km), extra_days: rules.extra_days(km) })
+    Ok(Route { distance: Distance::ByRoad(km), vehicle: rule.vehicle(km), extra_days: rule.extra_days(km) })
 }
 
 // ---- The steps

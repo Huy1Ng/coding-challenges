@@ -5,21 +5,21 @@ use super::name::Scratch;
 use super::places::Places;
 use super::raw::RawOrder;
 use super::reason::Reason;
-use quote_core::calendar::Timeline;
+use quote_core::calendar::Schedule;
 use quote_core::edition::Edition;
 use quote_core::geo::Geo;
 use quote_core::pricing::Shipment;
-use quote_core::rules::{Rules, Terms};
+use quote_core::rules::{Rulebook, Terms};
 
 pub fn shipment(
-    rules: &Rules,
-    editions: &Timeline<Edition>,
+    rulebook: &Rulebook,
+    editions: &Schedule<Edition>,
     places: &Places,
     names: &mut Scratch,
     geo: &Geo,
     raw: &RawOrder,
 ) -> Result<(Terms, Shipment), Reason> {
-    let dated = dated(rules, editions, raw)?;
+    let dated = dated(rulebook, editions, raw)?;
     let located = located(places, names, dated)?;
     let measured = measured(located)?;
     resolved(places, names, geo, measured)

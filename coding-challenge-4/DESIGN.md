@@ -87,7 +87,7 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
                                        stdout, events.jsonl (optional)
 ```
 
-All nine rejections come from pure code. The core keeps the reasons that are **business rules** (NO_PRICE_BOARD, NO_ROUTE, TOO_HEAVY). The edge owns the reasons about **bad input**. The order of checks is orchestration: the edge calls `Rules::terms` first, then runs its own checks, then hands `Terms` and a `Shipment` to `core::process`, which prices, quotes and books. `book` is the only stateful step, and it rejects nothing.
+All nine rejections come from pure code. The core keeps the reasons that are **business rules** (NO_PRICE_BOARD, NO_ROUTE, TOO_HEAVY). The edge owns the reasons about **bad input**. The order of checks is orchestration: the edge calls `Rulebook::terms` first, then runs its own checks, then hands `Terms` and a `Shipment` to `core::process`, which prices, quotes and books. `book` is the only stateful step, and it rejects nothing.
 
 Crate layout: a Cargo workspace of three crates, dependencies in one direction, `quote-cli` → `quote-service` → `quote-core`. The core is its own crate so that "no IO" is enforced by its `Cargo.toml` (its only dependencies are `time` and `nonempty`, both pure) and `pub` means public: the service sees only the steps (`price`, `quote`, `book`, `process`) and the types and constructors it needs. Lints, the release profile and dependency versions live once in the workspace `Cargo.toml`; `clippy.toml` and `rustfmt.toml` at the workspace root apply to all three.
 
@@ -98,17 +98,17 @@ quote-engine/              (repo root: ../quote-engine)
   quote-core/      the domain. Ids, units and days only; no names, no IO
     src/lib.rs     the entry point: re-exports the stages, chains them in process, NotBooked;
                    shared vocabulary: Grams, Dong, Km, Days (units), Percent, Vehicle, Rejection
-    calendar.rs    substrate, time: Days::after, next, OutOfCalendar, Timeline<T> (the effective period of a board)
+    calendar.rs    substrate, time: Days::after, next, OutOfCalendar, Schedule<T> (the effective period of a board)
     geo.rs         substrate, space: Depot (the invariant place: a stable name, a road node), Geo (road km), shortest_km (Dijkstra)
     edition.rs     containers, space (spec 2.4): ProvinceId, RegionId; Edition { Legacy(..), Wards2025(..) }, each owning its data;
                    Grouping (crate-private: province(depot), region(province)); Scheme/LegacyAddress/Wards2025Address, DistrictId, WardId
     leg.rs         + Legacy::leg(LegacyAddress, LegacyAddress), Wards2025::leg(Wards2025Address, Wards2025Address): one scheme per edition
     leg.rs         one order's two addresses reduced: Lane, Leg (lane, origin, road km)
-    rules.rs       facts (spec 2.2, 2.5): Fees { Blocks, Lanes (a Service per lane), FuelRules, SurchargeRule }, Fuel, FuelBoard, RoadRules,
-                   Rules { fees, fuel, roads: Timelines } → fees(), terms (Terms)
+    rules.rs       facts (spec 2.2, 2.5): Fees { Blocks, Lanes (a Service per lane), FuelRules, SurchargeRule }, Fuel, FuelBoard, DistanceRule,
+                   Rulebook { fees, fuel, roads: Schedules } → fees(), terms (Terms)
     pricing.rs     spec 2.2: Parcel + ChargeableGrams, Shipment, Route + route (private),
                    Distance, base_fee, surcharge, Price + RoundedTotal, Priced; stage price()
-    dispatch.rs    spec 2.3: HubRoom, Hubs (capacity boards; which province or region a hub stands for is read from the edition), Ledger, Quote(Priced), Booking;
+    dispatch.rs    spec 2.3: CapacityBoard, Hubs (capacity boards; which province or region a hub stands for is read from the edition), Ledger, Quote(Priced), Booking;
                    stages quote() (TOO_HEAVY) and book()
   quote-service/   everything around the core (rusqlite, serde, tempfile)
     src/lib.rs     Engine { data, ledger, store }: dedupe → evaluate → plan → book → record (spec 2.8)
@@ -136,7 +136,7 @@ The data comes in three layers, each built on the ones before:
 | Layer | Space | Time |
 | --- | --- | --- |
 | substrate: never changes | places and roads (`Geo`) | days (`calendar`: `Date`, `Days`) |
-| containers: group the substrate | editions: province and region of every depot, district or ward (`Edition`, `Scheme`) | effective periods: `Timeline<T>`, a board from its day until the next |
+| containers: group the substrate | editions: province and region of every depot, district or ward (`Edition`, `Scheme`) | effective periods: `Schedule<T>`, a board from its day until the next |
 | facts: live inside the containers | a service per lane (fees, vehicle, transit), hub room per province or region | fuel boards, the distance rule, capacity boards, each for a period |
 
 `Terms` is the facts resolved on one order date. A lane is a relation between two addresses in one edition, which is why fees per lane sit on top of the editions.
@@ -154,11 +154,13 @@ pub enum Edition {                // edition.rs, containers: one drawing of the 
 }
 pub struct Legacy { region_of: Vec<RegionId> }                // regions.json; every depot is its own province
 pub struct Wards2025 { province_of: Vec<ProvinceId>, region_of: Vec<RegionId> }   // mapping.csv: depot → province
-editions: Timeline<Edition>       // load::DataFolder: the editions in force over time, like fuel and capacity
-pub struct Rules {                // rules.rs, every pricing fact; the dated ones share one lookup, the latest board on or before the order date
-    fees: Fees,                   //   fees.json, not dated: a fee change is a relaunch with another file
-    fuel: Timeline<FuelBoard>,    //   fuel-prices.json
-    roads: Timeline<RoadRules>,   //   roads.json: one board, from effective_from (motorbike_max_km, extra_day_km)
+editions: Schedule<Edition>       // load::DataFolder: the editions in force over time, like fuel and capacity
+pub struct Effective<T> { pub from: Date, pub value: T }   // calendar.rs: a value in force from `from` until the next
+pub struct Schedule<T>(NonEmpty<Effective<T>>);           // calendar.rs: one entry per change, sorted; in_force(day), in_force_or_first(day), starts()
+pub struct Rulebook {             // rules.rs, every pricing fact; the dated ones share one lookup, the latest in force on the order date
+    fees: Fees,                     //   fees.json, not dated: a fee change is a relaunch with another file
+    fuel: Schedule<FuelBoard>,      //   fuel-prices.json
+    roads: Schedule<DistanceRule>,  //   roads.json: one entry, from effective_from (motorbike_max_km, extra_day_km)
 }
 pub struct Fees { pub blocks: Blocks, pub lanes: Lanes, pub fuel: FuelRules, pub surcharge: SurchargeRule }
 pub struct Lanes { pub local: Service, pub same_province: Service, pub same_region: Service, pub cross_region: Service }   // get(Lane), exhaustive
@@ -170,32 +172,32 @@ pub struct Service {              // one row of fees.json `lanes`, as the file h
 pub struct FuelRules { pub motorbike: FuelRule, pub truck: FuelRule }   // get(Vehicle), exhaustive
 pub struct FuelRule { pub fuel: Fuel, pub reference: Dong }   // what it burns; the price the surcharge starts above
 pub struct Hubs {                 // dispatch.rs
-    boards: Timeline<HubRoom>,    //   capacity.json
-    settled: Date,                //   room only: which province or region a hub stands for is read from the edition
+    boards: Schedule<CapacityBoard>,  //   capacity.json
+    settled: Date,                    //   room only: which province or region a hub stands for is read from the edition
 }
-pub struct HubRoom { motorbike: Vec<Option<Grams>>, truck: Vec<Option<Grams>> }   // one capacity board; set/get by Hub only
+pub struct CapacityBoard { motorbike: Vec<Option<Grams>>, truck: Vec<Option<Grams>> }   // one capacity board; set/get by Hub only
 ```
 
 | Composer | Takes |
 | --- | --- |
-| `rules.terms(day)` | `Rules` |
-| `editions.at_or_first(day)` → `&Edition` | `Timeline<Edition>` |
+| `rulebook.terms(day)` | `Rulebook` |
+| `editions.in_force_or_first(day)` → `&Edition` | `Schedule<Edition>` |
 | `districts.leg(&geo, from, to)`, `wards_2025.leg(&geo, from, to)` | `Geo` (km), the order's edition (lane) |
-| `core::price(&terms, rules.fees(), shipment)` | `Fees` |
-| `core::quote(&hubs, &editions, priced)` | `Hubs`, `Timeline<Edition>` |
-| `core::book(&mut ledger, &hubs, &editions, quote)` | `Hubs`, `Timeline<Edition>` |
+| `core::price(&terms, rulebook.fees(), shipment)` | `Fees` |
+| `core::quote(&hubs, &editions, priced)` | `Hubs`, `Schedule<Edition>` |
+| `core::book(&mut ledger, &hubs, &editions, quote)` | `Hubs`, `Schedule<Edition>` |
 
 Two data files split by use:
 - `mapping.csv`: the date and each depot's province become `Wards2025`; ward names go to the `Places`. A second `effective_from` stops the load: it would be a new edition, and editions are named in code.
-- `roads.json`: the date and rules go to `Rules` as a one-board `Timeline`, the roads to `Geo`.
+- `roads.json`: the date and the distance rule go to `Rulebook` as a one-entry `Schedule`, the roads to `Geo`.
 
-The distance rule, the fuel boards, the capacity boards and the editions are all a `Timeline`, so the merger and roads dates are looked up the same way, as spec 3.2 asks. The first edition has no date in the data; it sits on `Date::MIN`, and `at_or_first` makes the first board cover every earlier day anyway. `Timeline` wraps a `nonempty::NonEmpty`, so it is never empty by its type and `at_or_first` returns `&T`, not `Option<&T>`. A plain sorted `Vec` would make every caller handle a `None` that cannot happen; a hand-rolled first-plus-rest pair did the same job in more code. The crate is pure (no IO), so the core's no-IO rule still holds by its `Cargo.toml`.
+The distance rule, the fuel boards, the capacity boards and the editions are all a `Schedule`, so the merger and roads dates are looked up the same way, as spec 3.2 asks. The first edition has no date in the data; it sits on `Date::MIN`, and `in_force_or_first` makes the first board cover every earlier day anyway. `Schedule` wraps a `nonempty::NonEmpty`, so it is never empty by its type and `in_force_or_first` returns `&T`, not `Option<&T>`. A plain sorted `Vec` would make every caller handle a `None` that cannot happen; a hand-rolled first-plus-rest pair did the same job in more code. The crate is pure (no IO), so the core's no-IO rule still holds by its `Cargo.toml`.
 
-**An edition is read against two days.** The order date picks the edition, and with it the address scheme, the lane and the price. The pickup day picks the edition the hub is read in. So an order dated before a redraw that slips past it is priced by the old edition and picked up by the new (spec 2.4 rule 6). Both readings go through the one `Timeline` lookup, so they cannot disagree about which day an edition starts.
+**An edition is read against two days.** The order date picks the edition, and with it the address scheme, the lane and the price. The pickup day picks the edition the hub is read in. So an order dated before a redraw that slips past it is priced by the old edition and picked up by the new (spec 2.4 rule 6). Both readings go through the one `Schedule` lookup, so they cannot disagree about which day an edition starts.
 
-**Editions are named in code [decided].** A redraw is a code change, and the compiler walks it: a new struct and a new `Edition` variant break every `match` on `Edition` (the `Grouping` impl, the edge's `located` and `resolved`). Code that only reads facts (the lane, `hub_on`, `settled`) asks the edition and needs no edit. The one step it cannot check is the loader putting the new edition on the timeline. The rejected alternative, editions as open data (one generic `Edition` struct), would let a same-shape redraw need no code, but a new shape would get no help from the compiler, and each address grammar is spec text, so code anyway.
+**Editions are named in code [decided].** A redraw is a code change, and the compiler walks it: a new struct and a new `Edition` variant break every `match` on `Edition` (the `Grouping` impl, the edge's `located` and `resolved`). Code that only reads facts (the lane, `hub_on`, `settled`) asks the edition and needs no edit. The one step it cannot check is the loader putting the new edition on the schedule. The rejected alternative, editions as open data (one generic `Edition` struct), would let a same-shape redraw need no code, but a new shape would get no help from the compiler, and each address grammar is spec text, so code anyway.
 
-**Two concepts, not three.** An earlier cut held the editions in a `Boundaries` struct (one field per edition, so the loader had to build each) and handed out an `Edition<'b>` enum of references, with a hand-written `on(day)`. That declared every edition twice and left `on` and the redraw days unchecked. The owned enum on a `Timeline` declares each once and derives both from the data.
+**Two concepts, not three.** An earlier cut held the editions in a `Boundaries` struct (one field per edition, so the loader had to build each) and handed out an `Edition<'b>` enum of references, with a hand-written `on(day)`. That declared every edition twice and left `on` and the redraw days unchecked. The owned enum on a `Schedule` declares each once and derives both from the data.
 
 The edge keeps its own tables (`Places`: name → id, mapping indexes). The core never needs names.
 
@@ -206,7 +208,7 @@ The spec lists promises the data keeps (README 2.1). They are taken at their wor
 | Promise | How it is built in | If the data broke it |
 | --- | --- | --- |
 | a hub never gets smaller on a later day | `dispatch::quote` bounds TOO_HEAVY by the room on the order day **and** the room the hub settles at (`ceiling`). From the last change on, room is constant, so `book` always finds an empty day | a parcel that fits only before a drop is TOO_HEAVY; never a hang |
-| first capacity board no later than the first fuel board | capacity uses `Timeline::at_or_first`: the first board also covers earlier days | days before the first board use the first board |
+| first capacity board no later than the first fuel board | capacity uses `Schedule::in_force_or_first`: the first board also covers earlier days | days before the first board use the first board |
 | one new province per old province; one old province per new ward | `mapping.csv` is read as a function: the first row for each key wins | the first row's answer |
 | one merger date | not a promise taken on trust: a second `effective_from` is a second edition, which needs code | load stops (`LoadError`) |
 | no two roads join the same pair | nothing depends on it: the shortest path takes the shorter road | none |
@@ -220,17 +222,17 @@ The merger is one event in the data: a date and a mapping file, the start of the
 ### 5.1 What applies on a day: `Terms`
 
 ```rust
-impl Rules {
+impl Rulebook {
     pub fn terms(&self, day: Date) -> Result<Terms, Rejection>;   // NO_PRICE_BOARD
 }
-impl<T> Timeline<T> {
-    pub fn at_or_first(&self, day: Date) -> &T;                    // editions: the latest that has started
+impl<T> Schedule<T> {
+    pub fn in_force_or_first(&self, day: Date) -> &T;                    // editions: the latest that has started
 }
 
 pub struct Terms {               // private fields: only `terms` builds one
     day:     Date,
     fuel:    FuelBoard,          // board for `day`, copied (two u64)
-    by_road: Option<RoadRules>,  // roads.at(day): Some from the roads date, copied
+    by_road: Option<DistanceRule>,  // roads.in_force(day): Some from the roads date, copied
 }
 ```
 
@@ -289,7 +291,7 @@ Mixing schemes would also be broken functionally:
 - Locality: `District("1")` compared with `Ward("sài gòn")` has no answer.
 - Conversion only works one way. Old → new is total for mapped addresses. New → old is lossy (Tân Hưng ← Tân Phong + Tân Quy), and the spec promises only one old *province* per new ward, not one district.
 
-**Trade-off, accepted.** An earlier design tied the date to the scheme in the type (`Era<L>`, `Shipment<L>`, `AnyShipment`), so a scheme that did not match the date could not compile. That made the merger a permanent concept of every core type. Now the edge reads `editions.at_or_first(day)` once, in `dated`, and carries that edition to `resolved`, which builds the leg through it; downstream of `Leg` nothing knows about editions. Picking the edition from the date is still code, covered by the worked examples and AC-07.
+**Trade-off, accepted.** An earlier design tied the date to the scheme in the type (`Era<L>`, `Shipment<L>`, `AnyShipment`), so a scheme that did not match the date could not compile. That made the merger a permanent concept of every core type. Now the edge reads `editions.in_force_or_first(day)` once, in `dated`, and carries that edition to `resolved`, which builds the leg through it; downstream of `Leg` nothing knows about editions. Picking the edition from the date is still code, covered by the worked examples and AC-07.
 
 ### 5.4 Parcel and shipment
 
@@ -326,7 +328,7 @@ An earlier cut kept `Routing(Mode)` with `vehicle()`, `extra_days()` and `distan
 
 ### 5.6 Lifetimes
 
-Core types have **no lifetime parameters**. Everything they hold is owned and small (`Copy` ids, numbers, `FuelBoard`, `RoadRules`). The distance matrix, editions and fee tables are passed as `&Geo` / `&Timeline<Edition>` / `&Fees` / `&Hubs` arguments, not stored in values.
+Core types have **no lifetime parameters**. Everything they hold is owned and small (`Copy` ids, numbers, `FuelBoard`, `DistanceRule`). The distance matrix, editions and fee tables are passed as `&Geo` / `&Schedule<Edition>` / `&Fees` / `&Hubs` arguments, not stored in values.
 
 Only the edge borrows: `RawOrder<'a>` points into the current input line, so strings are not copied. It lives for one loop iteration and is gone before the core runs, because the core receives ids, not strings.
 
@@ -342,11 +344,11 @@ Only the edge borrows: `RawOrder<'a>` points into the current input line, so str
 
 ```rust
 pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, Rejection>;
-pub fn quote(hubs: &Hubs, editions: &Timeline<Edition>, priced: Priced) -> Result<Quote, Rejection>;
-pub fn book(ledger: &mut Ledger, hubs: &Hubs, editions: &Timeline<Edition>, quote: Quote) -> Result<Booking, OutOfCalendar>;
+pub fn quote(hubs: &Hubs, editions: &Schedule<Edition>, priced: Priced) -> Result<Quote, Rejection>;
+pub fn book(ledger: &mut Ledger, hubs: &Hubs, editions: &Schedule<Edition>, quote: Quote) -> Result<Booking, OutOfCalendar>;
 
 /// The whole flow for one order, in one process.
-pub fn process(ledger: &mut Ledger, terms: &Terms, fees: &Fees, editions: &Timeline<Edition>, hubs: &Hubs, s: Shipment)
+pub fn process(ledger: &mut Ledger, terms: &Terms, fees: &Fees, editions: &Schedule<Edition>, hubs: &Hubs, s: Shipment)
     -> Result<Booking, NotBooked> {
     let priced = price(terms, fees, s)?;
     let quote = quote(hubs, editions, priced)?;
@@ -387,12 +389,12 @@ pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, Rejectio
 }
 
 // dispatch.rs: vocabulary and the stages `Priced → Quote` and `Quote → Booking`
-pub fn quote(hubs: &Hubs, editions: &Timeline<Edition>, priced: Priced) -> Result<Quote, Rejection>;  // TOO_HEAVY: hub room on the order day, and once settled
+pub fn quote(hubs: &Hubs, editions: &Schedule<Edition>, priced: Priced) -> Result<Quote, Rejection>;  // TOO_HEAVY: hub room on the order day, and once settled
 pub struct Quote(Priced);              // opaque: private field, no methods, not Clone; only quote() makes one
 /// Finds room for sure: the quote fits the room its hub settles at, and from then on every day has that room.
 /// Works out pickup and promised before taking capacity, so `OutOfCalendar` leaves the ledger as it was.
 /// Takes the quote apart, every field, and moves what the answer needs into the Booking.
-pub fn book(ledger: &mut Ledger, hubs: &Hubs, editions: &Timeline<Edition>, quote: Quote) -> Result<Booking, OutOfCalendar>;
+pub fn book(ledger: &mut Ledger, hubs: &Hubs, editions: &Schedule<Edition>, quote: Quote) -> Result<Booking, OutOfCalendar>;
 
 // lib.rs: the entry point
 pub use pricing::price;
@@ -416,7 +418,7 @@ The run layer chains the steps in spec order:
 
 ```rust
 let (terms, shipment) = build::shipment(rules, editions, places, names, geo, &raw)?;  // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
-match core::process(&mut ledger, &terms, rules.fees(), editions, hubs, shipment) {
+match core::process(&mut ledger, &terms, rulebook.fees(), editions, hubs, shipment) {
     Ok(booking) => Ok(booking),
     Err(NotBooked::Rejected(r)) => Err(Reason::from(r)),                    // NO_ROUTE, TOO_HEAVY: an output line
     Err(NotBooked::OutOfCalendar) => return Err(io::Error::other(OutOfCalendar)),  // the run stops
@@ -460,7 +462,7 @@ The spec fixes the order of the input checks and prints only the first failure (
 | Step | Takes | Builds | Fails with |
 | --- | --- | --- | --- |
 | serde | the line | `RawOrder<'a>` | never (input JSON is valid by spec) |
-| `dated` | `RawOrder` | `Dated`: `Terms` (core's `Rules`), the order's `Edition` (`editions.at_or_first`) | NO_PRICE_BOARD |
+| `dated` | `RawOrder` | `Dated`: `Terms` (core's `Rulebook`), the order's `Edition` (`editions.in_force_or_first`) | NO_PRICE_BOARD |
 | `located` (both addresses per check) | `Dated` | `Located`: province ids; before the merger the full `LegacyAddress`es | UNKNOWN_PROVINCE, then MISSING_DISTRICT |
 | `measured` | `Located` | `Measured`: `Parcel::WeightOnly` / `Parcel::Measured` | BAD_WEIGHT, then BAD_DIMENSIONS |
 | `resolved` (`from`, then `to`) | `Measured` | `Wards2025Address`es, the edition's `leg`, `Shipment::new` | UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS |
@@ -495,7 +497,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | --- | --- | --- |
 | startup | `load::load` | every file parses into typed parts; the spec's data promises are built in, not checked (section 4) |
 | edge | serde → `RawOrder` | JSON shape |
-| core | `Rules::terms` → `Terms` | a fuel board exists, and so a capacity board |
+| core | `Rulebook::terms` → `Terms` | a fuel board exists, and so a capacity board |
 | edge | province lookup → `Named` (a provinces.json row: its depot or its province, as the caller says) | province exists |
 | edge | locate → `LegacyAddress` | district present before the merger |
 | edge | `positive_whole` → `Parcel` variant | positive whole numbers, three dims or none |
@@ -515,7 +517,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | zero, negative or fractional weight | `Parcel` holds a `NonZeroU64` |
 | `from` and `to` in different schemes | each edition's `leg` takes one scheme for both |
 | addresses read with another edition's provinces | each edition's `leg` takes only its own scheme; `Leg::new` is private |
-| a scheme that does not match the date | the edge picks the edition from `editions.at_or_first(day)` (section 5.3) |
+| a scheme that does not match the date | the edge picks the edition from `editions.in_force_or_first(day)` (section 5.3) |
 | a redraw half handled | editions named in code: every `match` on `Edition` breaks (section 4) |
 | a depot passed where a province is meant | `Depot` and `ProvinceId` are distinct types; the edge's `Named` says which |
 | a `Dong` passed as `Grams` | unit newtypes `Grams`, `Dong`, `Km` |
@@ -525,7 +527,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | comparing a district with a ward | `L::Locality` is one type per scheme |
 | pre-merger code reading a ward | `LegacyAddress` has no ward field |
 | `distance_km` set but vehicle from lane | `Route` is private to `pricing.rs`, built only by `route` |
-| address scheme and hub disagreeing about a redraw day | one lookup, `Timeline::at_or_first` |
+| address scheme and hub disagreeing about a redraw day | one lookup, `Schedule::in_force_or_first` |
 | motorbike on diesel | no fuel field; `Vehicle::fuel()` |
 | unrounded total printed | `RoundedTotal` only from `Price::total` |
 | booking a parcel that never fits | `book` takes `Quote`, only from `quote`, which rejects TOO_HEAVY |
@@ -545,7 +547,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 ## 9. Ledger
 
 ```
-e           = editions.at_or_first(day)
+e           = editions.in_force_or_first(day)
 hub_on(day) = motorbike ? e.province(origin)                   // the province the origin depot is in on that day
             : e.region(e.province(origin))
 TOO_HEAVY   if g > capacity(hub_on(order day), order day)      checked in quote(), pure
@@ -709,7 +711,7 @@ Each step ends with green tests.
 
 | Step | Build | Verified by |
 | --- | --- | --- |
-| 1 | dates, `Timeline`, data parts from data files (exact-string interning) | unit tests |
+| 1 | dates, `Schedule`, data parts from data files (exact-string interning) | unit tests |
 | 2 | pricing functions | spec 2.2 tables, worked-example numbers |
 | 3 | `lane`, Dijkstra, `DistanceMatrix`, `Route` | 110 km route, NO_ROUTE |
 | 4 | `Ledger` (naive scan, infallible `book`) and `hub_on` | 60 kg hub; Bình Dương → Hồ Chí Minh slip (0016/0017) |
@@ -774,7 +776,7 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 - **Out of calendar [decided].** `Date` ends at year 9999, so stepping a day (`calendar::next`) and adding a span (`Days::after`) are checked and return `Result<Date, OutOfCalendar>`. An earlier `Day(i64)` wrapper saturated instead, so the core could not fail and the error appeared only when printing; it was dropped as a hand-rolled type that hid where things actually go wrong. `OutOfCalendar` is not a rejection (the spec has no such reason, and no real order gets there): `book` returns it (checking pickup and promised before it takes capacity), the service turns it into an `io::Error`, and the run stops with "date past the end of the calendar". `Option` is right at the source (`checked_add`, one way to fail); `Result` is right where it becomes an error the caller must see.
 - No reference-data bundle in the core (section 4). Files follow the data layers and the spec's sections: `calendar.rs` (time), `geo.rs` (space), `edition.rs` (containers, one per drawing of the map), `rules.rs` (dated facts), `leg.rs`, `pricing.rs`, `dispatch.rs`.
 - **Modules own stages, `lib.rs` chains them [decided].** Each module holds a stage's vocabulary and its stage function: `pricing::price` (`Shipment → Priced`), `dispatch::quote` (`Priced → Quote`), `dispatch::book` (`Quote → Booking`), all free functions of the same shape, `stage(inputs, previous) -> Result<Next, Err>`. `lib.rs` re-exports them and chains them in `process`. An earlier cut put `price` in `lib.rs`; it moved back so each stage sits with the private fields it builds and unpacks, and can be tested alone.
-- Core modules form a chain, no cycles, each layer on the ones before: `lib.rs` (the story and shared vocabulary) ← `calendar`, `geo` (substrate) ← `edition` (containers) ← `leg`, `rules` ← `pricing` ← `dispatch`. Dated facts (`FuelBoard`, `RoadRules`) live in `rules`; what pricing works on (`Parcel`, `Shipment`, `Route`) lives in `pricing`; `geo` is places and roads only; the address forms live in `edition`, and `Leg` in `leg`, with the lane it is made of.
+- Core modules form a chain, no cycles, each layer on the ones before: `lib.rs` (the story and shared vocabulary) ← `calendar`, `geo` (substrate) ← `edition` (containers) ← `leg`, `rules` ← `pricing` ← `dispatch`. Dated facts (`FuelBoard`, `DistanceRule`) live in `rules`; what pricing works on (`Parcel`, `Shipment`, `Route`) lives in `pricing`; `geo` is places and roads only; the address forms live in `edition`, and `Leg` in `leg`, with the lane it is made of.
 - TOO_HEAVY is its own stage, `quote` → `Quote`; `book` takes the `Quote` and returns a `Booking`.
 - The core has no date text. `YYYY-MM-DD` is a wire format, so parsing and printing live in `edge::text` (used by the edge, the loader and the writer). The core only compares, steps (`next`) and adds `Days`. Core tests use `time::macros::date!`, which checks dates at compile time.
 
@@ -787,17 +789,18 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 | `DistrictId` from a table | numbered per order by the edge (equal names → equal ids) | districts are not in the data; a global table would grow with the input |
 | TOO_HEAVY inside `price` | its own stage, `quote`, after `price` | `price` needs no capacity; money saturates instead (section 6) |
 | `Priced` private | `pub`, opaque (fields `pub(super)`), consumed whole by `quote` | `Quote(Priced)` wraps it: the two had the same fields, so a second list only had to be kept in step. `book` destructures the whole `Priced`, so a new field must be used or dropped on purpose. `Terms`, `Shipment`, `Route`, `RoundedTotal`, `ChargeableGrams` stay fully private |
-| `Era<L>`, `Shipment<L>`, `AnyShipment` | `Terms`, `Timeline<Edition>`, one `leg` per edition, `Shipment { leg, parcel }` | the merger is data, not a core concept (section 5.3) |
+| `Era<L>`, `Shipment<L>`, `AnyShipment` | `Terms`, `Schedule<Edition>`, one `leg` per edition, `Shipment { leg, parcel }` | the merger is data, not a core concept (section 5.3) |
 | `Plan` → `Quote` (output record) | `Quote` (priced, ready) → `Booking` (with days) | two concerns: the order makes a quote, the capacity makes a booking (section 6) |
 | `Outcome::{Quoted, Rejected}` | `Result<Booking, Reason>` | the rejection is already the `Err` value everywhere else |
 | `Fees { lanes: [LaneFee; 4], fuel: [FuelRule; 2] }` (order in a comment) | `Fees { blocks, lanes: Lanes, fuel: FuelRules, surcharge }`, `Lanes` holding one `Service { first_block_fee, per_extra_block_fee, vehicle, transit_days }` per lane | shaped like `fees.json`: one row per lane, named fields instead of array positions, looked up with an exhaustive `match`. An earlier cut split each row into two generic tables (`PerLane<Rate>`, `PerLane<Delivery>`) to keep money apart from delivery; the reader had to rebuild the table from three generic pieces, and only one four-arm `match` was shared |
 | `Parcel { weight, dims: Option<Dims> }` | `Parcel::{WeightOnly, Measured}` | named cases instead of an `Option` |
-| `PerProvince<T>`, `PerRegion<T>` (`PerId<K, T>` + an `Id` trait): one parallel column per fact | per edition: `province_of` by depot, `region_of` by province; `HubRoom` keyed by `Hub` | each edition holds the facts it makes, keyed by the id they are about. `HubRoom` takes a `Hub`, so a `RegionId` still cannot reach the motorbike column |
+| `PerProvince<T>`, `PerRegion<T>` (`PerId<K, T>` + an `Id` trait): one parallel column per fact | per edition: `province_of` by depot, `region_of` by province; `CapacityBoard` keyed by `Hub` | each edition holds the facts it makes, keyed by the id they are about. `CapacityBoard` takes a `Hub`, so a `RegionId` still cannot reach the motorbike column |
 | the edge's checks in one function, kept in order by care | `edge/checks.rs` typestate: `dated → located → measured → resolved` | the spec fixes the order and prints the first failure, so a reordering is a compile error |
 | type aliases for units | `Grams`, `Dong`, `Km` newtypes | signatures check the unit (above) |
 | `RefData::load` in core | `load.rs` shell | keeps file IO out of the core |
-| `Calendar { fuel, merger, roads, road_rules }`; `Geo { provinces, km }` | `calendar` (time), `Geo` (roads between depots), `Timeline<Edition>` (one struct per edition), `Rules` (fees, fuel and roads `Timeline`s) | one layer per part: substrate, containers, facts (section 4). The merger was held twice (`Calendar`, `Hubs`) and compared twice; now once |
+| `Calendar { fuel, merger, roads, road_rules }`; `Geo { provinces, km }` | `calendar` (time), `Geo` (roads between depots), `Schedule<Edition>` (one struct per edition), `Rulebook` (fees, fuel and roads `Schedule`s) | one layer per part: substrate, containers, facts (section 4). The merger was held twice (`Calendar`, `Hubs`) and compared twice; now once |
 | `ProvinceId` for places and provinces; `Boundaries { merger, Vec<Province { region, merge_into }> }`, `AddressForm { Old, New }` | `Depot` (place) and `ProvinceId` (container); `Legacy`, `Wards2025`, `Edition` | the one-merger shape was spread over fields the compiler cannot see (a single date, a single hop, an `if`); a second redraw would compile half done. Now each edition is a type and a redraw breaks every site that must decide |
+| `Timeline<T>` of `(Date, T)` tuples, `at`, `at_or_first`, `days`; `Rules`; `HubRoom`; `RoadRules` | `Schedule<T>` of `Effective<T> { from, value }`, `in_force`, `in_force_or_first`, `starts`; `Rulebook`; `CapacityBoard`; `DistanceRule` | named fields instead of `.0`/`.1`; the spec's "board" is the value, so the entry is not a board; "in force" is the spec's word; `Rulebook` → `Terms` reads as the terms a rulebook gives on a day, and frees "rules"; the distance rule is one rule |
 | `Reason` in core (`outcome.rs`) | `edge/reason.rs` | the core makes three of the nine; the other six are edge checks |
 
 ### Known gaps in this cut

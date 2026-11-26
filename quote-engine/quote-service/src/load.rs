@@ -13,13 +13,13 @@ use serde::de::DeserializeOwned;
 
 use crate::edge::name::normalise;
 use crate::edge::places::{Named, Places};
-use quote_core::calendar::Timeline;
-use quote_core::dispatch::{Hub, HubRoom, Hubs};
+use quote_core::calendar::{Effective, Schedule};
+use quote_core::dispatch::{CapacityBoard, Hub, Hubs};
 use quote_core::edition::{Edition, Legacy, ProvinceId, RegionId, WardId, Wards2025, Wards2025Address};
 use quote_core::geo::{Depot, Geo};
 use quote_core::leg::Lane;
 use quote_core::rules::{
-    Blocks, Fees, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, RoadRules, Rules, Service, SurchargeRule,
+    Blocks, DistanceRule, Fees, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Rulebook, Service, SurchargeRule,
 };
 use quote_core::{Days, Dong, Grams, Km, Vehicle};
 use time::Date;
@@ -43,8 +43,8 @@ fn fail<T>(msg: impl Into<String>) -> Result<T> {
 
 /// Everything in the data folder, compiled: one part per core concern, plus the edge's names. The core never sees this bundle, only its parts.
 pub struct DataFolder {
-    pub rules: Rules,
-    pub editions: Timeline<Edition>,
+    pub rulebook: Rulebook,
+    pub editions: Schedule<Edition>,
     pub geo: Geo,
     pub hubs: Hubs,
     pub places: Places,
@@ -78,17 +78,17 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
         .map(|i| merge_into.get(&Depot::new(i)).copied().unwrap_or(ProvinceId::new(i))) // kept by the merger: itself
         .collect();
     let editions = vec![
-        (Date::MIN, Edition::Legacy(Legacy::new(region_of.clone()))), // from the beginning of time
-        (merger, Edition::Wards2025(Wards2025::new(province_of, region_of))),
+        Effective { from: Date::MIN, value: Edition::Legacy(Legacy::new(region_of.clone())) }, // from the beginning of time
+        Effective { from: merger, value: Edition::Wards2025(Wards2025::new(province_of, region_of)) },
     ];
-    let Some(editions) = Timeline::new(editions) else {
+    let Some(editions) = Schedule::new(editions) else {
         return fail("mapping.csv: the merger cannot be the first day of the calendar");
     };
-    let Some(road_rules) = Timeline::new(vec![(roads.from, roads.rules)]) else {
-        return fail("roads.json: no distance rule"); // one board: cannot fail
+    let Some(distance_rule) = Schedule::new(vec![Effective { from: roads.from, value: roads.rule }]) else {
+        return fail("roads.json: no distance rule"); // one entry: cannot fail
     };
     Ok(DataFolder {
-        rules: Rules::new(fees, fuel, road_rules),
+        rulebook: Rulebook::new(fees, fuel, distance_rule),
         hubs: Hubs::new(capacity, &editions),
         editions,
         geo: Geo::new(names.len(), &roads.edges),
@@ -206,12 +206,17 @@ struct FuelBoardFile {
     diesel: u64,
 }
 
-fn fuel_boards(boards: Vec<FuelBoardFile>) -> Result<Timeline<FuelBoard>> {
+fn fuel_boards(boards: Vec<FuelBoardFile>) -> Result<Schedule<FuelBoard>> {
     let boards = boards
         .into_iter()
-        .map(|b| Ok((day(&b.effective_from)?, FuelBoard { petrol: Dong(b.petrol), diesel: Dong(b.diesel) })))
+        .map(|b| {
+            Ok(Effective {
+                from: day(&b.effective_from)?,
+                value: FuelBoard { petrol: Dong(b.petrol), diesel: Dong(b.diesel) },
+            })
+        })
         .collect::<Result<_>>()?;
-    Timeline::new(boards).ok_or_else(|| LoadError("fuel-prices.json: no boards, or two on one day".into()))
+    Schedule::new(boards).ok_or_else(|| LoadError("fuel-prices.json: no boards, or two on one day".into()))
 }
 
 #[derive(Deserialize)]
@@ -227,9 +232,9 @@ fn capacity(
     regions: usize,
     province: &impl Fn(&str) -> Result<Named>,
     region: &impl Fn(&str) -> Result<RegionId>,
-) -> Result<Timeline<HubRoom>> {
-    let board = |b: CapacityFile| -> Result<(Date, HubRoom)> {
-        let mut room = HubRoom::new(provinces, regions);
+) -> Result<Schedule<CapacityBoard>> {
+    let board = |b: CapacityFile| -> Result<Effective<CapacityBoard>> {
+        let mut room = CapacityBoard::new(provinces, regions);
         let mut put = |hub: Hub, n: u64| {
             // out of range only through a loader bug: every id here comes from the same names
             room.set(hub, kg(n)?).ok_or_else(|| LoadError(format!("hub {hub:?} out of range")))
@@ -240,10 +245,10 @@ fn capacity(
         for (name, n) in b.truck_kg_per_day {
             put(Hub::Region(region(&name)?), n)?;
         }
-        Ok((day(&b.effective_from)?, room))
+        Ok(Effective { from: day(&b.effective_from)?, value: room })
     };
     let boards = boards.into_iter().map(board).collect::<Result<_>>()?;
-    Timeline::new(boards).ok_or_else(|| LoadError("capacity.json: no boards, or two on one day".into()))
+    Schedule::new(boards).ok_or_else(|| LoadError("capacity.json: no boards, or two on one day".into()))
 }
 
 struct Mapping {
@@ -320,10 +325,10 @@ struct RoadFile {
     km: u32,
 }
 
-/// roads.json splits in two: the date and rules go to `Rules`, the roads between depots to `Geo`.
+/// roads.json splits in two: the date and the distance rule go to `Rulebook`, the roads between depots to `Geo`.
 struct Roads {
     from: Date,
-    rules: RoadRules,
+    rule: DistanceRule,
     edges: Vec<(Depot, Depot, Km)>,
 }
 
@@ -334,8 +339,8 @@ fn roads(f: RoadsFile, province: &impl Fn(&str) -> Result<Named>) -> Result<Road
         .iter()
         .map(|r| Ok((province(&r.from)?.depot(), province(&r.to)?.depot(), Km(r.km))))
         .collect::<Result<_>>()?;
-    let Some(rules) = RoadRules::new(Km(f.motorbike_max_km), Km(f.extra_day_km)) else {
+    let Some(rule) = DistanceRule::new(Km(f.motorbike_max_km), Km(f.extra_day_km)) else {
         return fail("roads.json: extra_day_km must be positive");
     };
-    Ok(Roads { from: day(&f.effective_from)?, rules, edges })
+    Ok(Roads { from: day(&f.effective_from)?, rule, edges })
 }

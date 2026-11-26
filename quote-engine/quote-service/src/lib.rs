@@ -69,12 +69,12 @@ fn evaluate(
     names: &mut Scratch,
     raw: &RawOrder,
 ) -> io::Result<Result<Booking, Reason>> {
-    let DataFolder { rules, editions, geo, hubs, places } = data;
-    let (terms, shipment) = match build::shipment(rules, editions, places, names, geo, raw) {
+    let DataFolder { rulebook, editions, geo, hubs, places } = data;
+    let (terms, shipment) = match build::shipment(rulebook, editions, places, names, geo, raw) {
         Ok(built) => built,
         Err(reason) => return Ok(Err(reason)), // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
     };
-    match quote_core::process(ledger, &terms, rules.fees(), editions, hubs, shipment) {
+    match quote_core::process(ledger, &terms, rulebook.fees(), editions, hubs, shipment) {
         Ok(booking) => Ok(Ok(booking)),
         Err(NotBooked::Rejected(r)) => Ok(Err(Reason::from(r))), // NO_ROUTE, TOO_HEAVY
         Err(NotBooked::OutOfCalendar) => Err(io::Error::other(OutOfCalendar)),
