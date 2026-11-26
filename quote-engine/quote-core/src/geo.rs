@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::num::TryFromIntError;
 
 use super::Km;
 
@@ -13,8 +14,9 @@ Editions group depots into provinces and regions, and a redraw regroups them; th
 pub struct Depot(u16);
 
 impl Depot {
-    pub fn new(i: usize) -> Self {
-        Depot(i as u16)
+    /// Fails past the last id a `u16` holds: the loader stops there.
+    pub fn new(i: usize) -> Result<Self, TryFromIntError> {
+        u16::try_from(i).map(Depot)
     }
     pub fn index(self) -> usize {
         self.0 as usize
@@ -23,8 +25,7 @@ impl Depot {
 
 /// Road distances between the depots. Nothing here changes with the date.
 pub struct Geo {
-    depots: usize,
-    km: Vec<Option<Km>>, // depot × depot, `None` when no route joins them
+    km: Vec<Vec<Option<Km>>>, // `km[a][b]`; `None` when no route joins them
 }
 
 impl Geo {
@@ -42,16 +43,12 @@ impl Geo {
                     .collect()
             })
             .collect();
-        let km = (0..depots).flat_map(|src| shortest_km(&adj, src)).collect();
-        Geo { depots, km }
+        Geo { km: (0..depots).map(|src| shortest_km(&adj, src)).collect() }
     }
 
+    /// `None` when no route joins them: NO_ROUTE once routing is by road.
     pub fn km(&self, a: Depot, b: Depot) -> Option<Km> {
-        if a.index() >= self.depots || b.index() >= self.depots {
-            return None;
-        }
-        let at = a.index().checked_mul(self.depots)?.checked_add(b.index())?;
-        self.km.get(at).copied().flatten()
+        self.km[a.index()][b.index()]
     }
 }
 
@@ -60,12 +57,12 @@ pub fn shortest_km(adj: &[Vec<(usize, Km)>], src: usize) -> Vec<Option<Km>> {
     let mut dist: Vec<Option<Km>> = vec![None; adj.len()];
     let mut heap = BinaryHeap::from([Reverse((0u32, src))]);
     while let Some(Reverse((d, u))) = heap.pop() {
-        match dist.get_mut(u) {
-            Some(slot @ None) => *slot = Some(Km(d)),
-            _ => continue, // settled already, or out of range
+        if dist[u].is_some() {
+            continue; // settled already
         }
-        for &(v, Km(w)) in adj.get(u).into_iter().flatten() {
-            if matches!(dist.get(v), Some(None)) {
+        dist[u] = Some(Km(d));
+        for &(v, Km(w)) in &adj[u] {
+            if dist[v].is_none() {
                 heap.push(Reverse((d.saturating_add(w), v)));
             }
         }
@@ -80,7 +77,7 @@ mod tests {
     #[test]
     fn takes_the_shortest_route_not_the_direct_road() {
         // Bình Phước = 0, Đồng Nai = 1, Bình Dương = 2, an island = 3
-        let p = Depot::new;
+        let p = |i| Depot::new(i).unwrap();
         let roads = [(p(0), p(1), Km(120)), (p(0), p(2), Km(85)), (p(2), p(1), Km(25))];
         let m = Geo::new(4, &roads);
         assert_eq!(m.km(p(0), p(1)), Some(Km(110)));

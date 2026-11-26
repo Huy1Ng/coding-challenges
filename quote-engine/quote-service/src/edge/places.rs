@@ -1,6 +1,7 @@
 //! Name → id tables built from the data folder. The core never sees these names.
 
 use std::collections::HashMap;
+use std::num::TryFromIntError;
 
 use super::name::Scratch;
 use quote_core::edition::{ProvinceId, Wards2025Address};
@@ -8,17 +9,21 @@ use quote_core::geo::Depot;
 
 /// A name of provinces.json: row `i`. The file names the depots, and the provinces of every edition are among those names, so a name is either the depot of that name or the province of that name. Which one is the caller's to say.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Named(usize);
+pub struct Named {
+    depot: Depot,
+    province: ProvinceId,
+}
 
 impl Named {
-    pub fn new(row: usize) -> Self {
-        Named(row)
+    /// Fails past the last row the ids can number.
+    pub fn new(row: usize) -> Result<Self, TryFromIntError> {
+        Ok(Named { depot: Depot::new(row)?, province: ProvinceId::new(row)? })
     }
     pub fn depot(self) -> Depot {
-        Depot::new(self.0)
+        self.depot
     }
     pub fn province(self) -> ProvinceId {
-        ProvinceId::new(self.0)
+        self.province
     }
 }
 

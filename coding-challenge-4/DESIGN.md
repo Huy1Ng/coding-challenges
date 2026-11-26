@@ -48,7 +48,7 @@ The spec asks for correct quotes, the listed tests, under 60 s for 1M orders, an
 
 8. **A type earns its place.** Add a type only when it removes a bug we can name or a check that would otherwise repeat. A unit (`Grams`, `Dong`, `Km`) is a plain newtype with a public field: it stops a `Dong` being passed as `Grams`, nothing more. A type that proves a step ran (`ChargeableGrams`, `RoundedTotal`, `Quote`) keeps its field private. Otherwise a plain function or field is enough.
 
-9. **No panics.** Failures are values (`Result`, `Option`), never a crash. Enforced crate-wide by `[lints.clippy]` in `Cargo.toml`: `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented`, `indexing_slicing` are `deny` (tests exempt via `clippy.toml`). Divisors are `NonZero` types, so division cannot fail; arithmetic on untrusted sizes saturates.
+9. **No relying on panics.** A failure in the data or the input is a value (`Result`), never a crash. A panic means a bug: lookups by id index their table directly (`places[depot]`), because the loader builds every table over every id, so no input makes a miss, and an `Option` there would only stand for a `None` that cannot happen. Enforced crate-wide by `[lints.clippy]` in `Cargo.toml`: `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented` are `deny` (tests exempt via `clippy.toml`). Divisors are `NonZero` types, so division cannot fail; arithmetic on untrusted sizes saturates.
 
 Section 8 maps each principle to the types that uphold it, and lists the gaps.
 
@@ -89,7 +89,7 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
 
 All nine rejections come from pure code. The core keeps the reasons that are **business rules** (NO_PRICE_BOARD, NO_ROUTE, TOO_HEAVY). The edge owns the reasons about **bad input**. The order of checks is orchestration: the edge calls `Rulebook::terms` first, then runs its own checks, then hands `Terms` and a `Shipment` to `core::process`, which prices, quotes and books. `book` is the only stateful step, and it rejects nothing.
 
-Crate layout: a Cargo workspace of three crates, dependencies in one direction, `quote-cli` → `quote-service` → `quote-core`. The core is its own crate so that "no IO" is enforced by its `Cargo.toml` (its only dependencies are `time` and `nonempty`, both pure) and `pub` means public: the service sees only the steps (`price`, `quote`, `book`, `process`) and the types and constructors it needs. Lints, the release profile and dependency versions live once in the workspace `Cargo.toml`; `clippy.toml` and `rustfmt.toml` at the workspace root apply to all three.
+Crate layout: a Cargo workspace of three crates, dependencies in one direction, `quote-cli` → `quote-service` → `quote-core`. The core is its own crate so that "no IO" is enforced by its `Cargo.toml` (its only dependency is `time`, which is pure) and `pub` means public: the service sees only the steps (`price`, `quote`, `book`, `process`) and the types and constructors it needs. Lints, the release profile and dependency versions live once in the workspace `Cargo.toml`; `clippy.toml` and `rustfmt.toml` at the workspace root apply to all three.
 
 ```
 quote-engine/              (repo root: ../quote-engine)
@@ -101,7 +101,7 @@ quote-engine/              (repo root: ../quote-engine)
     calendar.rs    substrate, time: Days::after, next, OutOfCalendar, Schedule<T> (the effective period of a board)
     geo.rs         substrate, space: Depot (the invariant place: a stable name, a road node), Geo (road km), shortest_km (Dijkstra)
     edition.rs     containers, space (spec 2.4): ProvinceId, RegionId; Edition { Legacy(..), Wards2025(..) }, each owning its data;
-                   Grouping (crate-private: province(depot), region(province)); Scheme/LegacyAddress/Wards2025Address, DistrictId, WardId
+                   Place { province, region }; Grouping (crate-private: place(depot)); Scheme/LegacyAddress/Wards2025Address, DistrictId, WardId
     leg.rs         + Legacy::leg(LegacyAddress, LegacyAddress), Wards2025::leg(Wards2025Address, Wards2025Address): one scheme per edition
     leg.rs         one order's two addresses reduced: Lane, Leg (lane, origin, road km)
     rules.rs       facts (spec 2.2, 2.5): Fees { Blocks, Lanes (a Service per lane), FuelRules, SurchargeRule }, Fuel, FuelBoard, DistanceRule,
@@ -149,18 +149,19 @@ pub struct Geo {                  // geo.rs, substrate: nothing here changes wit
     km: Vec<Option<Km>>,          //   roads.json: depot × depot, Dijkstra once per depot
 }
 pub enum Edition {                // edition.rs, containers: one drawing of the map, owning its data
-    Legacy(Legacy),               //   63 provinces + district, from the beginning of time (board day Date::MIN)
+    Legacy(Legacy),               //   63 provinces + district, from the beginning of time (the schedule's `first`)
     Wards2025(Wards2025),         //   34 provinces + ward, from mapping.csv effective_from
 }
-pub struct Legacy { region_of: Vec<RegionId> }                // regions.json; every depot is its own province
-pub struct Wards2025 { province_of: Vec<ProvinceId>, region_of: Vec<RegionId> }   // mapping.csv: depot → province
+pub struct Place { pub province: ProvinceId, pub region: RegionId }   // where a depot sits in one edition: never a province without a region
+pub struct Legacy { places: Vec<Place> }     // regions.json; the loader makes every depot its own province
+pub struct Wards2025 { places: Vec<Place> }  // mapping.csv: depot → new province, and its region
 editions: Schedule<Edition>       // load::DataFolder: the editions in force over time, like fuel and capacity
-pub struct Effective<T> { pub from: Date, pub value: T }   // calendar.rs: a value in force from `from` until the next
-pub struct Schedule<T>(NonEmpty<Effective<T>>);           // calendar.rs: one entry per change, sorted; in_force(day), in_force_or_first(day), starts()
+pub struct Schedule<T> { first: T, later: BTreeMap<Date, T> }   // calendar.rs: a value from the beginning of time, then one per change; new(first, later) cannot fail; on(day) → &T, last_start()
 pub struct Rulebook {             // rules.rs, every pricing fact; the dated ones share one lookup, the latest in force on the order date
     fees: Fees,                     //   fees.json, not dated: a fee change is a relaunch with another file
     fuel: Schedule<FuelBoard>,      //   fuel-prices.json
-    distance: Schedule<DistanceRule>, //   roads.json: one entry, from effective_from (motorbike_max_km, extra_day_km)
+    fuel: Schedule<Posted>,         //   NotYet first, then the boards; NotYet gives NO_PRICE_BOARD
+    routing: Schedule<Routing>,     //   roads.json: ByLane first, ByRoad(DistanceRule) from effective_from (motorbike_max_km, extra_day_km)
 }
 pub struct Fees { pub blocks: Blocks, pub lanes: Lanes, pub fuel: FuelRules, pub surcharge: SurchargeRule }
 pub struct Lanes { pub local: Service, pub same_province: Service, pub same_region: Service, pub cross_region: Service }   // get(Lane), exhaustive
@@ -175,13 +176,13 @@ pub struct Hubs {                 // dispatch.rs
     boards: Schedule<CapacityBoard>,  //   capacity.json
     settled: Date,                    //   room only: which province or region a hub stands for is read from the edition
 }
-pub struct CapacityBoard { motorbike: Vec<Option<Grams>>, truck: Vec<Option<Grams>> }   // one capacity board; set/get by Hub only
+pub struct CapacityBoard { room: HashMap<Hub, Grams> }   // one capacity board; set/get by Hub only, no size to fall outside
 ```
 
 | Composer | Takes |
 | --- | --- |
 | `rulebook.terms(day)` | `Rulebook` |
-| `editions.in_force_or_first(day)` → `&Edition` | `Schedule<Edition>` |
+| `editions.on(day)` → `&Edition` | `Schedule<Edition>` |
 | `districts.leg(&geo, from, to)`, `wards_2025.leg(&geo, from, to)` | `Geo` (km), the order's edition (lane) |
 | `core::price(&terms, rulebook.fees(), shipment)` | `Fees` |
 | `core::quote(&hubs, &editions, priced)` | `Hubs`, `Schedule<Edition>` |
@@ -189,9 +190,9 @@ pub struct CapacityBoard { motorbike: Vec<Option<Grams>>, truck: Vec<Option<Gram
 
 Two data files split by use:
 - `mapping.csv`: the date and each depot's province become `Wards2025`; ward names go to the `Places`. A second `effective_from` stops the load: it would be a new edition, and editions are named in code.
-- `roads.json`: the date and the distance rule go to `Rulebook` as a one-entry `Schedule`, the roads to `Geo`.
+- `roads.json`: the date and the distance rule go to `Rulebook` as a `Schedule<Routing>` (by lane first, by road from the date), the roads to `Geo`.
 
-The distance rule, the fuel boards, the capacity boards and the editions are all a `Schedule`, so the merger date and the distance rule's start (spec 3.2's "merger and roads dates") are looked up the same way, as spec 3.2 asks. The first edition has no date in the data; it sits on `Date::MIN`, and `in_force_or_first` makes the first board cover every earlier day anyway. `Schedule` wraps a `nonempty::NonEmpty`, so it is never empty by its type and `in_force_or_first` returns `&T`, not `Option<&T>`. A plain sorted `Vec` would make every caller handle a `None` that cannot happen; a hand-rolled first-plus-rest pair did the same job in more code. The crate is pure (no IO), so the core's no-IO rule still holds by its `Cargo.toml`.
+The distance rule, the fuel boards, the capacity boards and the editions are all a `Schedule`, so the merger date and the distance rule's start (spec 3.2's "merger and roads dates") are looked up the same way, as spec 3.2 asks. Every schedule is a value in force from the beginning of time (`first`) and its dated changes (`later`, a `BTreeMap<Date, T>`): the first edition and by-lane routing have no date in the data, fuel starts as `Posted::NotYet` (NO_PRICE_BOARD), and the first capacity board also covers the days before it. So a schedule is never empty, sorted, and holds one change per day, all by its type: `new` cannot fail and `on(day)` returns `&T`. Two boards on one day are a data error, caught by the loader as it inserts (`boards` in `load.rs`). The rejected alternatives each kept a check in the core: a sorted `NonEmpty` (a `Result` for a same-day clash), a sorted `Vec` (a `None` for empty), an insertion-ordered map (`indexmap`: not sorted by date, so a sort and a hand-written search). The crate is pure (no IO), so the core's no-IO rule still holds by its `Cargo.toml`.
 
 **An edition is read against two days.** The order date picks the edition, and with it the address scheme, the lane and the price. The pickup day picks the edition the hub is read in. So an order dated before a redraw that slips past it is priced by the old edition and picked up by the new (spec 2.4 rule 6). Both readings go through the one `Schedule` lookup, so they cannot disagree about which day an edition starts.
 
@@ -208,7 +209,7 @@ The spec lists promises the data keeps (README 2.1). They are taken at their wor
 | Promise | How it is built in | If the data broke it |
 | --- | --- | --- |
 | a hub never gets smaller on a later day | `dispatch::quote` bounds TOO_HEAVY by the room on the order day **and** the room the hub settles at (`ceiling`). From the last change on, room is constant, so `book` always finds an empty day | a parcel that fits only before a drop is TOO_HEAVY; never a hang |
-| first capacity board no later than the first fuel board | capacity uses `Schedule::in_force_or_first`: the first board also covers earlier days | days before the first board use the first board |
+| first capacity board no later than the first fuel board | the loader makes the first capacity board the schedule's `first`, so it also covers earlier days | days before the first board use the first board |
 | one new province per old province; one old province per new ward | `mapping.csv` is read as a function: the first row for each key wins | the first row's answer |
 | one merger date | not a promise taken on trust: a second `effective_from` is a second edition, which needs code | load stops (`LoadError`) |
 | no two roads join the same pair | nothing depends on it: the shortest path takes the shorter road | none |
@@ -226,13 +227,13 @@ impl Rulebook {
     pub fn terms(&self, day: Date) -> Result<Terms, Rejection>;   // NO_PRICE_BOARD
 }
 impl<T> Schedule<T> {
-    pub fn in_force_or_first(&self, day: Date) -> &T;                    // editions: the latest that has started
+    pub fn on(&self, day: Date) -> &T;                                   // the latest change on or before `day`, else `first`
 }
 
 pub struct Terms {               // private fields: only `terms` builds one
     day:     Date,
     fuel:    FuelBoard,          // board for `day`, copied (two u64)
-    distance_rule: Option<DistanceRule>,  // distance.in_force(day): Some once the distance rule starts, copied
+    routing: Routing,            // routing.on(day): ByLane, or ByRoad(rule) once the distance rule starts, copied
 }
 ```
 
@@ -291,7 +292,7 @@ Mixing schemes would also be broken functionally:
 - Locality: `District("1")` compared with `Ward("sài gòn")` has no answer.
 - Conversion only works one way. Old → new is total for mapped addresses. New → old is lossy (Tân Hưng ← Tân Phong + Tân Quy), and the spec promises only one old *province* per new ward, not one district.
 
-**Trade-off, accepted.** An earlier design tied the date to the scheme in the type (`Era<L>`, `Shipment<L>`, `AnyShipment`), so a scheme that did not match the date could not compile. That made the merger a permanent concept of every core type. Now the edge reads `editions.in_force_or_first(day)` once, in `dated`, and carries that edition to `resolved`, which builds the leg through it; downstream of `Leg` nothing knows about editions. Picking the edition from the date is still code, covered by the worked examples and AC-07.
+**Trade-off, accepted.** An earlier design tied the date to the scheme in the type (`Era<L>`, `Shipment<L>`, `AnyShipment`), so a scheme that did not match the date could not compile. That made the merger a permanent concept of every core type. Now the edge reads `editions.on(day)` once, in `dated`, and carries that edition to `resolved`, which builds the leg through it; downstream of `Leg` nothing knows about editions. Picking the edition from the date is still code, covered by the worked examples and AC-07.
 
 ### 5.4 Parcel and shipment
 
@@ -322,7 +323,7 @@ struct Route { distance: Distance, vehicle: Vehicle, extra_days: Days }   // pri
 fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection>;  // NO_ROUTE
 ```
 
-A public route type would let any code pick the vehicle by lane for an order dated after the distance rule starts, dropping the extra days. `Route` and `route` are private to `pricing.rs`: only `route` builds one, choosing by lane or by road from `terms.distance_rule()`, and only `price` reads it, right away. The three values come from one branch, so they cannot disagree. `Distance` is the public, rule-free view: `ByLane` prints as `null`, so the `Option` exists only at the JSON boundary.
+A public route type would let any code pick the vehicle by lane for an order dated after the distance rule starts, dropping the extra days. `Route` and `route` are private to `pricing.rs`: only `route` builds one, choosing by lane or by road from `terms.routing()`, and only `price` reads it, right away. The three values come from one branch, so they cannot disagree. `Distance` is the public, rule-free view: `ByLane` prints as `null`, so the `Option` exists only at the JSON boundary.
 
 An earlier cut kept `Routing(Mode)` with `vehicle()`, `extra_days()` and `distance()` methods and stored it in `Priced`. It held the same guarantee with two types and three matches; the named struct says the same in one place.
 
@@ -462,7 +463,7 @@ The spec fixes the order of the input checks and prints only the first failure (
 | Step | Takes | Builds | Fails with |
 | --- | --- | --- | --- |
 | serde | the line | `RawOrder<'a>` | never (input JSON is valid by spec) |
-| `dated` | `RawOrder` | `Dated`: `Terms` (core's `Rulebook`), the order's `Edition` (`editions.in_force_or_first`) | NO_PRICE_BOARD |
+| `dated` | `RawOrder` | `Dated`: `Terms` (core's `Rulebook`), the order's `Edition` (`editions.on`) | NO_PRICE_BOARD |
 | `located` (both addresses per check) | `Dated` | `Located`: province ids; before the merger the full `LegacyAddress`es | UNKNOWN_PROVINCE, then MISSING_DISTRICT |
 | `measured` | `Located` | `Measured`: `Parcel::WeightOnly` / `Parcel::Measured` | BAD_WEIGHT, then BAD_DIMENSIONS |
 | `resolved` (`from`, then `to`) | `Measured` | `Wards2025Address`es, the edition's `leg`, `Shipment::new` | UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS |
@@ -517,7 +518,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | zero, negative or fractional weight | `Parcel` holds a `NonZeroU64` |
 | `from` and `to` in different schemes | each edition's `leg` takes one scheme for both |
 | addresses read with another edition's provinces | each edition's `leg` takes only its own scheme; `Leg::new` is private |
-| a scheme that does not match the date | the edge picks the edition from `editions.in_force_or_first(day)` (section 5.3) |
+| a scheme that does not match the date | the edge picks the edition from `editions.on(day)` (section 5.3) |
 | a redraw half handled | editions named in code: every `match` on `Edition` breaks (section 4) |
 | a depot passed where a province is meant | `Depot` and `ProvinceId` are distinct types; the edge's `Named` says which |
 | a `Dong` passed as `Grams` | unit newtypes `Grams`, `Dong`, `Km` |
@@ -527,7 +528,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 | comparing a district with a ward | `L::Locality` is one type per scheme |
 | pre-merger code reading a ward | `LegacyAddress` has no ward field |
 | `distance_km` set but vehicle from lane | `Route` is private to `pricing.rs`, built only by `route` |
-| address scheme and hub disagreeing about a redraw day | one lookup, `Schedule::in_force_or_first` |
+| address scheme and hub disagreeing about a redraw day | one lookup, `Schedule::on` |
 | motorbike on diesel | no fuel field; `Vehicle::fuel()` |
 | unrounded total printed | `RoundedTotal` only from `Price::total` |
 | booking a parcel that never fits | `book` takes `Quote`, only from `quote`, which rejects TOO_HEAVY |
@@ -539,7 +540,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 
 ### Gaps
 
-1. Some guarantees rest on a bound, not a type: booking ends because `quote` bounds the parcel by the room its hub settles at, which holds for any data (section 4). Code that cannot fail by those invariants still has no panic path: a hub missing from a board has room 0 (TOO_HEAVY), and an id out of range reads as "none".
+1. Some guarantees rest on a bound, not a type: booking ends because `quote` bounds the parcel by the room its hub settles at, which holds for any data (section 4). A hub missing from a board has no room (TOO_HEAVY). Ids too wide for their type, a province without a region and a zero divisor stop the loader. A depot id indexes every edition and the road table directly: one from another data folder is a bug, and panics (gap 3).
 2. The order *across* checks is a type (section 7). The order *within* a step is still code: both addresses per check, `from` before `to` in the mapping group. Covered by `tests/check_order.rs`.
 3. Ids from two loaded data folders could be mixed. There is one per process, so ids are not branded.
 4. Names are an identity stub until normalisation is designed.
@@ -547,7 +548,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 ## 9. Ledger
 
 ```
-e           = editions.in_force_or_first(day)
+e           = editions.on(day)
 hub_on(day) = motorbike ? e.province(origin)                   // the province the origin depot is in on that day
             : e.region(e.province(origin))
 TOO_HEAVY   if g > capacity(hub_on(order day), order day)      checked in quote(), pure
@@ -650,7 +651,7 @@ Goal: zero allocation in steady state, and no user-space copies of input bytes b
 | Distances | precomputed matrix, O(1) per order |
 | Dispatch | O(log D) per order (after the segment tree) |
 | Overflow | `checked_*` / `u128` on untrusted arithmetic, so huge input becomes TOO_HEAVY. `overflow-checks = true` in release |
-| Panics | none: clippy lints deny `unwrap`, `expect`, `panic!`, indexing (principle 9). `panic = "abort"` stays as a backstop. Date arithmetic is `checked`: a date past year 9999 is `OutOfCalendar`, a `Result` that stops the run with that message (section 18) |
+| Panics | only on a bug: clippy lints deny `unwrap`, `expect`, `panic!`; indexing by id is allowed, as every table covers every id (principle 9). `panic = "abort"` stays as a backstop. Date arithmetic is `checked`: a date past year 9999 is `OutOfCalendar`, a `Result` that stops the run with that message (section 18) |
 | Measurement | shown, not tested: wall-clock time and peak RSS (`/usr/bin/time -l`) for the 1M file, written up in the README |
 | Unsafe | `#![forbid(unsafe_code)]` |
 
@@ -668,6 +669,7 @@ Changes that materially move time or memory. 1M load file, release build, `/usr/
 | JSON-shaped schema (4 columns), plus input lines | 2.6 s | 6.6 MB | less CPU (no per-field binding), more bytes written (database 363 → 568 MB); a wash |
 | one `orders` table, repeats not stored | 2.5 s | 6.6 MB | 50K fewer inserts; database 555 MB; within noise |
 | no panics (lints, `.get()`, saturating, a Julian-day `Day` since replaced by checked `Date`) | 2.5 s | 6.6 MB | within noise. A first version allocated a `String` per quote to avoid a slice index: +0.2 s CPU; reading the written bytes back with `.get(start..)` removed it |
+| `Schedule` as `first` + `BTreeMap<Date, T>`, was a sorted `NonEmpty` + binary search (2026-11-26) | 2.9 s | 6.2 MB | +0.08 s against 2.80 s measured just before on the same machine (both medians of 3, two rounds after). About five lookups per order (fuel, routing, edition, then hub and room per booking day); `BTreeMap::range` costs a little more than a binary search over two or three entries. In exchange the core lost its last schedule `Result` |
 
 Not material (same within noise): `time::Date` instead of the hand-rolled calendar; the module regroup; saturating money.
 Measurement trap: piping output into `cmp` added about 4 s of wall time; compare files afterwards instead.

@@ -3,9 +3,11 @@
 A data folder that breaks the spec's promises stops the engine here, before the first order.
 */
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Debug};
 use std::fs;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -13,13 +15,15 @@ use serde::de::DeserializeOwned;
 
 use crate::edge::name::normalise;
 use crate::edge::places::{Named, Places};
-use quote_core::calendar::{Effective, Schedule};
+use crate::edge::text::Ymd;
+use quote_core::calendar::Schedule;
 use quote_core::dispatch::{CapacityBoard, Hub, Hubs};
-use quote_core::edition::{Edition, Legacy, ProvinceId, RegionId, WardId, Wards2025, Wards2025Address};
+use quote_core::edition::{Edition, Legacy, Place, ProvinceId, RegionId, WardId, Wards2025, Wards2025Address};
 use quote_core::geo::{Depot, Geo};
 use quote_core::leg::Lane;
 use quote_core::rules::{
-    Blocks, DistanceRule, Fees, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Rulebook, Service, SurchargeRule,
+    Blocks, DistanceRule, Fees, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Posted, Routing, Rulebook, Service,
+    SurchargeRule,
 };
 use quote_core::{Days, Dong, Grams, Km, Vehicle};
 use time::Date;
@@ -53,10 +57,13 @@ pub struct DataFolder {
 pub fn load(dir: &Path) -> Result<DataFolder> {
     let names: Vec<String> = json(dir, "provinces.json")?;
     let mut places = Places::default();
+    let mut rows = Vec::with_capacity(names.len());
     for (i, name) in names.iter().enumerate() {
-        if places.provinces.insert(normalise(name), Named::new(i)).is_some() {
+        let row = Named::new(i).map_err(|e| LoadError(format!("provinces.json: more than {i} provinces: {e}")))?;
+        if places.provinces.insert(normalise(name), row).is_some() {
             return fail(format!("provinces.json: {name} twice"));
         }
+        rows.push(row);
     }
     let province = |name: &str| {
         places.provinces.get(&normalise(name)).copied().ok_or_else(|| LoadError(format!("unknown province {name}")))
@@ -68,27 +75,31 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let fees = fees(json(dir, "fees.json")?)?;
     let fuel = fuel_boards(json(dir, "fuel-prices.json")?)?;
     let mapping = mapping(&read(dir, "mapping.csv")?, &province)?;
-    let capacity = capacity(json(dir, "capacity.json")?, names.len(), regions.len(), &province, &region)?;
+    let capacity = capacity(json(dir, "capacity.json")?, &province, &region)?;
     let roads = roads(json(dir, "roads.json")?, &province)?;
 
     let Mapping { merger, merge_into, old_wards, new_wards } = mapping;
     places.old_wards = old_wards;
     places.new_wards = new_wards;
-    let province_of = (0..names.len())
-        .map(|i| merge_into.get(&Depot::new(i)).copied().unwrap_or(ProvinceId::new(i))) // kept by the merger: itself
-        .collect();
-    let editions = vec![
-        Effective { from: Date::MIN, value: Edition::Legacy(Legacy::new(region_of.clone())) }, // from the beginning of time
-        Effective { from: merger, value: Edition::Wards2025(Wards2025::new(province_of, region_of)) },
-    ];
-    let Some(editions) = Schedule::new(editions) else {
-        return fail("mapping.csv: the merger cannot be the first day of the calendar");
+    // Every edition places every depot, so the core never meets a province without a region.
+    let place = |province: ProvinceId| -> Result<Place> {
+        let Some(&region) = region_of.get(province.index()) else {
+            return fail(format!("regions.json: no region for province {}", province.index()));
+        };
+        Ok(Place { province, region })
     };
-    let Some(distance_rule) = Schedule::new(vec![Effective { from: roads.from, value: roads.rule }]) else {
-        return fail("roads.json: no distance rule"); // one entry: cannot fail
-    };
+    let legacy = rows.iter().map(|n| place(n.province())).collect::<Result<_>>()?; // every depot is its own province
+    let wards = rows
+        .iter()
+        .map(|n| place(merge_into.get(&n.depot()).copied().unwrap_or(n.province()))) // kept by the merger: itself
+        .collect::<Result<_>>()?;
+    let editions = Schedule::new(
+        Edition::Legacy(Legacy::new(legacy)), // from the beginning of time
+        BTreeMap::from([(merger, Edition::Wards2025(Wards2025::new(wards)))]),
+    );
+    let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(roads.from, Routing::ByRoad(roads.rule))]));
     Ok(DataFolder {
-        rulebook: Rulebook::new(fees, fuel, distance_rule),
+        rulebook: Rulebook::new(fees, fuel, routing),
         hubs: Hubs::new(capacity, &editions),
         editions,
         geo: Geo::new(names.len(), &roads.edges),
@@ -108,6 +119,18 @@ fn day(s: &str) -> Result<Date> {
     crate::edge::text::day(s).ok_or_else(|| LoadError(format!("not a date: {s}")))
 }
 
+/// A file's boards by the day each takes effect, in any order in the file. Two on one day stop the load rather than one replacing the other.
+fn boards<T>(file: &str, boards: impl IntoIterator<Item = Result<(Date, T)>>) -> Result<BTreeMap<Date, T>> {
+    let mut by_day = BTreeMap::new();
+    for board in boards {
+        let (day, value) = board?;
+        if by_day.insert(day, value).is_some() {
+            return fail(format!("{file}: two boards on {}", Ymd(day)));
+        }
+    }
+    Ok(by_day)
+}
+
 fn kg(kg: u64) -> Result<Grams> {
     kg.checked_mul(1000).map(Grams).ok_or_else(|| LoadError(format!("{kg} kg is too large")))
 }
@@ -120,7 +143,8 @@ fn regions(provinces: &[String], of: HashMap<String, String>) -> Result<(Vec<Reg
         let Some(r) = of.get(p) else {
             return fail(format!("regions.json: no region for {p}"));
         };
-        let next = RegionId::new(ids.len());
+        let next = RegionId::new(ids.len())
+            .map_err(|e| LoadError(format!("regions.json: more than {} regions: {e}", ids.len())))?;
         region_of.push(*ids.entry(r.clone()).or_insert(next));
     }
     Ok((region_of, ids))
@@ -175,11 +199,11 @@ fn fees(f: FeesFile) -> Result<Fees> {
         };
         Ok(FuelRule { fuel, reference: Dong(x.reference_price) })
     };
-    let Some(blocks) = Blocks::new(Grams(f.first_block_g), Grams(f.extra_block_g)) else {
+    let Some(extra) = NonZeroU64::new(f.extra_block_g) else {
         return fail("fees.json: extra_block_g must be positive");
     };
     Ok(Fees {
-        blocks,
+        blocks: Blocks::new(Grams(f.first_block_g), extra),
         lanes: Lanes {
             local: service(Lane::Local)?,
             same_province: service(Lane::SameProvince)?,
@@ -206,17 +230,16 @@ struct FuelBoardFile {
     diesel: u64,
 }
 
-fn fuel_boards(boards: Vec<FuelBoardFile>) -> Result<Schedule<FuelBoard>> {
-    let boards = boards
-        .into_iter()
-        .map(|b| {
-            Ok(Effective {
-                from: day(&b.effective_from)?,
-                value: FuelBoard { petrol: Dong(b.petrol), diesel: Dong(b.diesel) },
-            })
-        })
-        .collect::<Result<_>>()?;
-    Schedule::new(boards).ok_or_else(|| LoadError("fuel-prices.json: no boards, or two on one day".into()))
+/// No price before the first board: `Posted::NotYet`, so NO_PRICE_BOARD.
+fn fuel_boards(files: Vec<FuelBoardFile>) -> Result<Schedule<Posted>> {
+    let posted = files.into_iter().map(|b| {
+        Ok((day(&b.effective_from)?, Posted::Board(FuelBoard { petrol: Dong(b.petrol), diesel: Dong(b.diesel) })))
+    });
+    let later = boards("fuel-prices.json", posted)?;
+    if later.is_empty() {
+        return fail("fuel-prices.json: no boards");
+    }
+    Ok(Schedule::new(Posted::NotYet, later))
 }
 
 #[derive(Deserialize)]
@@ -227,28 +250,25 @@ struct CapacityFile {
 }
 
 fn capacity(
-    boards: Vec<CapacityFile>,
-    provinces: usize,
-    regions: usize,
+    files: Vec<CapacityFile>,
     province: &impl Fn(&str) -> Result<Named>,
     region: &impl Fn(&str) -> Result<RegionId>,
 ) -> Result<Schedule<CapacityBoard>> {
-    let board = |b: CapacityFile| -> Result<Effective<CapacityBoard>> {
-        let mut room = CapacityBoard::new(provinces, regions);
-        let mut put = |hub: Hub, n: u64| {
-            // out of range only through a loader bug: every id here comes from the same names
-            room.set(hub, kg(n)?).ok_or_else(|| LoadError(format!("hub {hub:?} out of range")))
-        };
+    let board = |b: CapacityFile| -> Result<(Date, CapacityBoard)> {
+        let mut room = CapacityBoard::default();
         for (name, n) in b.motorbike_kg_per_day {
-            put(Hub::Province(province(&name)?.province()), n)?;
+            room.set(Hub::Province(province(&name)?.province()), kg(n)?);
         }
         for (name, n) in b.truck_kg_per_day {
-            put(Hub::Region(region(&name)?), n)?;
+            room.set(Hub::Region(region(&name)?), kg(n)?);
         }
-        Ok(Effective { from: day(&b.effective_from)?, value: room })
+        Ok((day(&b.effective_from)?, room))
     };
-    let boards = boards.into_iter().map(board).collect::<Result<_>>()?;
-    Schedule::new(boards).ok_or_else(|| LoadError("capacity.json: no boards, or two on one day".into()))
+    let mut later = boards("capacity.json", files.into_iter().map(board))?;
+    let Some((_, first)) = later.pop_first() else {
+        return fail("capacity.json: no boards");
+    };
+    Ok(Schedule::new(first, later)) // the first board also covers the days before it
 }
 
 struct Mapping {
@@ -297,10 +317,15 @@ fn mapping(csv: &str, province: &impl Fn(&str) -> Result<Named>) -> Result<Mappi
             ));
         }
         merge_into.entry(old_p).or_insert(new_p);
-        let ward = *new_wards.entry(new_p).or_default().entry(normalise(nw)).or_insert_with(|| {
-            ward_count += 1;
-            Wards2025Address::new(old_p, WardId::new(ward_count - 1))
-        });
+        let ward = match new_wards.entry(new_p).or_default().entry(normalise(nw)) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                let id = WardId::new(ward_count)
+                    .map_err(|e| LoadError(format!("mapping.csv: more than {ward_count} wards: {e}")))?;
+                ward_count += 1;
+                *e.insert(Wards2025Address::new(old_p, id))
+            }
+        };
         old_wards.entry(old_p).or_default().entry(normalise(od)).or_default().insert(normalise(ow), ward);
     }
 
@@ -339,8 +364,8 @@ fn roads(f: RoadsFile, province: &impl Fn(&str) -> Result<Named>) -> Result<Road
         .iter()
         .map(|r| Ok((province(&r.from)?.depot(), province(&r.to)?.depot(), Km(r.km))))
         .collect::<Result<_>>()?;
-    let Some(rule) = DistanceRule::new(Km(f.motorbike_max_km), Km(f.extra_day_km)) else {
+    let Some(extra_day) = NonZeroU32::new(f.extra_day_km) else {
         return fail("roads.json: extra_day_km must be positive");
     };
-    Ok(Roads { from: day(&f.effective_from)?, rule, edges })
+    Ok(Roads { from: day(&f.effective_from)?, rule: DistanceRule::new(Km(f.motorbike_max_km), extra_day), edges })
 }

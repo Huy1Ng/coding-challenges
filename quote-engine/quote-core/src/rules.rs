@@ -1,6 +1,6 @@
 /*! Facts: the fees (fees.json), fuel price boards and the distance rule (spec 2.2, 2.5). `Rulebook::terms` reads the dated ones on an order date.
 
-Fuel and the distance rule are each a `Schedule`, so both dated rule changes are looked up the same way: the latest board on or before the order date. The distance rule is a schedule of one entry; before it there is none, and so no rule. Fees are not dated: fees.json has no effective period, and a fee change is a relaunch with another file.
+Fuel and routing are each a `Schedule`, so both dated rule changes are looked up the same way: the latest board on or before the order date. Each holds a value from the beginning of time, like the editions: routing is by lane until the distance rule starts, and fuel is `Posted::NotYet` until the first board, so no price (NO_PRICE_BOARD). Fees are not dated: fees.json has no effective period, and a fee change is a relaunch with another file.
 */
 
 use std::num::{NonZeroU32, NonZeroU64};
@@ -27,8 +27,9 @@ pub struct Blocks {
 }
 
 impl Blocks {
-    pub fn new(first: Grams, extra: Grams) -> Option<Self> {
-        Some(Blocks { first, extra: NonZeroU64::new(extra.0)? })
+    /// `extra` in grams.
+    pub fn new(first: Grams, extra: NonZeroU64) -> Self {
+        Blocks { first, extra }
     }
 }
 
@@ -93,6 +94,13 @@ pub enum Fuel {
     Diesel,
 }
 
+/// The fuel board in force on a day: none before the first is posted, so no price (NO_PRICE_BOARD).
+#[derive(Clone, Copy, Debug)]
+pub enum Posted {
+    NotYet,
+    Board(FuelBoard),
+}
+
 /// One fuel price board.
 #[derive(Clone, Copy, Debug)]
 pub struct FuelBoard {
@@ -117,8 +125,9 @@ pub struct DistanceRule {
 }
 
 impl DistanceRule {
-    pub fn new(motorbike_max: Km, extra_day: Km) -> Option<Self> {
-        Some(DistanceRule { motorbike_max, extra_day: NonZeroU32::new(extra_day.0)? })
+    /// `extra_day` in km.
+    pub fn new(motorbike_max: Km, extra_day: NonZeroU32) -> Self {
+        DistanceRule { motorbike_max, extra_day }
     }
 
     /// A motorbike up to `motorbike_max_km`, a truck beyond.
@@ -132,16 +141,23 @@ impl DistanceRule {
     }
 }
 
-/// Every pricing fact: the fees (fees.json), fuel boards (fuel-prices.json) and the distance rule (roads.json).
+/// How orders travel on a day (spec 2.5): by lane until the distance rule starts, by road distance from then.
+#[derive(Clone, Copy, Debug)]
+pub enum Routing {
+    ByLane,
+    ByRoad(DistanceRule),
+}
+
+/// Every pricing fact: the fees (fees.json), fuel boards (fuel-prices.json) and routing (roads.json).
 pub struct Rulebook {
     fees: Fees,
-    fuel: Schedule<FuelBoard>,
-    distance: Schedule<DistanceRule>,
+    fuel: Schedule<Posted>,
+    routing: Schedule<Routing>,
 }
 
 impl Rulebook {
-    pub fn new(fees: Fees, fuel: Schedule<FuelBoard>, distance: Schedule<DistanceRule>) -> Self {
-        Rulebook { fees, fuel, distance }
+    pub fn new(fees: Fees, fuel: Schedule<Posted>, routing: Schedule<Routing>) -> Self {
+        Rulebook { fees, fuel, routing }
     }
 
     /// Not dated: the same on every day.
@@ -151,8 +167,10 @@ impl Rulebook {
 
     /// The only way to obtain `Terms`. NO_PRICE_BOARD when no fuel board is in force yet.
     pub fn terms(&self, day: Date) -> Result<Terms, Rejection> {
-        let fuel = *self.fuel.in_force(day).ok_or(Rejection::NoPriceBoard)?;
-        Ok(Terms { day, fuel, distance_rule: self.distance.in_force(day).copied() })
+        let Posted::Board(fuel) = *self.fuel.on(day) else {
+            return Err(Rejection::NoPriceBoard);
+        };
+        Ok(Terms { day, fuel, routing: *self.routing.on(day) })
     }
 }
 
@@ -161,7 +179,7 @@ impl Rulebook {
 pub struct Terms {
     day: Date,
     fuel: FuelBoard,
-    distance_rule: Option<DistanceRule>, // Some once the distance rule starts
+    routing: Routing,
 }
 
 impl Terms {
@@ -173,8 +191,7 @@ impl Terms {
         self.fuel
     }
 
-    /// The distance rule, once it starts; `None` before it.
-    pub fn distance_rule(&self) -> Option<DistanceRule> {
-        self.distance_rule
+    pub fn routing(&self) -> Routing {
+        self.routing
     }
 }

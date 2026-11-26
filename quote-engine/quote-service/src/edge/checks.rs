@@ -47,7 +47,7 @@ pub fn dated<'r>(
     raw: &'r RawOrder<'r>,
 ) -> Result<Dated<'r>, Reason> {
     let terms = rulebook.terms(raw.created_at)?;
-    Ok(Dated { raw, terms, edition: editions.in_force_or_first(raw.created_at) })
+    Ok(Dated { raw, terms, edition: editions.on(raw.created_at) })
 }
 
 /// UNKNOWN_PROVINCE, then MISSING_DISTRICT (only in `Legacy`, where the ward is not used).

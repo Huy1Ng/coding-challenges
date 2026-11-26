@@ -27,9 +27,9 @@ impl Lane {
 
 /// Written once for every edition: the provinces and regions come from `e`, the locality from the scheme (a district or a ward).
 fn lane<L: Scheme>(e: &impl Grouping, a: &L, b: &L) -> Lane {
-    let (pa, pb) = (e.province(a.depot()), e.province(b.depot()));
-    if pa != pb {
-        return if e.region(pa) == e.region(pb) { Lane::SameRegion } else { Lane::CrossRegion };
+    let (pa, pb) = (e.place(a.depot()), e.place(b.depot()));
+    if pa.province != pb.province {
+        return if pa.region == pb.region { Lane::SameRegion } else { Lane::CrossRegion };
     }
     if a.locality() == b.locality() { Lane::Local } else { Lane::SameProvince }
 }
@@ -80,27 +80,29 @@ impl Wards2025 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::edition::{DistrictId, ProvinceId, RegionId, WardId};
+    use crate::edition::{DistrictId, Place, ProvinceId, RegionId, WardId};
 
     /// Bình Dương (0) and Hồ Chí Minh (1) in the south, Hà Nội (2) in the north. Bình Dương joins Hồ Chí Minh in `Wards2025`.
     fn world() -> (Geo, Legacy, Wards2025, [Depot; 3]) {
-        let [bd, hcm, hn] = [0, 1, 2].map(Depot::new);
-        let regions = vec![RegionId::new(0), RegionId::new(0), RegionId::new(1)];
-        let province_of = [1, 1, 2].map(ProvinceId::new).to_vec();
-        let wards = Wards2025::new(province_of, regions.clone());
-        (Geo::new(3, &[(bd, hcm, Km(30))]), Legacy::new(regions), wards, [bd, hcm, hn])
+        let [bd, hcm, hn] = [0, 1, 2].map(|i| Depot::new(i).unwrap());
+        let place = |p, r| Place { province: ProvinceId::new(p).unwrap(), region: RegionId::new(r).unwrap() };
+        let legacy = Legacy::new(vec![place(0, 0), place(1, 0), place(2, 1)]);
+        let wards = Wards2025::new(vec![place(1, 0), place(1, 0), place(2, 1)]);
+        (Geo::new(3, &[(bd, hcm, Km(30))]), legacy, wards, [bd, hcm, hn])
     }
 
     #[test]
     fn the_lane_compares_new_provinces_and_distance_runs_from_the_depots() {
         let (geo, _, wards, [bd, hcm, hn]) = world();
-        let thu_dau_mot = Wards2025Address::new(bd, WardId::new(0)); // a ward of Hồ Chí Minh, from Bình Dương
-        let sai_gon = Wards2025Address::new(hcm, WardId::new(1));
+        let ward = |i| WardId::new(i).unwrap();
+        let thu_dau_mot = Wards2025Address::new(bd, ward(0)); // a ward of Hồ Chí Minh, from Bình Dương
+        let sai_gon = Wards2025Address::new(hcm, ward(1));
         let leg = wards.leg(&geo, thu_dau_mot, sai_gon);
         assert_eq!(leg.lane(), Lane::SameProvince); // both in Hồ Chí Minh now
         assert_eq!((leg.origin(), leg.km()), (bd, Some(Km(30)))); // but the road starts in Bình Dương
         assert_eq!(wards.leg(&geo, thu_dau_mot, thu_dau_mot).lane(), Lane::Local);
-        assert_eq!(wards.leg(&geo, thu_dau_mot, Wards2025Address::new(hn, WardId::new(2))).lane(), Lane::CrossRegion);
+        let ha_noi = Wards2025Address::new(hn, ward(2));
+        assert_eq!(wards.leg(&geo, thu_dau_mot, ha_noi).lane(), Lane::CrossRegion);
     }
 
     #[test]

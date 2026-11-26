@@ -8,7 +8,6 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-nonempty = "0.12"
 quote-core = { path = "quote-core" }
 quote-service = { path = "quote-service" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
@@ -22,7 +21,7 @@ time = { version = "0.3", default-features = false, features = ["parsing", "macr
 overflow-checks = true
 panic = "abort"
 
-# No panics: failures are values (`Result`, `Option`), never a crash.
+# No relying on panics: a failure in the data or input is a value (`Result`), never a crash. Indexing by id is allowed: an id out of its table is a bug, and a bug may panic.
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
@@ -30,4 +29,3 @@ panic = "deny"
 unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
-indexing_slicing = "deny"

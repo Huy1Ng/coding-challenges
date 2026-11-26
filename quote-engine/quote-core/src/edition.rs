@@ -6,6 +6,7 @@ Every edition is named in code. A redraw is a new struct and a new `Edition` var
 */
 
 use std::fmt::Debug;
+use std::num::TryFromIntError;
 
 use super::geo::Depot;
 
@@ -18,8 +19,9 @@ pub struct ProvinceId(u16);
 pub struct RegionId(u8);
 
 impl ProvinceId {
-    pub fn new(i: usize) -> Self {
-        ProvinceId(i as u16)
+    /// Fails past the last id a `u16` holds: the loader stops there.
+    pub fn new(i: usize) -> Result<Self, TryFromIntError> {
+        u16::try_from(i).map(ProvinceId)
     }
     pub fn index(self) -> usize {
         self.0 as usize
@@ -27,8 +29,9 @@ impl ProvinceId {
 }
 
 impl RegionId {
-    pub fn new(i: usize) -> Self {
-        RegionId(i as u8)
+    /// Fails past the last id a `u8` holds: the loader stops there.
+    pub fn new(i: usize) -> Result<Self, TryFromIntError> {
+        u8::try_from(i).map(RegionId)
     }
     pub fn index(self) -> usize {
         self.0 as usize
@@ -44,68 +47,60 @@ pub enum Edition {
     Wards2025(Wards2025),
 }
 
-/// 63 provinces, addressed by province and district. Every depot is its own province.
+/// Where a depot sits in one edition: its province, and that province's region. Both always: a province without a region is not data an edition can hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Place {
+    pub province: ProvinceId,
+    pub region: RegionId,
+}
+
+/// 63 provinces, addressed by province and district. Every depot is its own province; the loader builds the places that way.
 #[derive(Debug)]
 pub struct Legacy {
-    region_of: Vec<RegionId>, // entry `i` is the region of `ProvinceId(i)`
+    places: Vec<Place>, // entry `i` is the place of `Depot(i)`
 }
 
 /// 34 provinces, addressed by province and ward (mapping.csv).
 #[derive(Debug)]
 pub struct Wards2025 {
-    province_of: Vec<ProvinceId>, // entry `i` is the province of `Depot(i)`
-    region_of: Vec<RegionId>,     // entry `i` is the region of `ProvinceId(i)`
+    places: Vec<Place>, // entry `i` is the place of `Depot(i)`
 }
 
 impl Legacy {
-    pub fn new(region_of: Vec<RegionId>) -> Self {
-        Legacy { region_of }
+    pub fn new(places: Vec<Place>) -> Self {
+        Legacy { places }
     }
 }
 
 impl Wards2025 {
-    pub fn new(province_of: Vec<ProvinceId>, region_of: Vec<RegionId>) -> Self {
-        Wards2025 { province_of, region_of }
+    pub fn new(places: Vec<Place>) -> Self {
+        Wards2025 { places }
     }
 }
 
-/// What every edition says about depots: which province each is in, and which region each province is in. Crate-private plumbing: the lane and the hub ask it.
+/// What every edition says about depots: where each sits. Crate-private plumbing: the lane and the hub ask it.
 pub(crate) trait Grouping {
-    /// A depot from another data folder stays where it is.
-    fn province(&self, d: Depot) -> ProvinceId;
-    /// `None` only for an id from another data folder.
-    fn region(&self, p: ProvinceId) -> Option<RegionId>;
+    /// Total: the loader builds every edition over every depot. A depot of another data folder panics: a bug, not data.
+    fn place(&self, d: Depot) -> Place;
 }
 
 impl Grouping for Legacy {
-    fn province(&self, d: Depot) -> ProvinceId {
-        ProvinceId::new(d.index())
-    }
-    fn region(&self, p: ProvinceId) -> Option<RegionId> {
-        self.region_of.get(p.index()).copied()
+    fn place(&self, d: Depot) -> Place {
+        self.places[d.index()]
     }
 }
 
 impl Grouping for Wards2025 {
-    fn province(&self, d: Depot) -> ProvinceId {
-        self.province_of.get(d.index()).copied().unwrap_or(ProvinceId::new(d.index()))
-    }
-    fn region(&self, p: ProvinceId) -> Option<RegionId> {
-        self.region_of.get(p.index()).copied()
+    fn place(&self, d: Depot) -> Place {
+        self.places[d.index()]
     }
 }
 
 impl Grouping for Edition {
-    fn province(&self, d: Depot) -> ProvinceId {
+    fn place(&self, d: Depot) -> Place {
         match self {
-            Edition::Legacy(e) => e.province(d),
-            Edition::Wards2025(e) => e.province(d),
-        }
-    }
-    fn region(&self, p: ProvinceId) -> Option<RegionId> {
-        match self {
-            Edition::Legacy(e) => e.region(p),
-            Edition::Wards2025(e) => e.region(p),
+            Edition::Legacy(e) => e.place(d),
+            Edition::Wards2025(e) => e.place(d),
         }
     }
 }
@@ -135,8 +130,9 @@ impl DistrictId {
 }
 
 impl WardId {
-    pub fn new(i: usize) -> Self {
-        WardId(i as u32)
+    /// Fails past the last id a `u32` holds: the loader stops there.
+    pub fn new(i: usize) -> Result<Self, TryFromIntError> {
+        u32::try_from(i).map(WardId)
     }
 }
 
@@ -191,13 +187,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_edition_says_which_province_a_depot_is_in() {
-        let regions = vec![RegionId::new(0); 2];
-        let legacy = Edition::Legacy(Legacy::new(regions.clone()));
-        let wards = Edition::Wards2025(Wards2025::new(vec![ProvinceId::new(1); 2], regions));
-        let bd = Depot::new(0);
-        assert_eq!(legacy.province(bd), ProvinceId::new(0));
-        assert_eq!(wards.province(bd), ProvinceId::new(1)); // Bình Dương joins Hồ Chí Minh
-        assert_eq!(wards.region(ProvinceId::new(1)), Some(RegionId::new(0)));
+    fn an_edition_says_where_a_depot_sits() {
+        let place = |p, r| Place { province: ProvinceId::new(p).unwrap(), region: RegionId::new(r).unwrap() };
+        let legacy = Edition::Legacy(Legacy::new(vec![place(0, 0), place(1, 0)]));
+        let wards = Edition::Wards2025(Wards2025::new(vec![place(1, 0); 2])); // Bình Dương joins Hồ Chí Minh
+        let bd = Depot::new(0).unwrap();
+        assert_eq!(legacy.place(bd), place(0, 0));
+        assert_eq!(wards.place(bd), place(1, 0));
+    }
+
+    #[test]
+    fn an_id_past_its_width_is_none() {
+        assert_eq!(RegionId::new(255), Ok(RegionId(255)));
+        assert!(RegionId::new(256).is_err());
+        assert!(ProvinceId::new(65_536).is_err());
     }
 }

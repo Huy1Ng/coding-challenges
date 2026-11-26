@@ -6,7 +6,7 @@ use time::Date;
 
 use super::geo::Depot;
 use super::leg::{Lane, Leg};
-use super::rules::{Blocks, Fees, FuelRule, Service, SurchargeRule, Terms};
+use super::rules::{Blocks, Fees, FuelRule, Routing, Service, SurchargeRule, Terms};
 use super::{Days, Dong, Grams, Km, Rejection, Vehicle};
 
 // Money stays in whole dong and saturates instead of overflowing: only an absurd parcel gets near `u64::MAX`, and TOO_HEAVY rejects it right after pricing, so a saturated amount is never printed.
@@ -95,11 +95,13 @@ struct Route {
 
 /// Before the distance rule starts, by lane: the lane's vehicle, no extra days. From then, by road distance between the two depots (NO_ROUTE if none).
 fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection> {
-    let Some(rule) = terms.distance_rule() else {
-        return Ok(Route { distance: Distance::ByLane, vehicle: by_lane, extra_days: Days(0) });
-    };
-    let km = leg.km().ok_or(Rejection::NoRoute)?;
-    Ok(Route { distance: Distance::ByRoad(km), vehicle: rule.vehicle(km), extra_days: rule.extra_days(km) })
+    match terms.routing() {
+        Routing::ByLane => Ok(Route { distance: Distance::ByLane, vehicle: by_lane, extra_days: Days(0) }),
+        Routing::ByRoad(rule) => {
+            let km = leg.km().ok_or(Rejection::NoRoute)?;
+            Ok(Route { distance: Distance::ByRoad(km), vehicle: rule.vehicle(km), extra_days: rule.extra_days(km) })
+        }
+    }
 }
 
 // ---- The steps
@@ -209,7 +211,7 @@ mod tests {
 
     #[test]
     fn base_fee_counts_started_blocks() {
-        let blocks = Blocks::new(Grams(1000), Grams(500)).unwrap();
+        let blocks = Blocks::new(Grams(1000), n(500));
         let f = rate(30_000, 5_000);
         assert_eq!(base_fee(&f, &blocks, ChargeableGrams(Grams(800))), Dong(30_000));
         assert_eq!(base_fee(&f, &blocks, ChargeableGrams(Grams(1000))), Dong(30_000));

@@ -94,18 +94,20 @@ pub fn process(
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::collections::BTreeMap;
+    use std::num::{NonZeroU32, NonZeroU64};
 
-    use time::Date;
     use time::macros::date;
 
     use super::*;
-    use calendar::Effective;
     use dispatch::{CapacityBoard, Hub};
-    use edition::{DistrictId, Legacy, LegacyAddress, ProvinceId, RegionId, Wards2025};
+    use edition::{DistrictId, Legacy, LegacyAddress, Place, ProvinceId, RegionId, Wards2025};
     use geo::{Depot, Geo};
     use pricing::Parcel;
-    use rules::{Blocks, DistanceRule, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Rulebook, Service, SurchargeRule};
+    use rules::{
+        Blocks, DistanceRule, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Posted, Routing, Rulebook, Service,
+        SurchargeRule,
+    };
 
     /** The whole flow on order-0001 of the worked examples: 1,500 g from Bình Dương to Hồ Chí Minh on 2025-06-30. A tutorial: it builds every input from public constructors, the way `load` and the edge do.
 
@@ -114,21 +116,19 @@ mod tests {
     #[test]
     fn process_prices_quotes_and_books_order_0001() {
         // The tables, built once per run.
-        let (binh_duong, ho_chi_minh) = (ProvinceId::new(0), ProvinceId::new(1));
-        let south = RegionId::new(0);
-        let on = |from, value| Effective { from, value };
-        let fuel =
-            Schedule::new(vec![on(date!(2025 - 06 - 26), FuelBoard { petrol: Dong(21_507), diesel: Dong(19_707) })]);
-        let distance = Schedule::new(vec![Effective {
-            from: date!(2025 - 09 - 01),
-            value: DistanceRule::new(Km(100), Km(200)).unwrap(),
-        }]);
-        let wards = Wards2025::new(vec![ho_chi_minh; 2], vec![south; 2]); // Bình Dương joins Hồ Chí Minh
-        let editions = Schedule::new(vec![
-            Effective { from: Date::MIN, value: Edition::Legacy(Legacy::new(vec![south; 2])) },
-            Effective { from: date!(2025 - 07 - 01), value: Edition::Wards2025(wards) },
-        ])
-        .unwrap();
+        let (binh_duong, ho_chi_minh) = (ProvinceId::new(0).unwrap(), ProvinceId::new(1).unwrap());
+        let south = RegionId::new(0).unwrap();
+        let posted = Posted::Board(FuelBoard { petrol: Dong(21_507), diesel: Dong(19_707) });
+        let fuel = Schedule::new(Posted::NotYet, BTreeMap::from([(date!(2025 - 06 - 26), posted)]));
+        let rule = DistanceRule::new(Km(100), NonZeroU32::new(200).unwrap());
+        let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(date!(2025 - 09 - 01), Routing::ByRoad(rule))]));
+        let place = |province| Place { province, region: south };
+        let legacy = Legacy::new(vec![place(binh_duong), place(ho_chi_minh)]);
+        let wards = Wards2025::new(vec![place(ho_chi_minh); 2]); // Bình Dương joins Hồ Chí Minh
+        let editions = Schedule::new(
+            Edition::Legacy(legacy),
+            BTreeMap::from([(date!(2025 - 07 - 01), Edition::Wards2025(wards))]),
+        );
         let geo = Geo::new(2, &[]);
         let service = |first, extra, vehicle, transit| Service {
             first_block_fee: Dong(first),
@@ -137,7 +137,7 @@ mod tests {
             transit_days: Days(transit),
         };
         let fees = Fees {
-            blocks: Blocks::new(Grams(1000), Grams(500)).unwrap(),
+            blocks: Blocks::new(Grams(1000), NonZeroU64::new(500).unwrap()),
             lanes: Lanes {
                 local: service(15_000, 3_000, Vehicle::Motorbike, 0),
                 same_province: service(22_000, 4_000, Vehicle::Motorbike, 1),
@@ -150,19 +150,19 @@ mod tests {
             },
             surcharge: SurchargeRule { per_step: 3, cap: 15 },
         };
-        let rulebook = Rulebook::new(fees, fuel.unwrap(), distance.unwrap());
-        let mut board = CapacityBoard::new(2, 1);
-        board.set(Hub::Province(binh_duong), Grams(60_000)).unwrap();
-        board.set(Hub::Province(ho_chi_minh), Grams(60_000)).unwrap();
-        board.set(Hub::Region(south), Grams(500_000)).unwrap();
-        let boards = Schedule::new(vec![Effective { from: date!(2025 - 06 - 26), value: board }]).unwrap();
+        let rulebook = Rulebook::new(fees, fuel, routing);
+        let mut board = CapacityBoard::default();
+        board.set(Hub::Province(binh_duong), Grams(60_000));
+        board.set(Hub::Province(ho_chi_minh), Grams(60_000));
+        board.set(Hub::Region(south), Grams(500_000));
+        let boards = Schedule::new(board, BTreeMap::new()); // one board, so it covers every day
         let hubs = Hubs::new(boards, &editions);
 
         // The order, as the edge builds it from JSON.
         let terms = rulebook.terms(date!(2025 - 06 - 30)).unwrap();
-        let Edition::Legacy(legacy) = editions.in_force_or_first(terms.day()) else { panic!("before the merger") };
-        let from = LegacyAddress::new(Depot::new(0), DistrictId::new(0)); // Thủ Dầu Một, Bình Dương
-        let to = LegacyAddress::new(Depot::new(1), DistrictId::new(1)); // Quận 1, Hồ Chí Minh
+        let Edition::Legacy(legacy) = editions.on(terms.day()) else { panic!("before the merger") };
+        let from = LegacyAddress::new(Depot::new(0).unwrap(), DistrictId::new(0)); // Thủ Dầu Một, Bình Dương
+        let to = LegacyAddress::new(Depot::new(1).unwrap(), DistrictId::new(1)); // Quận 1, Hồ Chí Minh
         let parcel = Parcel::WeightOnly(NonZeroU64::new(1500).unwrap());
         let shipment = Shipment::new(legacy.leg(&geo, from, to), parcel);
 

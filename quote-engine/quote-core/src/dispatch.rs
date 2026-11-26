@@ -18,39 +18,21 @@ pub enum Hub {
     Region(RegionId),
 }
 
-/// One capacity board: the daily room of every hub. `None`: the hub is not on this board (retired by the merger).
+/// One capacity board: the daily room of every hub on it. A hub not on it (retired by the merger) has no room.
+#[derive(Default)]
 pub struct CapacityBoard {
-    motorbike: Vec<Option<Grams>>, // entry `i` is `Hub::Province(ProvinceId(i))`
-    truck: Vec<Option<Grams>>,     // entry `i` is `Hub::Region(RegionId(i))`
+    room: HashMap<Hub, Grams>,
 }
 
 impl CapacityBoard {
-    /// A board with no hub on it yet, for `provinces` motorbike hubs and `regions` truck hubs.
-    pub fn new(provinces: usize, regions: usize) -> Self {
-        CapacityBoard { motorbike: vec![None; provinces], truck: vec![None; regions] }
-    }
-
-    /// Puts `hub` on the board. `None` when the board has no such hub.
-    pub fn set(&mut self, hub: Hub, room: Grams) -> Option<()> {
-        *self.entry(hub)? = Some(room);
-        Some(())
+    /// Puts `hub` on the board, or changes its room.
+    pub fn set(&mut self, hub: Hub, room: Grams) {
+        self.room.insert(hub, room);
     }
 
     /// Daily room of `hub`. `None` when it is not on the board.
     fn get(&self, hub: Hub) -> Option<Grams> {
-        match hub {
-            Hub::Province(p) => self.motorbike.get(p.index()),
-            Hub::Region(r) => self.truck.get(r.index()),
-        }
-        .copied()
-        .flatten()
-    }
-
-    fn entry(&mut self, hub: Hub) -> Option<&mut Option<Grams>> {
-        match hub {
-            Hub::Province(p) => self.motorbike.get_mut(p.index()),
-            Hub::Region(r) => self.truck.get_mut(r.index()),
-        }
+        self.room.get(&hub).copied()
     }
 }
 
@@ -61,30 +43,29 @@ pub struct Hubs {
 }
 
 impl Hubs {
-    /// Cannot fail: nothing about the boards is checked here (see `quote`). The editions are asked only for their start days: besides the boards, the only days a hub can change.
+    /// Cannot fail: nothing about the boards is checked here (see `quote`). The editions are asked only for their last start: besides the boards, the only days a hub can change.
     pub fn new(boards: Schedule<CapacityBoard>, editions: &Schedule<Edition>) -> Self {
-        let settled = boards.starts().chain(editions.starts()).max().unwrap_or(Date::MIN); // never empty
+        let settled = boards.last_start().max(editions.last_start());
         Hubs { boards, settled }
     }
 
     /// Hubs follow provinces: the hub is the province, or its region, that the origin depot is in on `day`. So from a redraw an order uses the new province's hub, even when the order itself is older.
-    fn hub_on(&self, editions: &Schedule<Edition>, vehicle: Vehicle, origin: Depot, day: Date) -> Option<Hub> {
-        let edition = editions.in_force_or_first(day);
-        let province = edition.province(origin);
+    fn hub_on(&self, editions: &Schedule<Edition>, vehicle: Vehicle, origin: Depot, day: Date) -> Hub {
+        let place = editions.on(day).place(origin);
         match vehicle {
-            Vehicle::Motorbike => Some(Hub::Province(province)),
-            Vehicle::Truck => edition.region(province).map(Hub::Region),
+            Vehicle::Motorbike => Hub::Province(place.province),
+            Vehicle::Truck => Hub::Region(place.region),
         }
     }
 
     /// Daily room of `hub` on `day`. `None` when the hub is not on the board.
     fn room(&self, hub: Hub, day: Date) -> Option<Grams> {
-        self.boards.in_force_or_first(day).get(hub)
+        self.boards.on(day).get(hub)
     }
 
     /// Room of the hub that serves `origin` by `vehicle` on `day`. A hub that is not on the board has no room.
     fn room_for(&self, editions: &Schedule<Edition>, vehicle: Vehicle, origin: Depot, day: Date) -> Grams {
-        self.hub_on(editions, vehicle, origin, day).and_then(|hub| self.room(hub, day)).unwrap_or_default()
+        self.room(self.hub_on(editions, vehicle, origin, day), day).unwrap_or_default()
     }
 
     /// The heaviest parcel that can be quoted on `day`: the room on that day, or the room it settles at if smaller.
@@ -131,9 +112,10 @@ pub fn book(
     let Grams(g) = chargeable.into();
     let mut day = order_day;
     loop {
-        if let Some(hub) = hubs.hub_on(editions, vehicle, origin, day) {
+        let hub = hubs.hub_on(editions, vehicle, origin, day);
+        if let Some(room) = hubs.room(hub, day) {
             let after = Grams(ledger.taken.get(&(hub, day)).map_or(0, |t| t.0).saturating_add(g));
-            if after <= hubs.room_for(editions, vehicle, origin, day) {
+            if after <= room {
                 let promised = transit.after(day)?;
                 ledger.taken.insert((hub, day), after);
                 return Ok(Booking { lane, chargeable, price, distance, pickup: day, promised });
@@ -156,40 +138,40 @@ pub struct Booking {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::num::NonZeroU64;
 
     use time::macros::date;
 
     use super::*;
-    use crate::calendar::Effective;
-    use crate::edition::{Legacy, Wards2025};
+    use crate::edition::{Legacy, Place, Wards2025};
     use crate::pricing::Parcel;
     use crate::{Days, Dong};
 
-    /// The one depot, its own province, alone in its region. The redraw is far off, so it never moves the hub.
-    fn alone() -> Schedule<Edition> {
-        let regions = vec![RegionId::new(0)];
-        let wards = Wards2025::new(vec![ProvinceId::new(0)], regions.clone());
-        let editions = vec![
-            Effective { from: Date::MIN, value: Edition::Legacy(Legacy::new(regions)) },
-            Effective { from: date!(2030 - 01 - 01), value: Edition::Wards2025(wards) },
-        ];
-        Schedule::new(editions).unwrap()
+    fn province() -> ProvinceId {
+        ProvinceId::new(0).unwrap()
     }
 
-    /// Its motorbike hub has 60 kg a day from 06-26, then only 10 kg from 06-28: data that breaks the spec's promise that a hub never gets smaller.
+    fn region() -> RegionId {
+        RegionId::new(0).unwrap()
+    }
+
+    /// The one depot, its own province, alone in its region. The redraw is far off, so it never moves the hub.
+    fn alone() -> Schedule<Edition> {
+        let places = || vec![Place { province: province(), region: region() }];
+        let wards = Edition::Wards2025(Wards2025::new(places()));
+        Schedule::new(Edition::Legacy(Legacy::new(places())), BTreeMap::from([(date!(2030 - 01 - 01), wards)]))
+    }
+
+    /// Its motorbike hub has 60 kg a day, then only 10 kg from 06-28: data that breaks the spec's promise that a hub never gets smaller.
     fn shrinking(editions: &Schedule<Edition>) -> Hubs {
         let board = |kg: u64| {
-            let mut room = CapacityBoard::new(1, 1);
-            room.set(Hub::Province(ProvinceId::new(0)), Grams(kg * 1000)).unwrap();
-            room.set(Hub::Region(RegionId::new(0)), Grams(0)).unwrap();
+            let mut room = CapacityBoard::default();
+            room.set(Hub::Province(province()), Grams(kg * 1000));
+            room.set(Hub::Region(region()), Grams(0));
             room
         };
-        let boards = Schedule::new(vec![
-            Effective { from: date!(2025 - 06 - 26), value: board(60) },
-            Effective { from: date!(2025 - 06 - 28), value: board(10) },
-        ])
-        .unwrap();
+        let boards = Schedule::new(board(60), BTreeMap::from([(date!(2025 - 06 - 28), board(10))])); // the first board also covers the days before it
         Hubs::new(boards, editions)
     }
 
@@ -198,7 +180,7 @@ mod tests {
             lane: Lane::Local,
             distance: Distance::ByLane,
             vehicle: Vehicle::Motorbike,
-            origin: Depot::new(0),
+            origin: Depot::new(0).unwrap(),
             day,
             chargeable: Parcel::WeightOnly(NonZeroU64::new(kg * 1000).unwrap()).chargeable(),
             price: Price { base: Dong(0), surcharge: Dong(0) },
@@ -210,7 +192,7 @@ mod tests {
     fn the_ceiling_is_the_room_it_settles_at_when_that_is_smaller() {
         let editions = alone();
         let hubs = shrinking(&editions);
-        let ceiling = |day| hubs.ceiling(&editions, Vehicle::Motorbike, Depot::new(0), day);
+        let ceiling = |day| hubs.ceiling(&editions, Vehicle::Motorbike, Depot::new(0).unwrap(), day);
         assert_eq!(ceiling(date!(2025 - 06 - 26)), Grams(10_000)); // 60 kg that day, but it settles at 10
         assert_eq!(ceiling(date!(2025 - 06 - 20)), Grams(10_000)); // before the first board: the first board covers it
     }
