@@ -102,9 +102,10 @@ quote-engine/              (repo root: ../quote-engine)
     geo.rs         substrate, space: ProvinceId (an old province: a place), Geo (road km), shortest_km (Dijkstra)
     boundary.rs    containers, space (spec 2.4): RegionId, Province { region, merge_into }, Boundaries { merger, provinces }
                    → form (AddressForm), region, new_province, province_on; Scheme/Legacy/Current, DistrictId, WardId
-    leg.rs         one order's two addresses reduced: Lane, PerLane, Delivery, Leg (lane, origin, road km)
-    rules.rs       dated facts (spec 2.2 step 3, 2.5): Fuel, FuelBoard, RoadRules, Rules { fuel, roads: Timelines } → terms (Terms)
-    pricing.rs     spec 2.2: Fees (money only: Blocks, PerLane<Rate>, PerVehicle<FuelRule>, SurchargeRule), Parcel + ChargeableGrams, Shipment, Route + route (private),
+    leg.rs         one order's two addresses reduced: Lane, Leg (lane, origin, road km)
+    rules.rs       facts (spec 2.2, 2.5): Fees { Blocks, Lanes (a Service per lane), FuelRules, SurchargeRule }, Fuel, FuelBoard, RoadRules,
+                   Rules { fees, fuel, roads: Timelines } → fees(), terms (Terms)
+    pricing.rs     spec 2.2: Parcel + ChargeableGrams, Shipment, Route + route (private),
                    Distance, base_fee, surcharge, Price + RoundedTotal, Priced; stage price()
     dispatch.rs    spec 2.3: HubRoom, Hubs (capacity boards; which province or region a hub stands for is read from Boundaries), Ledger, Quote(Priced), Booking;
                    stages quote() (TOO_HEAVY) and book()
@@ -135,7 +136,7 @@ The data comes in three layers, each built on the ones before:
 | --- | --- | --- |
 | substrate: never changes | places and roads (`Geo`) | days (`calendar`: `Date`, `Days`) |
 | containers: group the substrate | boundaries: region, province before and after the merger, district or ward (`Boundaries`, `Scheme`) | effective periods: `Timeline<T>`, a board from its day until the next; the merger date |
-| facts: live inside the containers | fees and deliveries per lane, hub room per boundary unit | fuel boards, the distance rule, capacity boards, each for a period |
+| facts: live inside the containers | a service per lane (fees, vehicle, transit), hub room per boundary unit | fuel boards, the distance rule, capacity boards, each for a period |
 
 `Terms` is the facts resolved on one order date. A lane is a relation between two addresses' boundaries, which is why fees per lane sit on top of `Boundaries`.
 
@@ -151,18 +152,19 @@ pub struct Boundaries {           // boundary.rs, containers: how provinces grou
     provinces: Vec<Province>,     //   in provinces.json order, ProvinceId(i) is entry i
 }
 pub struct Province { pub region: RegionId, pub merge_into: ProvinceId }   // regions.json; mapping.csv (merge_into: itself when the merger kept it)
-pub struct Rules {                // rules.rs, dated facts: one lookup for both, the latest board on or before the order date
+pub struct Rules {                // rules.rs, every pricing fact; the dated ones share one lookup, the latest board on or before the order date
+    fees: Fees,                   //   fees.json, not dated yet
     fuel: Timeline<FuelBoard>,    //   fuel-prices.json
     roads: Timeline<RoadRules>,   //   roads.json: one board, from effective_from (motorbike_max_km, extra_day_km)
 }
-pub struct Fees {                 // pricing.rs: from fees.json, money only
-    pub blocks: Blocks, pub rates: PerLane<Rate>, pub fuel: PerVehicle<FuelRule>, pub surcharge: SurchargeRule,
+pub struct Fees { pub blocks: Blocks, pub lanes: Lanes, pub fuel: FuelRules, pub surcharge: SurchargeRule }
+pub struct Lanes { pub local: Service, pub same_province: Service, pub same_region: Service, pub cross_region: Service }   // get(Lane), exhaustive
+pub struct Service {              // one row of fees.json `lanes`, as the file has it
+    pub first_block_fee: Dong, pub per_extra_block_fee: Dong,
+    pub vehicle: Vehicle,         //   before the roads date
+    pub transit_days: Days,       //   the lane's own; the distance rule adds extra days on top
 }
-pub struct Rate { pub first_block: Dong, pub per_extra_block: Dong }
-pub struct Delivery { pub vehicle: Vehicle, pub transit: Days }   // leg.rs: how a lane delivers, also from fees.json; not a fee
-pub type Deliveries = PerLane<Delivery>;
-pub struct PerLane<T> { pub local: T, pub same_province: T, pub same_region: T, pub cross_region: T }   // leg.rs; get(Lane), exhaustive
-pub struct PerVehicle<T> { pub motorbike: T, pub truck: T }                                         // lib.rs; get(Vehicle)
+pub struct FuelRules { pub motorbike: FuelRule, pub truck: FuelRule }   // get(Vehicle), exhaustive
 pub struct FuelRule { pub fuel: Fuel, pub reference: Dong }   // what it burns; the price the surcharge starts above
 pub struct Hubs {                 // dispatch.rs
     boards: Timeline<HubRoom>,    //   capacity.json
@@ -176,7 +178,7 @@ pub struct HubRoom { motorbike: Vec<Option<Grams>>, truck: Vec<Option<Grams>> } 
 | `rules.terms(day)` | `Rules` |
 | `bounds.form(day)` | `Boundaries` |
 | `Leg::new(&geo, &bounds, from, to)` | `Geo` (km), `Boundaries` (lane) |
-| `core::price(&terms, &fees, &deliveries, shipment)` | `Fees`, `Deliveries` |
+| `core::price(&terms, rules.fees(), shipment)` | `Fees` |
 | `core::quote(&hubs, &bounds, priced)` | `Hubs`, `Boundaries` |
 | `core::book(&mut ledger, &hubs, &bounds, quote)` | `Hubs`, `Boundaries` |
 
@@ -315,7 +317,7 @@ An earlier cut kept `Routing(Mode)` with `vehicle()`, `extra_days()` and `distan
 
 ### 5.6 Lifetimes
 
-Core types have **no lifetime parameters**. Everything they hold is owned and small (`Copy` ids, numbers, `FuelBoard`, `RoadRules`). The distance matrix, boundaries and fee tables are passed as `&Geo` / `&Boundaries` / `&Fees` / `&Deliveries` / `&Hubs` arguments, not stored in values.
+Core types have **no lifetime parameters**. Everything they hold is owned and small (`Copy` ids, numbers, `FuelBoard`, `RoadRules`). The distance matrix, boundaries and fee tables are passed as `&Geo` / `&Boundaries` / `&Fees` / `&Hubs` arguments, not stored in values.
 
 Only the edge borrows: `RawOrder<'a>` points into the current input line, so strings are not copied. It lives for one loop iteration and is gone before the core runs, because the core receives ids, not strings.
 
@@ -330,14 +332,14 @@ Only the edge borrows: `RawOrder<'a>` points into the current input line, so str
 | `book` | a `Quote`, routed to its hub | `Booking`: with its pickup and promised days | the ledger, in arrival order | `OutOfCalendar`: a machine error, the run stops |
 
 ```rust
-pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, s: Shipment) -> Result<Priced, Rejection>;
+pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, Rejection>;
 pub fn quote(hubs: &Hubs, bounds: &Boundaries, priced: Priced) -> Result<Quote, Rejection>;
 pub fn book(ledger: &mut Ledger, hubs: &Hubs, bounds: &Boundaries, quote: Quote) -> Result<Booking, OutOfCalendar>;
 
 /// The whole flow for one order, in one process.
-pub fn process(ledger: &mut Ledger, terms: &Terms, fees: &Fees, deliveries: &Deliveries, bounds: &Boundaries, hubs: &Hubs, s: Shipment)
+pub fn process(ledger: &mut Ledger, terms: &Terms, fees: &Fees, bounds: &Boundaries, hubs: &Hubs, s: Shipment)
     -> Result<Booking, NotBooked> {
-    let priced = price(terms, fees, deliveries, s)?;
+    let priced = price(terms, fees, s)?;
     let quote = quote(hubs, bounds, priced)?;
     Ok(book(ledger, hubs, bounds, quote)?)
 }
@@ -355,24 +357,24 @@ Inside:
 ```rust
 // pricing.rs: vocabulary and the stage `Shipment → Priced`
 fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection>;    // NO_ROUTE; private
-pub fn base_fee(rate: &Rate, blocks: &Blocks, g: ChargeableGrams) -> Dong;           // first + started extra blocks
+pub fn base_fee(service: &Service, blocks: &Blocks, g: ChargeableGrams) -> Dong;     // first + started extra blocks
 pub fn surcharge(base: Dong, price: Dong, rule: &FuelRule, s: &SurchargeRule) -> Dong; // floor
 pub struct Priced { .. }               // opaque outside the core: only `price` builds it
 
 pub struct Shipment { leg: Leg, parcel: Parcel }   // private fields: only `price`, next to it, takes it apart
 
 /// Stage: spec 2.2, one line per step
-pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, s: Shipment) -> Result<Priced, Rejection> {
+pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, Rejection> {
     let Shipment { leg, parcel } = s;
     let lane      = leg.lane();
-    let delivery  = deliveries.get(lane);
-    let Route { distance, vehicle, extra_days } = route(terms, &leg, delivery.vehicle)?;   // NO_ROUTE
+    let service   = fees.lanes.get(lane);
+    let Route { distance, vehicle, extra_days } = route(terms, &leg, service.vehicle)?;    // NO_ROUTE
     let g         = parcel.chargeable();
-    let base      = base_fee(fees.rates.get(lane), &fees.blocks, g);
+    let base      = base_fee(service, &fees.blocks, g);
     let fuel      = fees.fuel.get(vehicle);
     let surcharge = surcharge(base, terms.fuel().price(fuel.fuel), fuel, &fees.surcharge);
     Ok(Priced { lane, distance, vehicle, origin: leg.origin(), day: terms.day(), chargeable: g,
-                price: Price { base, surcharge }, transit: delivery.transit + extra_days })
+                price: Price { base, surcharge }, transit: service.transit_days + extra_days })
 }
 
 // dispatch.rs: vocabulary and the stages `Priced → Quote` and `Quote → Booking`
@@ -405,7 +407,7 @@ The run layer chains the steps in spec order:
 
 ```rust
 let (terms, shipment) = build::shipment(rules, bounds, places, names, geo, &raw)?;  // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
-match core::process(&mut ledger, &terms, fees, deliveries, bounds, hubs, shipment) {
+match core::process(&mut ledger, &terms, rules.fees(), bounds, hubs, shipment) {
     Ok(booking) => Ok(booking),
     Err(NotBooked::Rejected(r)) => Err(Reason::from(r)),                    // NO_ROUTE, TOO_HEAVY: an output line
     Err(NotBooked::OutOfCalendar) => return Err(io::Error::other(OutOfCalendar)),  // the run stops
@@ -775,7 +777,7 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 | `Era<L>`, `Shipment<L>`, `AnyShipment` | `Terms`, `Boundaries::form` → `AddressForm`, `Leg::new<L: Scheme>`, `Shipment { leg, parcel }` | the merger is data, not a core concept (section 5.3) |
 | `Plan` → `Quote` (output record) | `Quote` (priced, ready) → `Booking` (with days) | two concerns: the order makes a quote, the capacity makes a booking (section 6) |
 | `Outcome::{Quoted, Rejected}` | `Result<Booking, Reason>` | the rejection is already the `Err` value everywhere else |
-| `Fees { lanes: [LaneFee; 4], fuel: [FuelRule; 2] }` (order in a comment) | `Fees { blocks, rates: PerLane<Rate>, fuel: PerVehicle<FuelRule>, surcharge }` and `Deliveries = PerLane<Delivery { vehicle, transit }>` | shaped by concern, not by `fees.json`: `LaneFee` mixed money (rate) with how the lane delivers (vehicle, transit), so `Fees` held things that are not fees. `load` splits the file; `PerLane` / `PerVehicle` are built by name and looked up with an exhaustive `match` |
+| `Fees { lanes: [LaneFee; 4], fuel: [FuelRule; 2] }` (order in a comment) | `Fees { blocks, lanes: Lanes, fuel: FuelRules, surcharge }`, `Lanes` holding one `Service { first_block_fee, per_extra_block_fee, vehicle, transit_days }` per lane | shaped like `fees.json`: one row per lane, named fields instead of array positions, looked up with an exhaustive `match`. An earlier cut split each row into two generic tables (`PerLane<Rate>`, `PerLane<Delivery>`) to keep money apart from delivery; the reader had to rebuild the table from three generic pieces, and only one four-arm `match` was shared |
 | `Parcel { weight, dims: Option<Dims> }` | `Parcel::{WeightOnly, Measured}` | named cases instead of an `Option` |
 | `PerProvince<T>`, `PerRegion<T>` (`PerId<K, T>` + an `Id` trait): one parallel column per fact | `Boundaries { provinces: Vec<Province { region, merge_into }> }`; `HubRoom` keyed by `Hub` | one table that an id is a row of, instead of columns spread over modules that line up only by load order. `HubRoom` takes a `Hub`, so a `RegionId` still cannot reach the motorbike column |
 | the edge's checks in one function, kept in order by care | `edge/checks.rs` typestate: `dated → located → measured → resolved` | the spec fixes the order and prints the first failure, so a reordering is a compile error |

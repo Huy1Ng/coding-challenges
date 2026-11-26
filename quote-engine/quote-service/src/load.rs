@@ -17,10 +17,11 @@ use quote_core::boundary::{Boundaries, Current, Province, RegionId, WardId};
 use quote_core::calendar::Timeline;
 use quote_core::dispatch::{Hub, HubRoom, Hubs};
 use quote_core::geo::{Geo, ProvinceId};
-use quote_core::leg::{Deliveries, Delivery, Lane, PerLane};
-use quote_core::pricing::{Blocks, Fees, FuelRule, Rate, SurchargeRule};
-use quote_core::rules::{Fuel, FuelBoard, RoadRules, Rules};
-use quote_core::{Days, Dong, Grams, Km, PerVehicle, Vehicle};
+use quote_core::leg::Lane;
+use quote_core::rules::{
+    Blocks, Fees, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, RoadRules, Rules, Service, SurchargeRule,
+};
+use quote_core::{Days, Dong, Grams, Km, Vehicle};
 use time::Date;
 
 #[derive(Debug)]
@@ -45,8 +46,6 @@ pub struct DataFolder {
     pub rules: Rules,
     pub bounds: Boundaries,
     pub geo: Geo,
-    pub fees: Fees,
-    pub deliveries: Deliveries,
     pub hubs: Hubs,
     pub places: Places,
 }
@@ -66,7 +65,7 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let (region_of, regions) = regions(&names, json(dir, "regions.json")?)?;
     let region = |name: &str| regions.get(name).copied().ok_or_else(|| LoadError(format!("unknown region {name}")));
 
-    let (fees, deliveries) = fees(json(dir, "fees.json")?)?;
+    let fees = fees(json(dir, "fees.json")?)?;
     let fuel = fuel_boards(json(dir, "fuel-prices.json")?)?;
     let mapping = mapping(&read(dir, "mapping.csv")?, &province)?;
     let capacity = capacity(json(dir, "capacity.json")?, names.len(), regions.len(), &province, &region)?;
@@ -88,12 +87,10 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
         return fail("roads.json: no distance rule"); // one board: cannot fail
     };
     Ok(DataFolder {
-        rules: Rules::new(fuel, road_rules),
+        rules: Rules::new(fees, fuel, road_rules),
         hubs: Hubs::new(capacity, &bounds),
         bounds,
         geo: Geo::new(names.len(), &roads.edges),
-        fees,
-        deliveries,
         places,
     })
 }
@@ -153,17 +150,19 @@ struct FuelFile {
     reference_price: u64,
 }
 
-/// `fees.json` holds two concerns per lane: its rate (money) and how it delivers (vehicle, transit). The file's shape stays here; the core gets them apart.
-fn fees(f: FeesFile) -> Result<(Fees, Deliveries)> {
-    let lane = |l: Lane| f.lanes.get(l.as_str()).ok_or_else(|| LoadError(format!("fees.json: no lane {}", l.as_str())));
-    let rates = per_lane(|l| {
-        let x = lane(l)?;
-        Ok(Rate { first_block: Dong(x.first_block), per_extra_block: Dong(x.per_extra_block) })
-    })?;
-    let deliveries = per_lane(|l| {
-        let x = lane(l)?;
-        Ok(Delivery { vehicle: vehicle(&x.vehicle)?, transit: Days(x.transit_days) })
-    })?;
+/// `fees.json`: one `Service` per lane, one `FuelRule` per vehicle.
+fn fees(f: FeesFile) -> Result<Fees> {
+    let service = |l: Lane| -> Result<Service> {
+        let Some(x) = f.lanes.get(l.as_str()) else {
+            return fail(format!("fees.json: no lane {}", l.as_str()));
+        };
+        Ok(Service {
+            first_block_fee: Dong(x.first_block),
+            per_extra_block_fee: Dong(x.per_extra_block),
+            vehicle: vehicle(&x.vehicle)?,
+            transit_days: Days(x.transit_days),
+        })
+    };
     let fuel = |v: &str| -> Result<FuelRule> {
         let Some(x) = f.fuel.get(v) else {
             return fail(format!("fees.json: no fuel for {v}"));
@@ -178,22 +177,16 @@ fn fees(f: FeesFile) -> Result<(Fees, Deliveries)> {
     let Some(blocks) = Blocks::new(Grams(f.first_block_g), Grams(f.extra_block_g)) else {
         return fail("fees.json: extra_block_g must be positive");
     };
-    let fees = Fees {
+    Ok(Fees {
         blocks,
-        rates,
-        fuel: PerVehicle { motorbike: fuel("motorbike")?, truck: fuel("truck")? },
+        lanes: Lanes {
+            local: service(Lane::Local)?,
+            same_province: service(Lane::SameProvince)?,
+            same_region: service(Lane::SameRegion)?,
+            cross_region: service(Lane::CrossRegion)?,
+        },
+        fuel: FuelRules { motorbike: fuel("motorbike")?, truck: fuel("truck")? },
         surcharge: SurchargeRule { per_step: f.surcharge_percent_per_step, cap: f.cap_percent },
-    };
-    Ok((fees, deliveries))
-}
-
-/// One value per lane, each from `f`, by name.
-fn per_lane<T>(mut f: impl FnMut(Lane) -> Result<T>) -> Result<PerLane<T>> {
-    Ok(PerLane {
-        local: f(Lane::Local)?,
-        same_province: f(Lane::SameProvince)?,
-        same_region: f(Lane::SameRegion)?,
-        cross_region: f(Lane::CrossRegion)?,
     })
 }
 

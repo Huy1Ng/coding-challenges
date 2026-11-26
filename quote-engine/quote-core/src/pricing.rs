@@ -5,9 +5,9 @@ use std::num::NonZeroU64;
 use time::Date;
 
 use super::geo::ProvinceId;
-use super::leg::{Deliveries, Lane, Leg, PerLane};
-use super::rules::{Fuel, Terms};
-use super::{Days, Dong, Grams, Km, PerVehicle, Percent, Rejection, Vehicle};
+use super::leg::{Lane, Leg};
+use super::rules::{Blocks, Fees, FuelRule, Service, SurchargeRule, Terms};
+use super::{Days, Dong, Grams, Km, Rejection, Vehicle};
 
 // Money stays in whole dong and saturates instead of overflowing: only an absurd parcel gets near `u64::MAX`, and TOO_HEAVY rejects it right after pricing, so a saturated amount is never printed.
 
@@ -17,44 +17,6 @@ const VOLUMETRIC_DIVISOR: u128 = 5;
 const FUEL_STEP: u64 = 1_000;
 /// Spec 2.2 step 4: the total is rounded to the nearest 1,000 VND, half up.
 const TOTAL_STEP: u64 = 1_000;
-
-// ---- Fees (from fees.json): money only. Fuel prices are dated (`rules::FuelBoard`); how a lane delivers is `leg::Delivery`.
-
-pub struct Fees {
-    pub blocks: Blocks,
-    pub rates: PerLane<Rate>,
-    pub fuel: PerVehicle<FuelRule>,
-    pub surcharge: SurchargeRule,
-}
-
-/// The first block and the size of every extra block.
-pub struct Blocks {
-    first: Grams,
-    extra: NonZeroU64, // grams; it divides
-}
-
-impl Blocks {
-    pub fn new(first: Grams, extra: Grams) -> Option<Self> {
-        Some(Blocks { first, extra: NonZeroU64::new(extra.0)? })
-    }
-}
-
-/// A lane's price: the first block, and each extra block started.
-pub struct Rate {
-    pub first_block: Dong,
-    pub per_extra_block: Dong,
-}
-
-/// What a vehicle burns, and the fuel price above which its surcharge starts.
-pub struct FuelRule {
-    pub fuel: Fuel,
-    pub reference: Dong,
-}
-
-pub struct SurchargeRule {
-    pub per_step: Percent,
-    pub cap: Percent,
-}
 
 // ---- The parcel: a positive weight, and all three dimensions or none
 
@@ -142,12 +104,13 @@ fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection>
 
 // ---- The steps
 
-/// First block, plus one `per_extra_block` for every started extra block.
-pub fn base_fee(rate: &Rate, blocks: &Blocks, g: ChargeableGrams) -> Dong {
+/// First block, plus one `per_extra_block_fee` for every started extra block.
+pub fn base_fee(service: &Service, blocks: &Blocks, g: ChargeableGrams) -> Dong {
     let Grams(g) = g.into();
     let over = g.saturating_sub(blocks.first.0);
     let extra_blocks = over / blocks.extra + u64::from(over % blocks.extra != 0); // started blocks; cannot overflow
-    Dong(rate.first_block.0.saturating_add(rate.per_extra_block.0.saturating_mul(extra_blocks)))
+    let (Dong(first), Dong(per_extra)) = (service.first_block_fee, service.per_extra_block_fee);
+    Dong(first.saturating_add(per_extra.saturating_mul(extra_blocks)))
 }
 
 /// `per_step` percent of the base per full step above the reference, capped, rounded down.
@@ -198,13 +161,13 @@ pub struct Priced {
 }
 
 /// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. Rejects with NO_ROUTE.
-pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, s: Shipment) -> Result<Priced, Rejection> {
+pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, Rejection> {
     let Shipment { leg, parcel } = s;
     let lane = leg.lane();
-    let delivery = deliveries.get(lane);
-    let Route { distance, vehicle, extra_days } = route(terms, &leg, delivery.vehicle)?;
+    let service = fees.lanes.get(lane);
+    let Route { distance, vehicle, extra_days } = route(terms, &leg, service.vehicle)?;
     let g = parcel.chargeable();
-    let base = base_fee(fees.rates.get(lane), &fees.blocks, g);
+    let base = base_fee(service, &fees.blocks, g);
     let fuel = fees.fuel.get(vehicle);
     let surcharge = surcharge(base, terms.fuel().price(fuel.fuel), fuel, &fees.surcharge);
     Ok(Priced {
@@ -215,7 +178,7 @@ pub fn price(terms: &Terms, fees: &Fees, deliveries: &Deliveries, s: Shipment) -
         day: terms.day(),
         chargeable: g,
         price: Price { base, surcharge },
-        transit: Days(delivery.transit.0.saturating_add(extra_days.0)),
+        transit: Days(service.transit_days.0.saturating_add(extra_days.0)),
     })
 }
 
@@ -227,8 +190,11 @@ mod tests {
         NonZeroU64::new(x).unwrap()
     }
 
-    fn rate(first: u64, extra: u64) -> Rate {
-        Rate { first_block: Dong(first), per_extra_block: Dong(extra) }
+    use crate::rules::Fuel;
+
+    fn rate(first: u64, extra: u64) -> Service {
+        let (first_block_fee, per_extra_block_fee) = (Dong(first), Dong(extra));
+        Service { first_block_fee, per_extra_block_fee, vehicle: Vehicle::Motorbike, transit_days: Days(0) }
     }
 
     #[test]

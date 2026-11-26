@@ -1,8 +1,8 @@
 //! Spec 2.2 step 1 and 2.5: one order's two addresses reduced to what pricing needs: how their boundaries relate (the lane), and the road distance between their places. The addresses themselves are `boundary`'s, the roads `geo`'s.
 
+use super::Km;
 use super::boundary::{Boundaries, Scheme};
 use super::geo::{Geo, ProvinceId};
-use super::{Days, Km, Vehicle};
 
 // ---- The lane (spec 2.2 step 1): how the two addresses relate.
 
@@ -24,35 +24,6 @@ impl Lane {
         }
     }
 }
-
-/// One `T` per lane, by name: built field by field, so no lane can take another's value. `get` is exhaustive: a new `Lane` must be given its value here.
-#[derive(Debug)]
-pub struct PerLane<T> {
-    pub local: T,
-    pub same_province: T,
-    pub same_region: T,
-    pub cross_region: T,
-}
-
-impl<T> PerLane<T> {
-    pub fn get(&self, l: Lane) -> &T {
-        match l {
-            Lane::Local => &self.local,
-            Lane::SameProvince => &self.same_province,
-            Lane::SameRegion => &self.same_region,
-            Lane::CrossRegion => &self.cross_region,
-        }
-    }
-}
-
-/// How a lane delivers: its vehicle before the roads date, and its transit time. Not a fee: it shapes the route and the promised day, not the price.
-#[derive(Clone, Copy, Debug)]
-pub struct Delivery {
-    pub vehicle: Vehicle,
-    pub transit: Days,
-}
-
-pub type Deliveries = PerLane<Delivery>;
 
 /// Written once for both schemes: `L::Locality` is a district or a ward.
 fn lane<L: Scheme>(bounds: &Boundaries, a: &L, b: &L) -> Lane {

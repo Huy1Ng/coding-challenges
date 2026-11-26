@@ -1,14 +1,91 @@
-/*! Facts, dated: fuel price boards and the distance rule, each in force for an effective period (spec 2.2 step 3, 2.5). `Rules::terms` reads them on an order date.
+/*! Facts: the fees (fees.json), fuel price boards and the distance rule (spec 2.2, 2.5). `Rules::terms` reads the dated ones on an order date.
 
-Both are a `Timeline`, so both dated rule changes are looked up the same way: the latest board on or before the order date. The distance rule is a timeline of one board; before it there is no board, and so no rule.
+Fuel and the distance rule are each a `Timeline`, so both dated rule changes are looked up the same way: the latest board on or before the order date. The distance rule is a timeline of one board; before it there is no board, and so no rule. Fees are not dated yet.
 */
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use time::Date;
 
 use super::calendar::Timeline;
-use super::{Days, Dong, Km, Rejection, Vehicle};
+use super::leg::Lane;
+use super::{Days, Dong, Grams, Km, Percent, Rejection, Vehicle};
+
+// ---- Fees (fees.json)
+
+pub struct Fees {
+    pub blocks: Blocks,
+    pub lanes: Lanes,
+    pub fuel: FuelRules,
+    pub surcharge: SurchargeRule,
+}
+
+/// The first block and the size of every extra block.
+pub struct Blocks {
+    pub(crate) first: Grams,
+    pub(crate) extra: NonZeroU64, // grams; it divides
+}
+
+impl Blocks {
+    pub fn new(first: Grams, extra: Grams) -> Option<Self> {
+        Some(Blocks { first, extra: NonZeroU64::new(extra.0)? })
+    }
+}
+
+/// fees.json `lanes`: one `Service` per lane.
+pub struct Lanes {
+    pub local: Service,
+    pub same_province: Service,
+    pub same_region: Service,
+    pub cross_region: Service,
+}
+
+impl Lanes {
+    pub fn get(&self, lane: Lane) -> &Service {
+        match lane {
+            Lane::Local => &self.local,
+            Lane::SameProvince => &self.same_province,
+            Lane::SameRegion => &self.same_region,
+            Lane::CrossRegion => &self.cross_region,
+        }
+    }
+}
+
+/// One row of fees.json `lanes`: what the lane costs, its vehicle before the roads date, and its transit time.
+pub struct Service {
+    pub first_block_fee: Dong,
+    pub per_extra_block_fee: Dong,
+    pub vehicle: Vehicle,
+    pub transit_days: Days,
+}
+
+/// fees.json `fuel`: one `FuelRule` per vehicle.
+pub struct FuelRules {
+    pub motorbike: FuelRule,
+    pub truck: FuelRule,
+}
+
+impl FuelRules {
+    pub fn get(&self, v: Vehicle) -> &FuelRule {
+        match v {
+            Vehicle::Motorbike => &self.motorbike,
+            Vehicle::Truck => &self.truck,
+        }
+    }
+}
+
+/// What a vehicle burns, and the fuel price above which its surcharge starts.
+pub struct FuelRule {
+    pub fuel: Fuel,
+    pub reference: Dong,
+}
+
+pub struct SurchargeRule {
+    pub per_step: Percent,
+    pub cap: Percent,
+}
+
+// ---- Dated facts
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fuel {
@@ -55,15 +132,21 @@ impl RoadRules {
     }
 }
 
-/// The dated pricing rules: fuel boards (fuel-prices.json) and the distance rule (roads.json).
+/// Every pricing fact: the fees (fees.json), fuel boards (fuel-prices.json) and the distance rule (roads.json).
 pub struct Rules {
+    fees: Fees,
     fuel: Timeline<FuelBoard>,
     roads: Timeline<RoadRules>,
 }
 
 impl Rules {
-    pub fn new(fuel: Timeline<FuelBoard>, roads: Timeline<RoadRules>) -> Self {
-        Rules { fuel, roads }
+    pub fn new(fees: Fees, fuel: Timeline<FuelBoard>, roads: Timeline<RoadRules>) -> Self {
+        Rules { fees, fuel, roads }
+    }
+
+    /// Not dated: the same on every day.
+    pub fn fees(&self) -> &Fees {
+        &self.fees
     }
 
     /// The only way to obtain `Terms`. NO_PRICE_BOARD when no fuel board is in force yet.
