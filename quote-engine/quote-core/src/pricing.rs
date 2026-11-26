@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 
 use time::Date;
 
-use super::geo::ProvinceId;
+use super::geo::Depot;
 use super::leg::{Lane, Leg};
 use super::rules::{Blocks, Fees, FuelRule, Service, SurchargeRule, Terms};
 use super::{Days, Dong, Grams, Km, Rejection, Vehicle};
@@ -79,7 +79,7 @@ impl Shipment {
 
 // ---- Routing (spec 2.5): by lane before the roads date, by road distance from it
 
-/// The distance a quote went by: none before the roads date, the road distance between the two old provinces from it.
+/// The distance a quote went by: none before the roads date, the road distance between the two depots from it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Distance {
     ByLane,
@@ -93,7 +93,7 @@ struct Route {
     extra_days: Days,
 }
 
-/// By lane before the roads date: the lane's vehicle, no extra days. From it, by road distance between the two old provinces (NO_ROUTE if none).
+/// By lane before the roads date: the lane's vehicle, no extra days. From it, by road distance between the two depots (NO_ROUTE if none).
 fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection> {
     let Some(rules) = terms.by_road() else {
         return Ok(Route { distance: Distance::ByLane, vehicle: by_lane, extra_days: Days(0) });
@@ -153,7 +153,7 @@ pub struct Priced {
     pub(super) lane: Lane,
     pub(super) distance: Distance,
     pub(super) vehicle: Vehicle,
-    pub(super) origin: ProvinceId, // the hub follows it
+    pub(super) origin: Depot, // the hub follows it
     pub(super) day: Date,
     pub(super) chargeable: ChargeableGrams,
     pub(super) price: Price,

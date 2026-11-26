@@ -1,36 +1,36 @@
-//! Substrate, space: the places and the roads between them, fixed at load. How places are grouped (regions, the merger) is `boundary`.
+//! Substrate, space: the depots and the roads between them, fixed at load. How depots are grouped (provinces, regions, the merger) is `edition`.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use super::Km;
 
-/** `ProvinceId(i)` is the `i`-th name of provinces.json. Always an old province: a place, a node of the road graph.
+/** A depot: the invariant place across every redraw (spec 2.5). `Depot(i)` is the `i`-th name of provinces.json, an old province: a stable name, a node of the road graph, and the origin a hub follows.
 
-The 34 new provinces are among the 63 old ones, so a `ProvinceId` also names a new province, a container of places (`Boundaries::new_province`). One type serves both roles: what a value means depends on where it came from, not on its type.
+Editions group depots into provinces and regions, and a redraw regroups them; the depot itself never changes. Provinces are `edition::ProvinceId`, containers that exist only inside an edition.
 */
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ProvinceId(u16);
+pub struct Depot(u16);
 
-impl ProvinceId {
+impl Depot {
     pub fn new(i: usize) -> Self {
-        ProvinceId(i as u16)
+        Depot(i as u16)
     }
     pub fn index(self) -> usize {
         self.0 as usize
     }
 }
 
-/// Road distances between the provinces. Nothing here changes with the date.
+/// Road distances between the depots. Nothing here changes with the date.
 pub struct Geo {
-    provinces: usize,
-    km: Vec<Option<Km>>, // province × province, `None` when no route joins them
+    depots: usize,
+    km: Vec<Option<Km>>, // depot × depot, `None` when no route joins them
 }
 
 impl Geo {
-    /// One shortest-path search per province, at load time. Roads go both ways.
-    pub fn new(provinces: usize, roads: &[(ProvinceId, ProvinceId, Km)]) -> Self {
-        let adj: Vec<Vec<(usize, Km)>> = (0..provinces)
+    /// One shortest-path search per depot, at load time. Roads go both ways.
+    pub fn new(depots: usize, roads: &[(Depot, Depot, Km)]) -> Self {
+        let adj: Vec<Vec<(usize, Km)>> = (0..depots)
             .map(|p| {
                 roads
                     .iter()
@@ -42,20 +42,20 @@ impl Geo {
                     .collect()
             })
             .collect();
-        let km = (0..provinces).flat_map(|src| shortest_km(&adj, src)).collect();
-        Geo { provinces, km }
+        let km = (0..depots).flat_map(|src| shortest_km(&adj, src)).collect();
+        Geo { depots, km }
     }
 
-    pub fn km(&self, a: ProvinceId, b: ProvinceId) -> Option<Km> {
-        if a.index() >= self.provinces || b.index() >= self.provinces {
+    pub fn km(&self, a: Depot, b: Depot) -> Option<Km> {
+        if a.index() >= self.depots || b.index() >= self.depots {
             return None;
         }
-        let at = a.index().checked_mul(self.provinces)?.checked_add(b.index())?;
+        let at = a.index().checked_mul(self.depots)?.checked_add(b.index())?;
         self.km.get(at).copied().flatten()
     }
 }
 
-/// Dijkstra from `src` over an adjacency list. The same province is 0 km.
+/// Dijkstra from `src` over an adjacency list. The same depot is 0 km.
 pub fn shortest_km(adj: &[Vec<(usize, Km)>], src: usize) -> Vec<Option<Km>> {
     let mut dist: Vec<Option<Km>> = vec![None; adj.len()];
     let mut heap = BinaryHeap::from([Reverse((0u32, src))]);
@@ -80,7 +80,7 @@ mod tests {
     #[test]
     fn takes_the_shortest_route_not_the_direct_road() {
         // Bình Phước = 0, Đồng Nai = 1, Bình Dương = 2, an island = 3
-        let p = ProvinceId::new;
+        let p = Depot::new;
         let roads = [(p(0), p(1), Km(120)), (p(0), p(2), Km(85)), (p(2), p(1), Km(25))];
         let m = Geo::new(4, &roads);
         assert_eq!(m.km(p(0), p(1)), Some(Km(110)));

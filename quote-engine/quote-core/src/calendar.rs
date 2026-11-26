@@ -1,4 +1,4 @@
-//! Substrate, time: dates and spans, and `Timeline`, the effective period of a dated board (spec 2.1). No text: the wire format lives in `edge::text`. What is in force on a day is `rules` and `boundary`.
+//! Substrate, time: dates and spans, and `Timeline`, the effective periods of a dated fact (spec 2.1). No text: the wire format lives in `edge::text`. What is in force on a day is `rules` and `edition`.
 
 use std::fmt;
 
@@ -32,34 +32,38 @@ pub fn next(day: Date) -> Result<Date, OutOfCalendar> {
     day.next_day().ok_or(OutOfCalendar)
 }
 
-/// Boards keyed by start day. A board applies from its day until the next board.
+/// Boards keyed by start day: the effective periods of a fact. A board applies from its day until the next board. Never empty: the first board is held on its own.
 #[derive(Debug)]
 pub struct Timeline<T> {
-    boards: Vec<(Date, T)>, // non-empty, days strictly increasing
+    first: (Date, T),
+    rest: Vec<(Date, T)>, // days strictly increasing, all after `first`
 }
 
 impl<T> Timeline<T> {
     /// Sorts the boards; fails if there are none or two share a day.
     pub fn new(mut boards: Vec<(Date, T)>) -> Option<Self> {
         boards.sort_by_key(|(d, _)| *d);
-        let increasing = boards.windows(2).all(|w| matches!(w, [(a, _), (b, _)] if a < b));
-        (!boards.is_empty() && increasing).then_some(Timeline { boards })
+        if !boards.windows(2).all(|w| matches!(w, [(a, _), (b, _)] if a < b)) {
+            return None;
+        }
+        let mut boards = boards.into_iter();
+        Some(Timeline { first: boards.next()?, rest: boards.collect() })
     }
 
     /// The start day of every board, in order.
     pub fn days(&self) -> impl Iterator<Item = Date> + '_ {
-        self.boards.iter().map(|(d, _)| *d)
+        std::iter::once(self.first.0).chain(self.rest.iter().map(|(d, _)| *d))
     }
 
     /// The latest board on or before `day`; `None` before the first. Fuel: no board, no price; roads: no board, no distance rule.
     pub fn at(&self, day: Date) -> Option<&T> {
-        let after = self.boards.partition_point(|(d, _)| *d <= day);
-        after.checked_sub(1).and_then(|i| self.boards.get(i)).map(|(_, t)| t)
+        (day >= self.first.0).then(|| self.at_or_first(day))
     }
 
-    /// Like `at`, but the first board also covers every earlier day. Capacity: the spec promises a board for every priced day, so there is no gap to check or fall into.
-    pub fn at_or_first(&self, day: Date) -> Option<&T> {
-        self.at(day).or_else(|| self.boards.first().map(|(_, t)| t))
+    /// Like `at`, but the first board also covers every earlier day. Capacity: the spec promises a board for every priced day, so there is no gap to check or fall into. Editions: the first one has no start.
+    pub fn at_or_first(&self, day: Date) -> &T {
+        let after = self.rest.partition_point(|(d, _)| *d <= day);
+        after.checked_sub(1).and_then(|i| self.rest.get(i)).map_or(&self.first.1, |(_, t)| t)
     }
 }
 
@@ -77,5 +81,6 @@ mod tests {
         assert_eq!(t.at(date!(2025 - 07 - 03)), Some(&'b'));
         assert!(Timeline::<()>::new(vec![]).is_none());
         assert!(Timeline::new(vec![(date!(2025 - 07 - 03), 1), (date!(2025 - 07 - 03), 2)]).is_none());
+        assert_eq!(t.at_or_first(date!(2025 - 06 - 25)), &'a');
     }
 }

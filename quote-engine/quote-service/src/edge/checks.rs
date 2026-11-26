@@ -3,35 +3,35 @@
 Each check takes the previous check's result: `dated → located → measured → resolved`. The states have private fields, so only the check before can make one, and the code that chains them (`build::shipment`) cannot skip or reorder a check. Inside a check, "both addresses before the next check" and "`from` before `to`" are still code.
 */
 
-use quote_core::boundary::{AddressForm, Boundaries, Current, DistrictId, Legacy};
-use quote_core::geo::{Geo, ProvinceId};
-use quote_core::leg::Leg;
+use quote_core::calendar::Timeline;
+use quote_core::edition::{Current, DistrictId, Districts, Edition, Legacy, Wards2025};
+use quote_core::geo::Geo;
 use quote_core::pricing::{Dims, Parcel, Shipment};
 use quote_core::rules::{Rules, Terms};
 
 use super::name::Scratch;
-use super::places::Places;
+use super::places::{Named, Places};
 use super::raw::{RawAddress, RawOrder, positive_whole};
 use super::reason::Reason;
 
-/// NO_PRICE_BOARD passed: a fuel board is in force on the order day.
+/// NO_PRICE_BOARD passed: a fuel board is in force on the order day, and the order's edition is known.
 pub struct Dated<'r> {
     raw: &'r RawOrder<'r>,
     terms: Terms,
-    form: AddressForm,
+    edition: &'r Edition,
 }
 
 /// UNKNOWN_PROVINCE and MISSING_DISTRICT passed, for both addresses.
 pub struct Located<'r> {
     raw: &'r RawOrder<'r>,
     terms: Terms,
-    ends: Ends,
+    ends: Ends<'r>,
 }
 
-/// Before the merger the addresses are complete here. From it, the provinces are known and the wards are still to be looked up.
-enum Ends {
-    Old { from: Legacy, to: Legacy },
-    New { from: ProvinceId, to: ProvinceId },
+/// The two ends, per edition. In `Districts` the addresses are complete here. In `Wards2025` the province names are known and the wards are still to be looked up.
+enum Ends<'r> {
+    Districts { edition: &'r Districts, from: Legacy, to: Legacy },
+    Wards2025 { edition: &'r Wards2025, from: Named, to: Named },
 }
 
 /// BAD_WEIGHT and BAD_DIMENSIONS passed.
@@ -41,27 +41,27 @@ pub struct Measured<'r> {
 }
 
 /// NO_PRICE_BOARD.
-pub fn dated<'r>(rules: &Rules, bounds: &Boundaries, raw: &'r RawOrder<'r>) -> Result<Dated<'r>, Reason> {
+pub fn dated<'r>(rules: &Rules, editions: &'r Timeline<Edition>, raw: &'r RawOrder<'r>) -> Result<Dated<'r>, Reason> {
     let terms = rules.terms(raw.created_at)?;
-    Ok(Dated { raw, terms, form: bounds.form(raw.created_at) })
+    Ok(Dated { raw, terms, edition: editions.at_or_first(raw.created_at) })
 }
 
-/// UNKNOWN_PROVINCE, then MISSING_DISTRICT (only before the merger, where the ward is not used).
+/// UNKNOWN_PROVINCE, then MISSING_DISTRICT (only in `Districts`, where the ward is not used).
 pub fn located<'r>(places: &Places, names: &mut Scratch, d: Dated<'r>) -> Result<Located<'r>, Reason> {
-    let Dated { raw, terms, form } = d;
+    let Dated { raw, terms, edition } = d;
     let (Some(from), Some(to)) = (places.province(&raw.from.province, names), places.province(&raw.to.province, names))
     else {
         return Err(Reason::UnknownProvince);
     };
-    let ends = match form {
-        AddressForm::Old => {
+    let ends = match edition {
+        Edition::Districts(edition) => {
             let (Some(from_d), Some(to_d)) = (raw.from.district(), raw.to.district()) else {
                 return Err(Reason::MissingDistrict);
             };
             let (from_d, to_d) = districts(names, from_d, to_d);
-            Ends::Old { from: Legacy::new(from, from_d), to: Legacy::new(to, to_d) }
+            Ends::Districts { edition, from: Legacy::new(from.depot(), from_d), to: Legacy::new(to.depot(), to_d) }
         }
-        AddressForm::New => Ends::New { from, to },
+        Edition::Wards2025(edition) => Ends::Wards2025 { edition, from, to },
     };
     Ok(Located { raw, terms, ends })
 }
@@ -80,21 +80,15 @@ pub fn measured(located: Located<'_>) -> Result<Measured<'_>, Reason> {
     Ok(Measured { located, parcel })
 }
 
-/// From the merger: UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS, `from` first, then `to`. Then the shipment.
-pub fn resolved(
-    places: &Places,
-    names: &mut Scratch,
-    geo: &Geo,
-    bounds: &Boundaries,
-    m: Measured<'_>,
-) -> Result<(Terms, Shipment), Reason> {
+/// In `Wards2025`: UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS, `from` first, then `to`. Then the shipment, its leg read in the order's edition.
+pub fn resolved(places: &Places, names: &mut Scratch, geo: &Geo, m: Measured<'_>) -> Result<(Terms, Shipment), Reason> {
     let Measured { located: Located { raw, terms, ends }, parcel } = m;
     let leg = match ends {
-        Ends::Old { from, to } => Leg::new(geo, bounds, from, to),
-        Ends::New { from, to } => {
+        Ends::Districts { edition, from, to } => edition.leg(geo, from, to),
+        Ends::Wards2025 { edition, from, to } => {
             let from = current(places, names, from, &raw.from)?;
             let to = current(places, names, to, &raw.to)?;
-            Leg::new(geo, bounds, from, to)
+            edition.leg(geo, from, to)
         }
     };
     Ok((terms, Shipment::new(leg, parcel)))
@@ -106,10 +100,10 @@ fn districts(names: &mut Scratch, from: &str, to: &str) -> (DistrictId, District
     (DistrictId::new(0), DistrictId::new(if same { 0 } else { 1 }))
 }
 
-/// With a district: old format, must be a mapping row. Without: new format, must be a new address of the mapping.
-fn current(places: &Places, names: &mut Scratch, province: ProvinceId, a: &RawAddress) -> Result<Current, Reason> {
+/// With a district: old format, the name is a depot and the address must be a mapping row. Without: new format, the name is a province and the address must be a new address of the mapping.
+fn current(places: &Places, names: &mut Scratch, name: Named, a: &RawAddress) -> Result<Current, Reason> {
     match a.district() {
-        Some(d) => a.ward().and_then(|w| places.old_address(province, d, w, names)).ok_or(Reason::UnknownWard),
-        None => a.ward().and_then(|w| places.new_address(province, w, names)).ok_or(Reason::UnknownNewAddress),
+        Some(d) => a.ward().and_then(|w| places.old_address(name.depot(), d, w, names)).ok_or(Reason::UnknownWard),
+        None => a.ward().and_then(|w| places.new_address(name.province(), w, names)).ok_or(Reason::UnknownNewAddress),
     }
 }

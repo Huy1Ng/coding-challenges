@@ -12,11 +12,11 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::edge::name::normalise;
-use crate::edge::places::Places;
-use quote_core::boundary::{Boundaries, Current, Province, RegionId, WardId};
+use crate::edge::places::{Named, Places};
 use quote_core::calendar::Timeline;
 use quote_core::dispatch::{Hub, HubRoom, Hubs};
-use quote_core::geo::{Geo, ProvinceId};
+use quote_core::edition::{Current, Districts, Edition, ProvinceId, RegionId, WardId, Wards2025};
+use quote_core::geo::{Depot, Geo};
 use quote_core::leg::Lane;
 use quote_core::rules::{
     Blocks, Fees, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, RoadRules, Rules, Service, SurchargeRule,
@@ -44,7 +44,7 @@ fn fail<T>(msg: impl Into<String>) -> Result<T> {
 /// Everything in the data folder, compiled: one part per core concern, plus the edge's names. The core never sees this bundle, only its parts.
 pub struct DataFolder {
     pub rules: Rules,
-    pub bounds: Boundaries,
+    pub editions: Timeline<Edition>,
     pub geo: Geo,
     pub hubs: Hubs,
     pub places: Places,
@@ -54,7 +54,7 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let names: Vec<String> = json(dir, "provinces.json")?;
     let mut places = Places::default();
     for (i, name) in names.iter().enumerate() {
-        if places.provinces.insert(normalise(name), ProvinceId::new(i)).is_some() {
+        if places.provinces.insert(normalise(name), Named::new(i)).is_some() {
             return fail(format!("provinces.json: {name} twice"));
         }
     }
@@ -74,22 +74,23 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let Mapping { merger, merge_into, old_wards, new_wards } = mapping;
     places.old_wards = old_wards;
     places.new_wards = new_wards;
-    let provinces = region_of
-        .into_iter()
-        .enumerate()
-        .map(|(i, region)| {
-            let p = ProvinceId::new(i);
-            Province { region, merge_into: merge_into.get(&p).copied().unwrap_or(p) }
-        })
+    let province_of = (0..names.len())
+        .map(|i| merge_into.get(&Depot::new(i)).copied().unwrap_or(ProvinceId::new(i))) // kept by the merger: itself
         .collect();
-    let bounds = Boundaries::new(merger, provinces);
+    let editions = vec![
+        (Date::MIN, Edition::Districts(Districts::new(region_of.clone()))), // from the beginning of time
+        (merger, Edition::Wards2025(Wards2025::new(province_of, region_of))),
+    ];
+    let Some(editions) = Timeline::new(editions) else {
+        return fail("mapping.csv: the merger cannot be the first day of the calendar");
+    };
     let Some(road_rules) = Timeline::new(vec![(roads.from, roads.rules)]) else {
         return fail("roads.json: no distance rule"); // one board: cannot fail
     };
     Ok(DataFolder {
         rules: Rules::new(fees, fuel, road_rules),
-        hubs: Hubs::new(capacity, &bounds),
-        bounds,
+        hubs: Hubs::new(capacity, &editions),
+        editions,
         geo: Geo::new(names.len(), &roads.edges),
         places,
     })
@@ -224,7 +225,7 @@ fn capacity(
     boards: Vec<CapacityFile>,
     provinces: usize,
     regions: usize,
-    province: &impl Fn(&str) -> Result<ProvinceId>,
+    province: &impl Fn(&str) -> Result<Named>,
     region: &impl Fn(&str) -> Result<RegionId>,
 ) -> Result<Timeline<HubRoom>> {
     let board = |b: CapacityFile| -> Result<(Date, HubRoom)> {
@@ -234,7 +235,7 @@ fn capacity(
             room.set(hub, kg(n)?).ok_or_else(|| LoadError(format!("hub {hub:?} out of range")))
         };
         for (name, n) in b.motorbike_kg_per_day {
-            put(Hub::Province(province(&name)?), n)?;
+            put(Hub::Province(province(&name)?.province()), n)?;
         }
         for (name, n) in b.truck_kg_per_day {
             put(Hub::Region(region(&name)?), n)?;
@@ -247,13 +248,16 @@ fn capacity(
 
 struct Mapping {
     merger: Date,
-    merge_into: HashMap<ProvinceId, ProvinceId>, // old → new province; only provinces with rows
-    old_wards: HashMap<ProvinceId, HashMap<String, HashMap<String, Current>>>,
+    merge_into: HashMap<Depot, ProvinceId>, // depot → its `Wards2025` province; only depots with rows
+    old_wards: HashMap<Depot, HashMap<String, HashMap<String, Current>>>,
     new_wards: HashMap<ProvinceId, HashMap<String, Current>>,
 }
 
-/// mapping.csv. The spec promises one merger date, one new province per old province, and one old province per new ward: the mapping is a function. Taken at its word: the first row for each key wins, nothing is checked.
-fn mapping(csv: &str, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<Mapping> {
+/** mapping.csv: the `Wards2025` edition. The spec promises one new province per old province and one old province per new ward: the mapping is a function. Taken at its word: the first row for each key wins, nothing is checked.
+
+A second `effective_from` would be a second redraw, and every edition is named in code (`edition::Edition`), so it stops the load rather than being dropped.
+*/
+fn mapping(csv: &str, province: &impl Fn(&str) -> Result<Named>) -> Result<Mapping> {
     let mut lines = csv.lines().filter(|l| !l.trim().is_empty());
     let header: Vec<&str> = lines.next().unwrap_or_default().split(',').map(str::trim).collect();
     let col = |name: &str| {
@@ -269,9 +273,9 @@ fn mapping(csv: &str, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<
     ];
 
     let mut merger = None;
-    let mut merge_into: HashMap<ProvinceId, ProvinceId> = HashMap::new();
+    let mut merge_into: HashMap<Depot, ProvinceId> = HashMap::new();
     let mut new_wards: HashMap<ProvinceId, HashMap<String, Current>> = HashMap::new();
-    let mut old_wards: HashMap<ProvinceId, HashMap<String, HashMap<String, Current>>> = HashMap::new();
+    let mut old_wards: HashMap<Depot, HashMap<String, HashMap<String, Current>>> = HashMap::new();
     let mut ward_count = 0;
 
     for line in lines {
@@ -281,8 +285,12 @@ fn mapping(csv: &str, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<
         }
         let field = |i: usize| f.get(i).copied().ok_or_else(|| LoadError(format!("mapping.csv: bad row {line}")));
         let [op, od, ow, np, nw, eff] = [field(op)?, field(od)?, field(ow)?, field(np)?, field(nw)?, field(eff)?];
-        let (old_p, new_p, date) = (province(op)?, province(np)?, day(eff)?);
-        merger.get_or_insert(date);
+        let (old_p, new_p, date) = (province(op)?.depot(), province(np)?.province(), day(eff)?);
+        if *merger.get_or_insert(date) != date {
+            return fail(format!(
+                "mapping.csv: a second effective_from {eff}: a new edition needs code (edition::Edition)"
+            ));
+        }
         merge_into.entry(old_p).or_insert(new_p);
         let ward = *new_wards.entry(new_p).or_default().entry(normalise(nw)).or_insert_with(|| {
             ward_count += 1;
@@ -312,16 +320,20 @@ struct RoadFile {
     km: u32,
 }
 
-/// roads.json splits in two: the date and rules go to `Rules`, the roads to `Geo`.
+/// roads.json splits in two: the date and rules go to `Rules`, the roads between depots to `Geo`.
 struct Roads {
     from: Date,
     rules: RoadRules,
-    edges: Vec<(ProvinceId, ProvinceId, Km)>,
+    edges: Vec<(Depot, Depot, Km)>,
 }
 
 /// The spec promises no two roads join the same pair; nothing depends on it, since the shortest path takes the shorter of two.
-fn roads(f: RoadsFile, province: &impl Fn(&str) -> Result<ProvinceId>) -> Result<Roads> {
-    let edges = f.roads.iter().map(|r| Ok((province(&r.from)?, province(&r.to)?, Km(r.km)))).collect::<Result<_>>()?;
+fn roads(f: RoadsFile, province: &impl Fn(&str) -> Result<Named>) -> Result<Roads> {
+    let edges = f
+        .roads
+        .iter()
+        .map(|r| Ok((province(&r.from)?.depot(), province(&r.to)?.depot(), Km(r.km))))
+        .collect::<Result<_>>()?;
     let Some(rules) = RoadRules::new(Km(f.motorbike_max_km), Km(f.extra_day_km)) else {
         return fail("roads.json: extra_day_km must be positive");
     };

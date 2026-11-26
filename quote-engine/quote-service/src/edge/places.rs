@@ -3,33 +3,43 @@
 use std::collections::HashMap;
 
 use super::name::Scratch;
-use quote_core::boundary::Current;
-use quote_core::geo::ProvinceId;
+use quote_core::edition::{Current, ProvinceId};
+use quote_core::geo::Depot;
+
+/// A name of provinces.json: row `i`. The file names the depots, and the provinces of every edition are among those names, so a name is either the depot of that name or the province of that name. Which one is the caller's to say.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Named(usize);
+
+impl Named {
+    pub fn new(row: usize) -> Self {
+        Named(row)
+    }
+    pub fn depot(self) -> Depot {
+        Depot::new(self.0)
+    }
+    pub fn province(self) -> ProvinceId {
+        ProvinceId::new(self.0)
+    }
+}
 
 /// Keys are normalised names. Nested maps let a lookup borrow `&str` keys.
 #[derive(Default)]
 pub struct Places {
-    pub(crate) provinces: HashMap<String, ProvinceId>,
-    /// old province → district → ward → merged address (mapping rows, old side)
-    pub(crate) old_wards: HashMap<ProvinceId, HashMap<String, HashMap<String, Current>>>,
-    /// new province → new ward → merged address (mapping rows, new side)
+    pub(crate) provinces: HashMap<String, Named>,
+    /// depot → district → ward → `Wards2025` address (mapping rows, old side)
+    pub(crate) old_wards: HashMap<Depot, HashMap<String, HashMap<String, Current>>>,
+    /// `Wards2025` province → ward → address (mapping rows, new side)
     pub(crate) new_wards: HashMap<ProvinceId, HashMap<String, Current>>,
 }
 
 impl Places {
-    pub fn province(&self, name: &str, names: &mut Scratch) -> Option<ProvinceId> {
+    pub fn province(&self, name: &str, names: &mut Scratch) -> Option<Named> {
         self.provinces.get(names.one(name)).copied()
     }
 
     /// An old-format address that is a row of the mapping.
-    pub fn old_address(
-        &self,
-        province: ProvinceId,
-        district: &str,
-        ward: &str,
-        names: &mut Scratch,
-    ) -> Option<Current> {
-        self.old_wards.get(&province)?.get(names.one(district))?.get(names.one(ward)).copied()
+    pub fn old_address(&self, depot: Depot, district: &str, ward: &str, names: &mut Scratch) -> Option<Current> {
+        self.old_wards.get(&depot)?.get(names.one(district))?.get(names.one(ward)).copied()
     }
 
     /// A new-format address that is a new address of the mapping.
