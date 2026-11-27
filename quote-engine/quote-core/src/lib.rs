@@ -1,8 +1,8 @@
 /*! The functional core: no IO and no names. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`book(&mut Ledger, ..)`); reaching outside the arguments is not.
 
-The data comes in three layers, each built on the ones before. Substrate never changes: places and roads (`geo`), days (`calendar`). Containers group it: editions in space (`edition`, one per drawing of the map) and effective periods in time (`calendar::Schedule`). Facts live inside the containers: fees per lane and dated rules (`rules::Rulebook`), hub capacity per province or region and period (`dispatch`).
+The data comes in three layers, each built on the ones before. Substrate never changes: places and roads (`geo`), days (`calendar`). Containers group it: editions in space (`edition`, one per drawing of the map) and effective periods in time (`calendar::Schedule`). Facts live inside the containers: fees per lane and dated rules (`rules::Rulebook`), capacity per province or region and period (`dispatch`).
 
-Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`pricing::price`: `Shipment → Priced`; `dispatch::quote`: `Priced → Quote`; `dispatch::book`: `Quote → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
+Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`pricing::price`: `Shipment → Priced`; `dispatch::fit`: `Priced → Fitted`; `dispatch::book`: `Fitted → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
 */
 #![forbid(unsafe_code)]
 
@@ -14,12 +14,12 @@ pub mod leg;
 pub mod pricing;
 pub mod rules;
 
-pub use dispatch::{book, quote};
+pub use dispatch::{book, fit};
 pub use pricing::price;
 
 use calendar::OutOfCalendarError;
-use dispatch::{Booking, Capacity, Ledger, NotQuoted, OffBoardError};
-use pricing::{MoneyOverflowError, Shipment};
+use dispatch::{Booking, Capacity, Ledger, NoCapacityError, NotFitted};
+use pricing::{MoneyOverflowError, NotPriced, Shipment};
 use rules::{Fees, Terms};
 
 /* The shared vocabulary. Each unit is its own type, so a signature that takes `Grams` rejects `Dong`. The field is public: any number is a valid amount, and a body that mixes units unpacks them on purpose (`let Grams(g) = ..`).
@@ -56,30 +56,32 @@ pub enum Rejection {
     TooHeavy,
 }
 
-// ---- The flow: Shipment → Priced → Quote → Booking, one stage per module
+// ---- The flow: Shipment → Priced → Fitted → Booking, one stage per module
 
 /// Why `process` made no booking: a business answer (an output line; the run goes on) or a fatal error (the run stops). Match it with no wildcard, so neither is taken for the other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NotBooked {
     Rejected(Rejection),
     OutOfCalendar(OutOfCalendarError),
-    OffBoard(OffBoardError),
+    NoCapacity(NoCapacityError),
     MoneyOverflow(MoneyOverflowError),
 }
 
-impl From<NotQuoted> for NotBooked {
-    fn from(n: NotQuoted) -> NotBooked {
+impl From<NotPriced> for NotBooked {
+    fn from(n: NotPriced) -> NotBooked {
         match n {
-            NotQuoted::Rejected(r) => NotBooked::Rejected(r),
-            NotQuoted::OffBoard(e) => NotBooked::OffBoard(e),
-            NotQuoted::MoneyOverflow(m) => NotBooked::MoneyOverflow(m),
+            NotPriced::Rejected(r) => NotBooked::Rejected(r),
+            NotPriced::MoneyOverflow(m) => NotBooked::MoneyOverflow(m),
         }
     }
 }
 
-impl From<Rejection> for NotBooked {
-    fn from(r: Rejection) -> NotBooked {
-        NotBooked::Rejected(r)
+impl From<NotFitted> for NotBooked {
+    fn from(n: NotFitted) -> NotBooked {
+        match n {
+            NotFitted::Rejected(r) => NotBooked::Rejected(r),
+            NotFitted::NoCapacity(e) => NotBooked::NoCapacity(e),
+        }
     }
 }
 
@@ -89,7 +91,7 @@ impl From<OutOfCalendarError> for NotBooked {
     }
 }
 
-/// The whole flow for one order, in one process. Across machines, call the steps instead: `price` and `quote` anywhere, `book` where the ledger lives.
+/// The whole flow for one order, in one process. Across machines, call the steps instead: `price` and `fit` anywhere, `book` where the ledger lives.
 pub fn process(
     ledger: &mut Ledger,
     terms: &Terms,
@@ -98,8 +100,8 @@ pub fn process(
     s: Shipment,
 ) -> Result<Booking, NotBooked> {
     let priced = price(terms, fees, s)?;
-    let quote = quote(capacity, priced)?;
-    Ok(book(ledger, capacity, quote)?)
+    let fitted = fit(capacity, priced)?;
+    Ok(book(ledger, capacity, fitted)?)
 }
 
 #[cfg(test)]

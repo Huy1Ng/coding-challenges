@@ -63,7 +63,7 @@ impl Engine {
     }
 }
 
-/// Every check in spec order, then the booking. The edge's reasons and the core's come back as one `Reason`, an output line. Running out of calendar, an order from a hub not in capacity.json, or a price past `u64::MAX` dong is an `io::Error`, which stops the run: no output line would be right.
+/// Every check in spec order, then the booking. The edge's reasons and the core's come back as one `Reason`, an output line. Running out of calendar, an order whose province or region has no capacity in capacity.json, or a price past `u64::MAX` dong is an `io::Error`, which stops the run: no output line would be right.
 fn evaluate(
     data: &DataFolder,
     ledger: &mut Ledger,
@@ -82,10 +82,10 @@ fn evaluate(
         Err(NotBooked::Rejected(r)) => Ok(Err(Reason::from(r))), // NO_ROUTE, TOO_HEAVY
         Err(NotBooked::OutOfCalendar(e)) => Err(io::Error::other(e)),
         Err(NotBooked::MoneyOverflow(e)) => Err(io::Error::other(format!("{}: {e}", raw.order_id))),
-        Err(NotBooked::OffBoard(e)) => Err(io::Error::other(format!(
-            "{}: hub {} is not in capacity.json on {} (spec 2.1: orders only use hubs that are in the file)",
+        Err(NotBooked::NoCapacity(e)) => Err(io::Error::other(format!(
+            "{}: {} has no capacity in capacity.json on {} (spec 2.1: orders only use hubs that are in the file)",
             raw.order_id,
-            places.hub_name(&e),
+            places.room_name(&e),
             Ymd(e.day)
         ))),
     }

@@ -5,7 +5,7 @@ use std::num::TryFromIntError;
 
 use super::name::Scratch;
 use quote_core::Vehicle;
-use quote_core::dispatch::OffBoardError;
+use quote_core::dispatch::NoCapacityError;
 use quote_core::edition::{ProvinceId, Wards2025Address};
 use quote_core::geo::Depot;
 
@@ -46,8 +46,8 @@ impl Places {
         &self.province_names[depot.index()]
     }
 
-    /// The spec's hub that is missing: the province (motorbike) or region (truck) the error's place names.
-    pub fn hub_name(&self, e: &OffBoardError) -> &str {
+    /// The province (motorbike) or region (truck) with no capacity: the one the error's place names.
+    pub fn room_name(&self, e: &NoCapacityError) -> &str {
         match e.vehicle {
             Vehicle::Motorbike => &self.province_names[e.place.province.index()],
             Vehicle::Truck => &self.region_names[e.place.region.index()],

@@ -17,7 +17,7 @@ use crate::edge::name::normalise;
 use crate::edge::places::{Named, Places};
 use crate::edge::text::Ymd;
 use quote_core::calendar::Schedule;
-use quote_core::dispatch::{Capacity, CapacityBoard, OffBoardError};
+use quote_core::dispatch::{Capacity, CapacityBoard, NoCapacityError};
 use quote_core::edition::{Edition, Legacy, Place, ProvinceId, RegionId, WardId, Wards2025, Wards2025Address};
 use quote_core::geo::{Depot, Geo};
 use quote_core::leg::Lane;
@@ -98,12 +98,12 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(roads.from, Routing::ByRoad(roads.rule))]));
     let geo = Geo::new(names.len(), &roads.edges).map_err(|e| LoadError(format!("roads.json: {e}")))?;
     let places = Places { provinces, old_wards, new_wards, province_names: names, region_names };
-    let capacity = Capacity::new(capacity, &editions).map_err(|e @ OffBoardError { depot, day, .. }| {
+    let capacity = Capacity::new(capacity, &editions).map_err(|e @ NoCapacityError { depot, day, .. }| {
         LoadError(format!(
-            "capacity.json: from {}, the hub of {}, {}, is not on the board (spec 2.1: each board is complete)",
+            "capacity.json: from {}, {} has no capacity: {} is not on the board (spec 2.1: each board is complete)",
             Ymd(day),
             places.depot_name(depot),
-            places.hub_name(&e)
+            places.room_name(&e)
         ))
     })?;
     Ok(DataFolder { rulebook: Rulebook::new(fees, fuel, routing), capacity, editions, geo, places })

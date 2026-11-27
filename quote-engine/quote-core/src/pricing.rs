@@ -10,7 +10,7 @@ use super::leg::{Lane, Leg};
 use super::rules::{Blocks, Fees, FuelRule, Routing, Service, SurchargeRule, Terms};
 use super::{Days, Dong, Grams, Km, Rejection, Vehicle};
 
-// Every value is exact, or the step says why it is not. The few saturating steps are exact too: each bound is the spec's own answer (nothing over the first block, no step below the reference, the cap). A volume weight past `u64::MAX` grams is `WeightOverflowError`, and a price past `u64::MAX` dong is `MoneyOverflowError`: both fatal, the second only once `quote` finds the parcel fits its hub.
+// Every value is exact, or the step says why it is not. The few saturating steps are exact too: each bound is the spec's own answer (nothing over the first block, no step below the reference, the cap). A volume weight past `u64::MAX` grams is `WeightOverflowError`, and a price past `u64::MAX` dong is `MoneyOverflowError`: both fatal, and both raised where they arise.
 
 /// cm³ per gram of volume weight (spec 2.2 step 2).
 const VOLUMETRIC_DIVISOR: u128 = 5;
@@ -121,7 +121,7 @@ fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection>
 
 // ---- The steps
 
-/// A price past `u64::MAX` dong: no output line could print it. Fatal, but only for an order that fits its hub: a heavier one is TOO_HEAVY whatever its price.
+/// A price past `u64::MAX` dong: no output line could print it. Not a rejection: only broken fees get there, so the run stops, whatever the parcel weighs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MoneyOverflowError;
 
@@ -196,26 +196,34 @@ impl From<RoundedTotal> for Dong {
     }
 }
 
-/// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `dispatch::quote` turns it into a `Quote`. Not `Clone`: one shipment, one priced, one quote.
+/// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `dispatch::fit` turns it into a `Fitted`. Not `Clone`: one shipment, one priced, one fitted.
 #[derive(Debug)]
 pub struct Priced {
     pub(super) lane: Lane,
     pub(super) distance: Distance,
     pub(super) vehicle: Vehicle,
-    pub(super) origin: Depot, // the hub follows it
+    pub(super) origin: Depot, // its province or region gives the room
     pub(super) day: Date,
     pub(super) chargeable: ChargeableGrams,
-    pub(super) price: Result<Price, MoneyOverflowError>, // kept as the error: it matters only if `quote` finds the parcel fits its hub
-    pub(super) transit: Days,                            // the lane's
-    pub(super) extra_days: Days,                         // for distance, added after `transit`
+    pub(super) price: Price,
+    pub(super) transit: Days,    // the lane's
+    pub(super) extra_days: Days, // for distance, added after `transit`
 }
 
-/// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. Rejects with NO_ROUTE.
-pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, Rejection> {
+/// Why `price` made no `Priced`: NO_ROUTE (an output line), or a price past `u64::MAX` (the run stops).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotPriced {
+    Rejected(Rejection),
+    MoneyOverflow(MoneyOverflowError),
+}
+
+/// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. Rejects with NO_ROUTE; a price past `u64::MAX` stops the run.
+pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, NotPriced> {
     let Shipment { leg, chargeable } = s;
     let lane = leg.lane();
     let service = fees.lanes.get(lane);
-    let Route { distance, vehicle, extra_days } = route(terms, &leg, service.vehicle)?;
+    let Route { distance, vehicle, extra_days } = route(terms, &leg, service.vehicle).map_err(NotPriced::Rejected)?;
+    let price = cost(terms, fees, service, vehicle, chargeable).map_err(NotPriced::MoneyOverflow)?;
     Ok(Priced {
         lane,
         distance,
@@ -223,7 +231,7 @@ pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, Rejectio
         origin: leg.origin(),
         day: terms.day(),
         chargeable,
-        price: cost(terms, fees, service, vehicle, chargeable),
+        price,
         transit: service.transit_days,
         extra_days,
     })
@@ -245,8 +253,15 @@ fn cost(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use time::macros::date;
+
     use super::*;
-    use crate::rules::Fuel;
+    use crate::calendar::Schedule;
+    use crate::edition::{DistrictId, Legacy, LegacyAddress, Place, ProvinceId, RegionId};
+    use crate::geo::Geo;
+    use crate::rules::{Fuel, FuelBoard, FuelRules, Lanes, Posted, Rulebook};
 
     fn n(x: u64) -> NonZeroU64 {
         NonZeroU64::new(x).unwrap()
@@ -299,6 +314,29 @@ mod tests {
         assert_eq!(surcharge(Dong(u64::MAX), Dong(99_000), &diesel, &s), Ok(Dong(u64::MAX / 100 * 15 + 15 * 15 / 100))); // exact at the top
         let doubling = SurchargeRule { per_step: 100, cap: 200 };
         assert_eq!(surcharge(Dong(u64::MAX), Dong(99_000), &diesel, &doubling), Err(MoneyOverflowError));
+    }
+
+    #[test]
+    fn an_overflowing_price_stops_the_run_at_price() {
+        let lanes = Lanes {
+            local: rate(u64::MAX, 0),
+            same_province: rate(0, 0),
+            same_region: rate(0, 0),
+            cross_region: rate(0, 0),
+        };
+        let petrol = || FuelRule { fuel: Fuel::Petrol, reference: Dong(0) };
+        let fuel = FuelRules { motorbike: petrol(), truck: petrol() };
+        let surcharge = SurchargeRule { per_step: 0, cap: 0 };
+        let fees = Fees { blocks: Blocks::new(Grams(1000), n(500)), lanes, fuel, surcharge };
+        let board = Posted::Board(FuelBoard { petrol: Dong(0), diesel: Dong(0) });
+        let rulebook =
+            Rulebook::new(fees, Schedule::new(board, BTreeMap::new()), Schedule::new(Routing::ByLane, BTreeMap::new()));
+        let place = Place { province: ProvinceId::new(0).unwrap(), region: RegionId::new(0).unwrap() };
+        let here = LegacyAddress::new(Depot::new(0).unwrap(), DistrictId::new(0));
+        let leg = Legacy::new(vec![place]).leg(&Geo::new(1, &[]).unwrap(), here, here); // LOCAL
+        let terms = rulebook.terms(date!(2025 - 06 - 30)).unwrap();
+        let shipment = Shipment::new(leg, ChargeableGrams(Grams(1)));
+        assert_eq!(price(&terms, rulebook.fees(), shipment).err(), Some(NotPriced::MoneyOverflow(MoneyOverflowError))); // rounding up passes `u64::MAX`, however light the parcel
     }
 
     #[test]

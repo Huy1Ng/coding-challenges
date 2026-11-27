@@ -54,7 +54,7 @@ impl Leg {
         self.lane
     }
 
-    /// The depot the parcel leaves from; dispatch turns it into a hub.
+    /// The depot the parcel leaves from; dispatch takes room from its province or region.
     pub fn origin(&self) -> Depot {
         self.from
     }

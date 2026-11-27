@@ -7,7 +7,7 @@ use std::num::TryFromIntError;
 
 use super::Km;
 
-/** A depot: the invariant place across every redraw (spec 2.5). `Depot(i)` is the `i`-th name of provinces.json, an old province: a stable name, a node of the road graph, and the origin a hub follows.
+/** A depot: the invariant place across every redraw (spec 2.5). `Depot(i)` is the `i`-th name of provinces.json, an old province: a stable name, a node of the road graph, and the origin whose province or region gives the room.
 
 Editions group depots into provinces and regions, and a redraw regroups them; the depot itself never changes. Provinces are `edition::ProvinceId`, containers that exist only inside an edition.
 */

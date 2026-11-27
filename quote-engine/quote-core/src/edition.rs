@@ -1,6 +1,6 @@
 /*! Containers, space: one edition per drawing of the map (spec 2.4). An edition groups depots into provinces and regions, and says what its addresses are made of.
 
-Substrate (`geo`: depots and roads; `calendar`: days) never changes. An edition wraps it and makes new facts on it: the province and region of every depot. Lanes, hubs and fees refer only to those facts. Editions follow each other in a `Schedule<Edition>`, like any dated fact: the order date reads one for the addresses and the price, the pickup day one for the hub. So an order dated before a redraw that slips past it is priced by the old edition and picked up by the new (spec 2.4 rule 6).
+Substrate (`geo`: depots and roads; `calendar`: days) never changes. An edition wraps it and makes new facts on it: the province and region of every depot. Lanes, capacity and fees refer only to those facts. Editions follow each other in a `Schedule<Edition>`, like any dated fact: the order date reads one for the addresses and the price, the pickup day one for the room. So an order dated before a redraw that slips past it is priced by the old edition and picked up by the new (spec 2.4 rule 6).
 
 Every edition is named in code. A redraw is a new struct and a new `Edition` variant: the compiler then flags every `match` on `Edition`. The loader must also put it on the schedule; that is the one step it cannot check.
 */
@@ -14,7 +14,7 @@ use super::geo::Depot;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ProvinceId(u16);
 
-/// A region, numbered in order of first appearance as regions.json is read in provinces.json order. It keys a truck hub.
+/// A region, numbered in order of first appearance as regions.json is read in provinces.json order. It keys truck capacity.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct RegionId(u8);
 
@@ -89,7 +89,7 @@ impl Edition {
     }
 }
 
-/// What every edition says about depots: where each sits. Crate-private plumbing: the lane and the hub ask it.
+/// What every edition says about depots: where each sits. Crate-private plumbing: the lane and the capacity lookup ask it.
 pub(crate) trait Grouping {
     /// Total: the loader builds every edition over every depot. A depot of another data folder panics: a bug, not data.
     fn place(&self, d: Depot) -> Place;
@@ -118,7 +118,7 @@ impl Grouping for Edition {
 
 // ---- Address schemes: what an edition's addresses are made of. One order uses one scheme for both ends; its edition picks it.
 
-/// Both schemes store the depot an address is in: where road distance starts and ends, and the origin its hub follows. Its province is the edition's to say, not the address's.
+/// Both schemes store the depot an address is in: where road distance starts and ends, and the origin whose province or region gives the room. Its province is the edition's to say, not the address's.
 pub trait Scheme: Copy + Debug {
     /// What LOCAL compares: a district in `Legacy`, a ward in `Wards2025`.
     type Locality: Eq + Copy;

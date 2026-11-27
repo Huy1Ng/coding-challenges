@@ -1,4 +1,4 @@
-# The functional core: ids, units and days in, plans and quotes out. No IO, so its only dependency is `time`, which is pure.
+# The functional core: ids, units and days in, prices and bookings out. No IO, so its only dependency is `time`, which is pure.
 [package]
 name = "quote-core"
 version.workspace = true
