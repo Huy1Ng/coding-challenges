@@ -17,14 +17,14 @@ pub mod rules;
 pub use dispatch::{book, quote};
 pub use pricing::price;
 
-use calendar::{OutOfCalendar, Schedule};
-use dispatch::{Booking, Hubs, Ledger};
+use calendar::{OutOfCalendarError, Schedule};
+use dispatch::{Booking, HubNotOnBoardError, Hubs, Ledger, NotQuoted};
 use edition::Edition;
-use pricing::Shipment;
+use pricing::{MoneyOverflowError, Shipment};
 use rules::{Fees, Terms};
 
 /* The shared vocabulary. Each unit is its own type, so a signature that takes `Grams` rejects `Dong`. The field is public: any number is a valid amount, and a body that mixes units unpacks them on purpose (`let Grams(g) = ..`).
-Arithmetic stays on the unpacked numbers, saturating, as before; the types add no operators.
+Arithmetic stays on the unpacked numbers, and the types add no operators. Where input or data can push a value past its type, the step checks it and says what that means (a rejection or an error); elsewhere plain operators, which panic on overflow in every build (`overflow-checks`), so only a bug reaches one.
 */
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct Grams(pub u64);
@@ -59,11 +59,23 @@ pub enum Rejection {
 
 // ---- The flow: Shipment → Priced → Quote → Booking, one stage per module
 
-/// Why `process` made no booking: a business answer (an output line; the run goes on) or a machine failure (the run stops). Match it with no wildcard, so neither is taken for the other.
+/// Why `process` made no booking: a business answer (an output line; the run goes on) or a fatal error (the run stops). Match it with no wildcard, so neither is taken for the other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NotBooked {
     Rejected(Rejection),
     OutOfCalendar,
+    HubNotOnBoard(HubNotOnBoardError),
+    MoneyOverflow(MoneyOverflowError),
+}
+
+impl From<NotQuoted> for NotBooked {
+    fn from(n: NotQuoted) -> NotBooked {
+        match n {
+            NotQuoted::Rejected(r) => NotBooked::Rejected(r),
+            NotQuoted::HubNotOnBoard(n) => NotBooked::HubNotOnBoard(n),
+            NotQuoted::MoneyOverflow(m) => NotBooked::MoneyOverflow(m),
+        }
+    }
 }
 
 impl From<Rejection> for NotBooked {
@@ -72,8 +84,8 @@ impl From<Rejection> for NotBooked {
     }
 }
 
-impl From<OutOfCalendar> for NotBooked {
-    fn from(_: OutOfCalendar) -> NotBooked {
+impl From<OutOfCalendarError> for NotBooked {
+    fn from(_: OutOfCalendarError) -> NotBooked {
         NotBooked::OutOfCalendar
     }
 }
@@ -95,7 +107,7 @@ pub fn process(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::num::{NonZeroU32, NonZeroU64};
+    use std::num::{NonZeroU32, NonZeroU64, NonZeroU128};
 
     use time::macros::date;
 
@@ -103,7 +115,7 @@ mod tests {
     use dispatch::{CapacityBoard, Hub};
     use edition::{DistrictId, Legacy, LegacyAddress, Place, ProvinceId, RegionId, Wards2025};
     use geo::{Depot, Geo};
-    use pricing::Parcel;
+    use pricing::{Parcel, Whole};
     use rules::{
         Blocks, DistanceRule, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Posted, Routing, Rulebook, Service,
         SurchargeRule,
@@ -129,7 +141,7 @@ mod tests {
             Edition::Legacy(legacy),
             BTreeMap::from([(date!(2025 - 07 - 01), Edition::Wards2025(wards))]),
         );
-        let geo = Geo::new(2, &[]);
+        let geo = Geo::new(2, &[]).unwrap();
         let service = |first, extra, vehicle, transit| Service {
             first_block_fee: Dong(first),
             per_extra_block_fee: Dong(extra),
@@ -156,19 +168,19 @@ mod tests {
         board.set(Hub::Province(ho_chi_minh), Grams(60_000));
         board.set(Hub::Region(south), Grams(500_000));
         let boards = Schedule::new(board, BTreeMap::new()); // one board, so it covers every day
-        let hubs = Hubs::new(boards, &editions);
+        let hubs = Hubs::new(boards, &editions, [0, 1].into_iter().map(|i| Depot::new(i).unwrap())).unwrap();
 
         // The order, as the edge builds it from JSON.
         let terms = rulebook.terms(date!(2025 - 06 - 30)).unwrap();
         let Edition::Legacy(legacy) = editions.on(terms.day()) else { panic!("before the merger") };
         let from = LegacyAddress::new(Depot::new(0).unwrap(), DistrictId::new(0)); // Thủ Dầu Một, Bình Dương
         let to = LegacyAddress::new(Depot::new(1).unwrap(), DistrictId::new(1)); // Quận 1, Hồ Chí Minh
-        let parcel = Parcel::WeightOnly(NonZeroU64::new(1500).unwrap());
+        let parcel = Parcel::WeightOnly(Whole::Exact(NonZeroU128::new(1500).unwrap()));
         let shipment = Shipment::new(legacy.leg(&geo, from, to), parcel);
 
         let booking = process(&mut Ledger::default(), &terms, rulebook.fees(), &editions, &hubs, shipment).unwrap();
         assert_eq!(booking.lane, leg::Lane::SameRegion); // two provinces, one region
-        assert_eq!(booking.price, pricing::Price { base: Dong(35_000), surcharge: Dong(1_050) }); // 30,000 + one extra block; diesel 19,707: one step of 3%
+        assert_eq!(booking.price, pricing::Price::new(Dong(35_000), Dong(1_050)).unwrap()); // 30,000 + one extra block; diesel 19,707: one step of 3%
         assert_eq!(Dong::from(booking.price.total()), Dong(36_000));
         assert_eq!((booking.pickup, booking.promised), (date!(2025 - 06 - 30), date!(2025 - 07 - 02))); // SAME_REGION: 2 days
     }

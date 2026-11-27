@@ -11,26 +11,26 @@ use super::Days;
 
 /// A date past the end of the calendar (`time::Date` ends at year 9999). Not a rejection: no real order gets there, so the run stops and says so.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct OutOfCalendar;
+pub struct OutOfCalendarError;
 
-impl fmt::Display for OutOfCalendar {
+impl fmt::Display for OutOfCalendarError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("date past the end of the calendar (year 9999)")
     }
 }
 
-impl std::error::Error for OutOfCalendar {}
+impl std::error::Error for OutOfCalendarError {}
 
 impl Days {
     /// `day` plus this span.
-    pub fn after(self, day: Date) -> Result<Date, OutOfCalendar> {
-        day.checked_add(Duration::days(i64::from(self.0))).ok_or(OutOfCalendar)
+    pub fn after(self, day: Date) -> Result<Date, OutOfCalendarError> {
+        day.checked_add(Duration::days(i64::from(self.0))).ok_or(OutOfCalendarError)
     }
 }
 
 /// The day after `day`.
-pub fn next(day: Date) -> Result<Date, OutOfCalendar> {
-    day.next_day().ok_or(OutOfCalendar)
+pub fn next(day: Date) -> Result<Date, OutOfCalendarError> {
+    day.next_day().ok_or(OutOfCalendarError)
 }
 
 /// The values of a dated fact (fuel boards, capacity boards, routing, editions): one in force from the beginning of time, then one per change, by the day it takes effect. Never empty, sorted, and one change per day, all by its type.
@@ -48,6 +48,11 @@ impl<T> Schedule<T> {
     /// The value in force on `day`: the latest change on or before it, else `first`.
     pub fn on(&self, day: Date) -> &T {
         self.later.range(..=day).next_back().map_or(&self.first, |(_, value)| value)
+    }
+
+    /// The days the value in force can change: the beginning of time, then each change.
+    pub fn starts(&self) -> impl Iterator<Item = Date> + '_ {
+        std::iter::once(Date::MIN).chain(self.later.keys().copied())
     }
 
     /// The day of the last change: from it on, the value in force never changes. `Date::MIN` when nothing changes.

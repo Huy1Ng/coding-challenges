@@ -17,7 +17,7 @@ use crate::edge::name::normalise;
 use crate::edge::places::{Named, Places};
 use crate::edge::text::Ymd;
 use quote_core::calendar::Schedule;
-use quote_core::dispatch::{CapacityBoard, Hub, Hubs};
+use quote_core::dispatch::{BoardIncompleteError, CapacityBoard, Hub, Hubs};
 use quote_core::edition::{Edition, Legacy, Place, ProvinceId, RegionId, WardId, Wards2025, Wards2025Address};
 use quote_core::geo::{Depot, Geo};
 use quote_core::leg::Lane;
@@ -69,7 +69,7 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
         places.provinces.get(&normalise(name)).copied().ok_or_else(|| LoadError(format!("unknown province {name}")))
     };
 
-    let (region_of, regions) = regions(&names, json(dir, "regions.json")?)?;
+    let Regions { region_of, ids: regions, names: region_names } = regions(&names, json(dir, "regions.json")?)?;
     let region = |name: &str| regions.get(name).copied().ok_or_else(|| LoadError(format!("unknown region {name}")));
 
     let fees = fees(json(dir, "fees.json")?)?;
@@ -98,11 +98,21 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
         BTreeMap::from([(merger, Edition::Wards2025(Wards2025::new(wards)))]),
     );
     let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(roads.from, Routing::ByRoad(roads.rule))]));
+    places.province_names = names.clone();
+    places.region_names = region_names;
+    let hubs = Hubs::new(capacity, &editions, rows.iter().map(|n| n.depot())).map_err(|BoardIncompleteError { depot, hub, day }| {
+        LoadError(format!(
+            "capacity.json: from {}, orders from {} have no hub on the board: {} is missing though their hub was on it the day before (spec 2.1: each board is complete)",
+            Ymd(day),
+            places.depot_name(depot),
+            places.hub_name(hub)
+        ))
+    })?;
     Ok(DataFolder {
         rulebook: Rulebook::new(fees, fuel, routing),
-        hubs: Hubs::new(capacity, &editions),
+        hubs,
         editions,
-        geo: Geo::new(names.len(), &roads.edges),
+        geo: Geo::new(names.len(), &roads.edges).map_err(|e| LoadError(format!("roads.json: {e}")))?,
         places,
     })
 }
@@ -135,19 +145,33 @@ fn kg(kg: u64) -> Result<Grams> {
     kg.checked_mul(1000).map(Grams).ok_or_else(|| LoadError(format!("{kg} kg is too large")))
 }
 
-/// The region of each province, in provinces.json order. Region ids follow that order too, so they do not depend on hashing.
-fn regions(provinces: &[String], of: HashMap<String, String>) -> Result<(Vec<RegionId>, HashMap<String, RegionId>)> {
+/// regions.json, numbered in provinces.json order, so ids do not depend on hashing.
+struct Regions {
+    region_of: Vec<RegionId>,       // entry `i` is the region of province `i`
+    ids: HashMap<String, RegionId>, // by name
+    names: Vec<String>,             // by id
+}
+
+fn regions(provinces: &[String], of: HashMap<String, String>) -> Result<Regions> {
     let mut ids = HashMap::new();
+    let mut names = Vec::new();
     let mut region_of = Vec::with_capacity(provinces.len());
     for p in provinces {
         let Some(r) = of.get(p) else {
             return fail(format!("regions.json: no region for {p}"));
         };
-        let next = RegionId::new(ids.len())
-            .map_err(|e| LoadError(format!("regions.json: more than {} regions: {e}", ids.len())))?;
-        region_of.push(*ids.entry(r.clone()).or_insert(next));
+        let id = match ids.entry(r.clone()) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                let id = RegionId::new(names.len())
+                    .map_err(|err| LoadError(format!("regions.json: more than {} regions: {err}", names.len())))?;
+                names.push(r.clone());
+                *e.insert(id)
+            }
+        };
+        region_of.push(id);
     }
-    Ok((region_of, ids))
+    Ok(Regions { region_of, ids, names })
 }
 
 #[derive(Deserialize)]

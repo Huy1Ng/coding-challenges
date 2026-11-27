@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use super::reason::Reason;
 use super::text::Ymd;
 use quote_core::dispatch::Booking;
-use quote_core::pricing::{Distance, Price};
+use quote_core::pricing::Distance;
 use quote_core::{Dong, Grams, Km};
 
 /// One JSON line, keys in the spec's order. A booking is what the spec calls a quote: `Ok` prints `"status": "quoted"`. The last stop for the outcome, so it is consumed.
@@ -15,7 +15,7 @@ pub fn write(out: &mut Vec<u8>, id: &str, outcome: Result<Booking, Reason>, dupl
     serde_json::to_writer(&mut *out, id)?;
     match outcome {
         Ok(Booking { lane, chargeable, price, distance, pickup, promised }) => {
-            let Price { base: Dong(base), surcharge: Dong(surcharge) } = price;
+            let (Dong(base), Dong(surcharge)) = (price.base(), price.surcharge());
             let (Grams(g), Dong(total)) = (chargeable.into(), price.total().into());
             let km = match distance {
                 Distance::ByLane => None, // spec 2.7: null before the distance rule starts

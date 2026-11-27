@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::fmt;
 use std::num::TryFromIntError;
 
 use super::Km;
@@ -28,9 +29,22 @@ pub struct Geo {
     km: Vec<Vec<Option<Km>>>, // `km[a][b]`; `None` when no route joins them
 }
 
+/// The roads add up to more than `u32::MAX` km, so a route could pass `Km`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RoadsTooLongError;
+
+impl fmt::Display for RoadsTooLongError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the roads add up to more than 4,294,967,295 km")
+    }
+}
+
+impl std::error::Error for RoadsTooLongError {}
+
 impl Geo {
-    /// One shortest-path search per depot, at load time. Roads go both ways.
-    pub fn new(depots: usize, roads: &[(Depot, Depot, Km)]) -> Self {
+    /// One shortest-path search per depot, at load time. Roads go both ways. Fails when the roads add up to more than `u32::MAX` km: a shortest route uses each road at most once, so then no route, and no step of the search, can pass `Km`.
+    pub fn new(depots: usize, roads: &[(Depot, Depot, Km)]) -> Result<Self, RoadsTooLongError> {
+        roads.iter().try_fold(0u32, |sum, &(_, _, Km(km))| sum.checked_add(km)).ok_or(RoadsTooLongError)?;
         let adj: Vec<Vec<(usize, Km)>> = (0..depots)
             .map(|p| {
                 roads
@@ -43,7 +57,7 @@ impl Geo {
                     .collect()
             })
             .collect();
-        Geo { km: (0..depots).map(|src| shortest_km(&adj, src)).collect() }
+        Ok(Geo { km: (0..depots).map(|src| shortest_km(&adj, src)).collect() })
     }
 
     /// `None` when no route joins them: NO_ROUTE once routing is by road.
@@ -52,8 +66,8 @@ impl Geo {
     }
 }
 
-/// Dijkstra from `src` over an adjacency list. The same depot is 0 km.
-pub fn shortest_km(adj: &[Vec<(usize, Km)>], src: usize) -> Vec<Option<Km>> {
+/// Dijkstra from `src` over an adjacency list. The same depot is 0 km. Private: its sums fit `u32` only because `Geo::new` checked the total.
+fn shortest_km(adj: &[Vec<(usize, Km)>], src: usize) -> Vec<Option<Km>> {
     let mut dist: Vec<Option<Km>> = vec![None; adj.len()];
     let mut heap = BinaryHeap::from([Reverse((0u32, src))]);
     while let Some(Reverse((d, u))) = heap.pop() {
@@ -63,7 +77,7 @@ pub fn shortest_km(adj: &[Vec<(usize, Km)>], src: usize) -> Vec<Option<Km>> {
         dist[u] = Some(Km(d));
         for &(v, Km(w)) in &adj[u] {
             if dist[v].is_none() {
-                heap.push(Reverse((d.saturating_add(w), v)));
+                heap.push(Reverse((d + w, v))); // within the total `new` checked
             }
         }
     }
@@ -75,11 +89,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn roads_past_u32_km_stop_the_load() {
+        let p = |i| Depot::new(i).unwrap();
+        let roads = [(p(0), p(1), Km(u32::MAX)), (p(1), p(2), Km(1))];
+        assert_eq!(Geo::new(3, &roads).err(), Some(RoadsTooLongError));
+    }
+
+    #[test]
     fn takes_the_shortest_route_not_the_direct_road() {
         // Bình Phước = 0, Đồng Nai = 1, Bình Dương = 2, an island = 3
         let p = |i| Depot::new(i).unwrap();
         let roads = [(p(0), p(1), Km(120)), (p(0), p(2), Km(85)), (p(2), p(1), Km(25))];
-        let m = Geo::new(4, &roads);
+        let m = Geo::new(4, &roads).unwrap();
         assert_eq!(m.km(p(0), p(1)), Some(Km(110)));
         assert_eq!(m.km(p(1), p(0)), Some(Km(110)));
         assert_eq!(m.km(p(3), p(3)), Some(Km(0)));

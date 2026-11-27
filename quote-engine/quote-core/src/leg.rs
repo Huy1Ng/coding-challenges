@@ -88,7 +88,7 @@ mod tests {
         let place = |p, r| Place { province: ProvinceId::new(p).unwrap(), region: RegionId::new(r).unwrap() };
         let legacy = Legacy::new(vec![place(0, 0), place(1, 0), place(2, 1)]);
         let wards = Wards2025::new(vec![place(1, 0), place(1, 0), place(2, 1)]);
-        (Geo::new(3, &[(bd, hcm, Km(30))]), legacy, wards, [bd, hcm, hn])
+        (Geo::new(3, &[(bd, hcm, Km(30))]).unwrap(), legacy, wards, [bd, hcm, hn])
     }
 
     #[test]

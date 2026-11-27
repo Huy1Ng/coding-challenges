@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::num::TryFromIntError;
 
 use super::name::Scratch;
+use quote_core::dispatch::Hub;
 use quote_core::edition::{ProvinceId, Wards2025Address};
 use quote_core::geo::Depot;
 
@@ -35,9 +36,23 @@ pub struct Places {
     pub(crate) old_wards: HashMap<Depot, HashMap<String, HashMap<String, Wards2025Address>>>,
     /// `Wards2025` province → ward → address (mapping rows, new side)
     pub(crate) new_wards: HashMap<ProvinceId, HashMap<String, Wards2025Address>>,
+    /// Names as the files spell them, by id: provinces.json for depots and provinces, regions.json for regions. Only for messages.
+    pub(crate) province_names: Vec<String>,
+    pub(crate) region_names: Vec<String>,
 }
 
 impl Places {
+    pub fn depot_name(&self, depot: Depot) -> &str {
+        &self.province_names[depot.index()]
+    }
+
+    pub fn hub_name(&self, hub: Hub) -> &str {
+        match hub {
+            Hub::Province(p) => &self.province_names[p.index()],
+            Hub::Region(r) => &self.region_names[r.index()],
+        }
+    }
+
     pub fn province(&self, name: &str, names: &mut Scratch) -> Option<Named> {
         self.provinces.get(names.one(name)).copied()
     }

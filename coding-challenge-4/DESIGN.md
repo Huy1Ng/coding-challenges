@@ -48,7 +48,7 @@ The spec asks for correct quotes, the listed tests, under 60 s for 1M orders, an
 
 8. **A type earns its place.** Add a type only when it removes a bug we can name or a check that would otherwise repeat. A unit (`Grams`, `Dong`, `Km`) is a plain newtype with a public field: it stops a `Dong` being passed as `Grams`, nothing more. A type that proves a step ran (`ChargeableGrams`, `RoundedTotal`, `Quote`) keeps its field private. Otherwise a plain function or field is enough.
 
-9. **No relying on panics.** A failure in the data or the input is a value (`Result`), never a crash. A panic means a bug: lookups by id index their table directly (`places[depot]`), because the loader builds every table over every id, so no input makes a miss, and an `Option` there would only stand for a `None` that cannot happen. Enforced crate-wide by `[lints.clippy]` in `Cargo.toml`: `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented` are `deny` (tests exempt via `clippy.toml`). Divisors are `NonZero` types, so division cannot fail; arithmetic on untrusted sizes saturates.
+9. **No relying on panics.** A failure in the data or the input is a value (`Result`), never a crash. A panic means a bug: lookups by id index their table directly (`places[depot]`), because the loader builds every table over every id, so no input makes a miss, and an `Option` there would only stand for a `None` that cannot happen. Enforced crate-wide by `[lints.clippy]` in `Cargo.toml`: `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented` are `deny` (tests exempt via `clippy.toml`). Divisors are `NonZero` types, so division cannot fail. Nothing saturates or wraps into a valid-looking value: a wrong number is worse than a stopped run. Where input or data can push a value past its type, the step checks it and names the outcome; elsewhere plain operators panic on overflow (`overflow-checks = true`), so only a bug reaches one. The three clamps that remain (`saturating_sub` to 0 below the first block or the fuel reference, `min(cap)` on the percentage) are the spec's own floor and cap, exact by definition.
 
 Section 8 maps each principle to the types that uphold it, and lists the gaps.
 
@@ -98,7 +98,7 @@ quote-engine/              (repo root: ../quote-engine)
   quote-core/      the domain. Ids, units and days only; no names, no IO
     src/lib.rs     the entry point: re-exports the stages, chains them in process, NotBooked;
                    shared vocabulary: Grams, Dong, Km, Days (units), Percent, Vehicle, Rejection
-    calendar.rs    substrate, time: Days::after, next, OutOfCalendar, Schedule<T> (the effective period of a board)
+    calendar.rs    substrate, time: Days::after, next, OutOfCalendarError, Schedule<T> (the effective period of a board)
     geo.rs         substrate, space: Depot (the invariant place: a stable name, a road node), Geo (road km), shortest_km (Dijkstra)
     edition.rs     containers, space (spec 2.4): ProvinceId, RegionId; Edition { Legacy(..), Wards2025(..) }, each owning its data;
                    Place { province, region }; Grouping (crate-private: place(depot)); Scheme/LegacyAddress/Wards2025Address, DistrictId, WardId
@@ -176,7 +176,7 @@ pub struct Hubs {                 // dispatch.rs
     boards: Schedule<CapacityBoard>,  //   capacity.json
     settled: Date,                    //   room only: which province or region a hub stands for is read from the edition
 }
-pub struct CapacityBoard { room: HashMap<Hub, Grams> }   // one capacity board; set/get by Hub only, no size to fall outside
+pub struct CapacityBoard { room: HashMap<Hub, Grams> }   // one capacity board: the hubs on it; a hub not on it is not in the file that day
 ```
 
 | Composer | Takes |
@@ -202,13 +202,15 @@ The distance rule, the fuel boards, the capacity boards and the editions are all
 
 The edge keeps its own tables (`Places`: name → id, mapping indexes). The core never needs names.
 
-### Data promises: built in, not checked **[decided]**
+### Data promises: built in, or checked where no answer would be right **[decided]**
 
-The spec lists promises the data keeps (README 2.1). They are taken at their word: the engine does not check them, it is built so that each one either cannot be broken by construction or, if broken, still gives a defined answer. No promise check lives in the core, and none can hang or panic the run.
+The spec lists promises the data keeps (README 2.1). Most are taken at their word: the engine is built so that each one either cannot be broken by construction or, if broken, still gives a defined answer. The exceptions are the two hub promises: breaking either has no right answer (any reason would be a wrong one), so the load or the run stops instead. None can hang the run.
 
 | Promise | How it is built in | If the data broke it |
 | --- | --- | --- |
 | a hub never gets smaller on a later day | `dispatch::quote` bounds TOO_HEAVY by the room on the order day **and** the room the hub settles at (`ceiling`). From the last change on, room is constant, so `book` always finds an empty day | a parcel that fits only before a drop is TOO_HEAVY; never a hang |
+| each capacity board is complete: every hub, but the ones the merger retires from its date | `Hubs::new` checks it at every day a board or an edition changes: a depot whose hub is on the board stays on it, by both vehicles, whatever hub a redraw moves it to. So `book` indexes the board | load stops (`BoardIncompleteError`), naming the day, the depot and the missing hub |
+| orders only use hubs that are in the file | `quote` looks up the hub on the order day, the only lookup that can miss given the check above | the run stops (`NotBooked::HubNotOnBoard`), naming the order, the hub and the day; never TOO_HEAVY |
 | first capacity board no later than the first fuel board | the loader makes the first capacity board the schedule's `first`, so it also covers earlier days | days before the first board use the first board |
 | one new province per old province; one old province per new ward | `mapping.csv` is read as a function: the first row for each key wins | the first row's answer |
 | one merger date | not a promise taken on trust: a second `effective_from` is a second edition, which needs code | load stops (`LoadError`) |
@@ -340,13 +342,13 @@ Only the edge borrows: `RawOrder<'a>` points into the current input line, so str
 | Step | From | Produces | Depends on | Fails with |
 | --- | --- | --- | --- | --- |
 | `price` | the order: `Terms`, `Shipment` | `Priced`: lane, route, vehicle, money, transit | the tables only | `Rejection` (NO_ROUTE): a business answer, an output line |
-| `quote` | `Priced` | `Quote`: fits its hub, ready to send on the earliest day with room | `Hubs`, the editions | `Rejection` (TOO_HEAVY) |
-| `book` | a `Quote`, routed to its hub | `Booking`: with its pickup and promised days | the ledger, in arrival order | `OutOfCalendar`: a machine error, the run stops |
+| `quote` | `Priced` | `Quote`: fits its hub, ready to send on the earliest day with room | `Hubs`, the editions | `NotQuoted`: `Rejected` (TOO_HEAVY), or `HubNotOnBoardError`: a hub not in the file, the run stops |
+| `book` | a `Quote`, routed to its hub | `Booking`: with its pickup and promised days | the ledger, in arrival order | `OutOfCalendarError`: a machine error, the run stops |
 
 ```rust
 pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, Rejection>;
 pub fn quote(hubs: &Hubs, editions: &Schedule<Edition>, priced: Priced) -> Result<Quote, Rejection>;
-pub fn book(ledger: &mut Ledger, hubs: &Hubs, editions: &Schedule<Edition>, quote: Quote) -> Result<Booking, OutOfCalendar>;
+pub fn book(ledger: &mut Ledger, hubs: &Hubs, editions: &Schedule<Edition>, quote: Quote) -> Result<Booking, OutOfCalendarError>;
 
 /// The whole flow for one order, in one process.
 pub fn process(ledger: &mut Ledger, terms: &Terms, fees: &Fees, editions: &Schedule<Edition>, hubs: &Hubs, s: Shipment)
@@ -357,10 +359,10 @@ pub fn process(ledger: &mut Ledger, terms: &Terms, fees: &Fees, editions: &Sched
 }
 
 /// Why no booking: a business answer (an output line) or a machine failure (the run stops).
-pub enum NotBooked { Rejected(Rejection), OutOfCalendar }     // From<Rejection>, From<OutOfCalendar>, so `?` lifts each
+pub enum NotBooked { Rejected(Rejection), OutOfCalendar, HubNotOnBoard(HubNotOnBoardError) }   // From<Rejection>, From<OutOfCalendarError>, From<NotQuoted>, so `?` lifts each
 ```
 
-`process` returns one `Result` with one error enum rather than `Result<Result<Booking, Rejection>, OutOfCalendar>`. The cost: the type no longer keeps the two kinds apart, so the caller matches `NotBooked` with no wildcard arm. The service turns `Rejected` into a `Reason` (an output line) and `OutOfCalendar` into an `io::Error` (the run stops). `process` is for one process; across machines, call the steps: `price` and `quote` anywhere, `book` where the hub's ledger lives.
+`process` returns one `Result` with one error enum rather than `Result<Result<Booking, Rejection>, OutOfCalendarError>`. The cost: the type no longer keeps the two kinds apart, so the caller matches `NotBooked` with no wildcard arm. The service turns `Rejected` into a `Reason` (an output line), and `OutOfCalendar` and `HubNotOnBoard` into an `io::Error` (the run stops). `process` is for one process; across machines, call the steps: `price` and `quote` anywhere, `book` where the hub's ledger lives.
 
 A `Quote` never goes stale. TOO_HEAVY compares the parcel with the hub's whole daily room on the order day, not with what is left, so no booking can invalidate a quote. When days fill up, the pickup slips; nothing is re-quoted. That is what lets many machines quote in parallel and the bookings be partitioned by hub (sections 13, 14): only `book` must follow arrival order.
 
@@ -390,12 +392,12 @@ pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, Rejectio
 }
 
 // dispatch.rs: vocabulary and the stages `Priced → Quote` and `Quote → Booking`
-pub fn quote(hubs: &Hubs, editions: &Schedule<Edition>, priced: Priced) -> Result<Quote, Rejection>;  // TOO_HEAVY: hub room on the order day, and once settled
+pub fn quote(hubs: &Hubs, editions: &Schedule<Edition>, priced: Priced) -> Result<Quote, NotQuoted>;  // TOO_HEAVY: hub room on the order day, and once settled; HubNotOnBoardError: no hub in the file
 pub struct Quote(Priced);              // opaque: private field, no methods, not Clone; only quote() makes one
 /// Finds room for sure: the quote fits the room its hub settles at, and from then on every day has that room.
-/// Works out pickup and promised before taking capacity, so `OutOfCalendar` leaves the ledger as it was.
+/// Works out pickup and promised before taking capacity, so `OutOfCalendarError` leaves the ledger as it was.
 /// Takes the quote apart, every field, and moves what the answer needs into the Booking.
-pub fn book(ledger: &mut Ledger, hubs: &Hubs, editions: &Schedule<Edition>, quote: Quote) -> Result<Booking, OutOfCalendar>;
+pub fn book(ledger: &mut Ledger, hubs: &Hubs, editions: &Schedule<Edition>, quote: Quote) -> Result<Booking, OutOfCalendarError>;
 
 // lib.rs: the entry point
 pub use pricing::price;
@@ -422,15 +424,22 @@ let (terms, shipment) = build::shipment(rules, editions, places, names, geo, &ra
 match core::process(&mut ledger, &terms, rulebook.fees(), editions, hubs, shipment) {
     Ok(booking) => Ok(booking),
     Err(NotBooked::Rejected(r)) => Err(Reason::from(r)),                    // NO_ROUTE, TOO_HEAVY: an output line
-    Err(NotBooked::OutOfCalendar) => return Err(io::Error::other(OutOfCalendar)),  // the run stops
+    Err(NotBooked::OutOfCalendar) => return Err(io::Error::other(OutOfCalendarError)),  // the run stops
+    Err(NotBooked::HubNotOnBoard(n)) => return Err(io::Error::other(..)),             // the run stops: no answer would be right
 }
 ```
 
 Fuel is looked up with the order date (it lives in the terms). TOO_HEAVY uses room on the order date and needs only `Hubs` and the editions, so it is pure and has its own step, the last check. The pickup search uses room on later days and runs in `book`.
 
-The money arithmetic runs before TOO_HEAVY, on a weight with no upper bound, so `Dong` saturates instead of overflowing. Only an absurd parcel gets there, and `fits` rejects it right after, so a saturated amount is never printed.
+Weights and money are exact or say why not, and `quote` decides in an order that hides nothing:
 
-Everything up to `Quote` is pure. `book` rejects nothing: its only error is `OutOfCalendar`, which stops the run rather than producing a rejected line.
+1. The input keeps every positive whole number exact (`pricing::Whole`: a `u128`, or `AboveU128`). A chargeable weight past `u64::MAX` grams is `Chargeable::BeyondAnyHub`: every room is a `u64` of grams, so it is TOO_HEAVY, a correct answer, not a clamped number.
+2. The money arithmetic runs before TOO_HEAVY, on a weight with no upper bound, so it is checked: a price past `u64::MAX` dong is kept as `MoneyOverflowError` in `Priced`.
+3. `quote` checks the hub is on the board (else fatal), then TOO_HEAVY (past every room, or past the ceiling), and only then the price: an overflowed price of a parcel that fits stops the run (`NotBooked::MoneyOverflow`), while a heavier parcel is TOO_HEAVY whatever its price.
+
+The rest cannot overflow by construction: `Price::new` checks the rounded total fits, so `total` is plain arithmetic; transit and the extra days for distance are added to the date one after the other, each checked (`OutOfCalendarError`); `Geo::new` rejects roads that add up past `u32::MAX` km (`RoadsTooLongError`), so no shortest route passes `Km`; the ledger's `taken + g` is `checked_add`, and a sum past `u64::MAX` is past every room, so that day has no room.
+
+Everything up to `Quote` is pure. `book` rejects nothing: its only error is `OutOfCalendarError`, which stops the run rather than producing a rejected line.
 
 ### Rejections are values, not errors
 
@@ -540,7 +549,7 @@ Every name lookup goes through one function. It starts as an identity stub (exac
 
 ### Gaps
 
-1. Some guarantees rest on a bound, not a type: booking ends because `quote` bounds the parcel by the room its hub settles at, which holds for any data (section 4). A hub missing from a board has no room (TOO_HEAVY). Ids too wide for their type, a province without a region and a zero divisor stop the loader. A depot id indexes every edition and the road table directly: one from another data folder is a bug, and panics (gap 3).
+1. Some guarantees rest on a bound, not a type: booking ends because `quote` bounds the parcel by the room its hub settles at, which holds for any data (section 4). A hub missing from a board stops the load or the run, never TOO_HEAVY (section 4, data promises). Ids too wide for their type, a province without a region and a zero divisor stop the loader. A depot id indexes every edition and the road table directly: one from another data folder is a bug, and panics (gap 3).
 2. The order *across* checks is a type (section 7). The order *within* a step is still code: both addresses per check, `from` before `to` in the mapping group. Covered by `tests/check_order.rs`.
 3. Ids from two loaded data folders could be mixed. There is one per process, so ids are not branded.
 4. Names are an identity stub until normalisation is designed.
@@ -650,8 +659,8 @@ Goal: zero allocation in steady state, and no user-space copies of input bytes b
 | Hashing | fixed-seed hasher, never `RandomState` |
 | Distances | precomputed matrix, O(1) per order |
 | Dispatch | O(log D) per order (after the segment tree) |
-| Overflow | `checked_*` / `u128` on untrusted arithmetic, so huge input becomes TOO_HEAVY. `overflow-checks = true` in release |
-| Panics | only on a bug: clippy lints deny `unwrap`, `expect`, `panic!`; indexing by id is allowed, as every table covers every id (principle 9). `panic = "abort"` stays as a backstop. Date arithmetic is `checked`: a date past year 9999 is `OutOfCalendar`, a `Result` that stops the run with that message (section 18) |
+| Overflow | never coerced: exact input (`Whole`), `Chargeable::BeyondAnyHub` (TOO_HEAVY), `MoneyOverflowError` (fatal when the parcel fits), load-time bounds for roads; plain operators elsewhere, `overflow-checks = true` in release (section 6) |
+| Panics | only on a bug: clippy lints deny `unwrap`, `expect`, `panic!`; indexing by id is allowed, as every table covers every id (principle 9). `panic = "abort"` stays as a backstop. Date arithmetic is `checked`: a date past year 9999 is `OutOfCalendarError`, a `Result` that stops the run with that message (section 18) |
 | Measurement | shown, not tested: wall-clock time and peak RSS (`/usr/bin/time -l`) for the 1M file, written up in the README |
 | Unsafe | `#![forbid(unsafe_code)]` |
 
@@ -670,6 +679,8 @@ Changes that materially move time or memory. 1M load file, release build, `/usr/
 | one `orders` table, repeats not stored | 2.5 s | 6.6 MB | 50K fewer inserts; database 555 MB; within noise |
 | no panics (lints, `.get()`, saturating, a Julian-day `Day` since replaced by checked `Date`) | 2.5 s | 6.6 MB | within noise. A first version allocated a `String` per quote to avoid a slice index: +0.2 s CPU; reading the written bytes back with `.get(start..)` removed it |
 | `Schedule` as `first` + `BTreeMap<Date, T>`, was a sorted `NonEmpty` + binary search (2026-11-26) | 2.9 s | 6.2 MB | +0.08 s against 2.80 s measured just before on the same machine (both medians of 3, two rounds after). About five lookups per order (fuel, routing, edition, then hub and room per booking day); `BTreeMap::range` costs a little more than a binary search over two or three entries. In exchange the core lost its last schedule `Result` |
+| hub promises checked: complete boards at load (`Hubs::new`), a hub not in the file is fatal in `quote`; `book` indexes the board (2026-11-26) | 3.0 s | 6.3 MB | within noise: interleaved with the commit before it, 2.93 and 2.95 s against 3.02 and 2.93 s. The hot path does the same lookups; the check runs once at load (63 depots × 3 change days × 2 vehicles). The machine read slower than the rows above that day |
+| no coerced values: exact input numbers, `BeyondAnyHub`, checked money (`MoneyOverflowError`), checked ledger sum, roads bounded at load (2026-11-26) | 2.9 s | 6.3 MB | within noise: 2.94 and 2.97 s against 2.93 s for the commit before, interleaved; output identical |
 
 Not material (same within noise): `time::Date` instead of the hand-rolled calendar; the module regroup; saturating money.
 Measurement trap: piping output into `cmp` added about 4 s of wall time; compare files afterwards instead.
@@ -765,17 +776,17 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 ### Units and money **[decided]**
 
 - Units are **plain newtypes with a public field**, no operators: `Grams(pub u64)`, `Dong(pub u64)`, `Km(pub u32)`, `Days(pub u32)` (`quote-core/src/lib.rs`). `Percent` stays `u32` (a ratio, not a unit).
-  - `Days` is a whole-day span, not `time::Duration` (seconds plus nanoseconds, can be negative). It meets a date in one place, `Days::after(date) -> Result<Date, OutOfCalendar>`.
+  - `Days` is a whole-day span, not `time::Duration` (seconds plus nanoseconds, can be negative). It meets a date in one place, `Days::after(date) -> Result<Date, OutOfCalendarError>`.
   - The signature checks the unit: passing a `Dong` where `Grams` is expected does not compile. This reverses an earlier choice of type aliases, which are names, not checks.
-  - The body mixes on purpose: it unpacks (`let Grams(g) = ..`, or `Dong(base): Dong` in the parameter list), works on the numbers with the same `saturating_*` calls as before, and repacks the result. Mixing units is visible where it happens.
+  - The body mixes on purpose: it unpacks (`let Grams(g) = ..`, or `Dong(base): Dong` in the parameter list), works on the numbers, checked where input or data can push them past their type, and repacks the result. Mixing units is visible where it happens.
   - No `Add`/`Mul` impls, so no saturation hidden in an operator, no `units.rs`, no macro. A generic `Quantity<U>` over `std::num::Saturating` and `derive_more` were considered; the first destructures badly, the second panics on overflow (`overflow-checks = true`) and adds a dependency to the core.
   - `Deref` to the inner number was rejected: it is for smart pointers, and it hides the unpacking.
 - `uom` was rejected: integer storage keeps SI base units, so grams and cm truncate (1,500 g stored as 1 kg, 30 cm as 0 m); `f64` storage breaks "integers only"; it has no currency; and l × w × h / 5 → grams needs a density, which no longer reads like the spec.
-- Money saturates instead of overflowing, visibly at the call sites in `pricing.rs` (`saturating_add`, `saturating_mul`, `u128` for the percentage).
+- Money is checked, visibly at the call sites in `pricing.rs` (`checked_add`, `checked_mul`, the percentage split as `base / 100 × p + base % 100 × p / 100` so it needs no wider type); an overflow is `MoneyOverflowError`, never a saturated amount.
 - Types that prove a step ran keep their field private and convert **one way** with `From`: `ChargeableGrams` → `Grams` (only `Parcel::chargeable` makes one), `RoundedTotal` → `Dong` (only `Price::total` makes one, so an unrounded total cannot be printed). Also private: ids, `Quote`, `Terms`, `Route`.
 - The volumetric divisor `5`, the fuel step `1,000` and the total step `1,000` are named constants: the spec fixes them and the data files do not hold them.
 - Dates are `time::Date` directly (4 bytes, `Copy`), built with `default-features = false`: no `std`, so no `now()` to call, and the spec's "nothing reads the system clock" holds by construction. Hand-rolled calendar math was dropped: the engine needs only parse, format, next and add, and a well-used crate is cheaper to trust than our own algorithm. `jiff` was rejected because its day arithmetic goes through spans; `time` gives Julian day numbers (`to_julian_day`), which the segment tree can use as indexes. Known leniency: `time` accepts `+2025-06-30`; harmless, since the spec promises real `YYYY-MM-DD` dates.
-- **Out of calendar [decided].** `Date` ends at year 9999, so stepping a day (`calendar::next`) and adding a span (`Days::after`) are checked and return `Result<Date, OutOfCalendar>`. An earlier `Day(i64)` wrapper saturated instead, so the core could not fail and the error appeared only when printing; it was dropped as a hand-rolled type that hid where things actually go wrong. `OutOfCalendar` is not a rejection (the spec has no such reason, and no real order gets there): `book` returns it (checking pickup and promised before it takes capacity), the service turns it into an `io::Error`, and the run stops with "date past the end of the calendar". `Option` is right at the source (`checked_add`, one way to fail); `Result` is right where it becomes an error the caller must see.
+- **Out of calendar [decided].** `Date` ends at year 9999, so stepping a day (`calendar::next`) and adding a span (`Days::after`) are checked and return `Result<Date, OutOfCalendarError>`. An earlier `Day(i64)` wrapper saturated instead, so the core could not fail and the error appeared only when printing; it was dropped as a hand-rolled type that hid where things actually go wrong. `OutOfCalendarError` is not a rejection (the spec has no such reason, and no real order gets there): `book` returns it (checking pickup and promised before it takes capacity), the service turns it into an `io::Error`, and the run stops with "date past the end of the calendar". `Option` is right at the source (`checked_add`, one way to fail); `Result` is right where it becomes an error the caller must see.
 - No reference-data bundle in the core (section 4). Files follow the data layers and the spec's sections: `calendar.rs` (time), `geo.rs` (space), `edition.rs` (containers, one per drawing of the map), `rules.rs` (dated facts), `leg.rs`, `pricing.rs`, `dispatch.rs`.
 - **Modules own stages, `lib.rs` chains them [decided].** Each module holds a stage's vocabulary and its stage function: `pricing::price` (`Shipment → Priced`), `dispatch::quote` (`Priced → Quote`), `dispatch::book` (`Quote → Booking`), all free functions of the same shape, `stage(inputs, previous) -> Result<Next, Err>`. `lib.rs` re-exports them and chains them in `process`. An earlier cut put `price` in `lib.rs`; it moved back so each stage sits with the private fields it builds and unpacks, and can be tested alone.
 - Core modules form a chain, no cycles, each layer on the ones before: `lib.rs` (the story and shared vocabulary) ← `calendar`, `geo` (substrate) ← `edition` (containers) ← `leg`, `rules` ← `pricing` ← `dispatch`. Dated facts (`FuelBoard`, `DistanceRule`) live in `rules`; what pricing works on (`Parcel`, `Shipment`, `Route`) lives in `pricing`; `geo` is places and roads only; the address forms live in `edition`, and `Leg` in `leg`, with the lane it is made of.
@@ -789,7 +800,7 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 | `Vehicle::fuel()` | `FuelRule.fuel`, from `fees.json` | the data file holds the fuel type per vehicle (principle 4) |
 | `Routing::vehicle(lane, fees, rules)` | private `Route { distance, vehicle, extra_days }`, from one branch of `route` | callers cannot pass the wrong rules, and the three values cannot disagree |
 | `DistrictId` from a table | numbered per order by the edge (equal names → equal ids) | districts are not in the data; a global table would grow with the input |
-| TOO_HEAVY inside `price` | its own stage, `quote`, after `price` | `price` needs no capacity; money saturates instead (section 6) |
+| TOO_HEAVY inside `price` | its own stage, `quote`, after `price` | `price` needs no capacity; it keeps an overflowed price as the error, and `quote` decides whether it matters (section 6) |
 | `Priced` private | `pub`, opaque (fields `pub(super)`), consumed whole by `quote` | `Quote(Priced)` wraps it: the two had the same fields, so a second list only had to be kept in step. `book` destructures the whole `Priced`, so a new field must be used or dropped on purpose. `Terms`, `Shipment`, `Route`, `RoundedTotal`, `ChargeableGrams` stay fully private |
 | `Era<L>`, `Shipment<L>`, `AnyShipment` | `Terms`, `Schedule<Edition>`, one `leg` per edition, `Shipment { leg, parcel }` | the merger is data, not a core concept (section 5.3) |
 | `Plan` → `Quote` (output record) | `Quote` (priced, ready) → `Booking` (with days) | two concerns: the order makes a quote, the capacity makes a booking (section 6) |
@@ -809,5 +820,4 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 
 - Names: identity stub (section 7).
 - serde rejects numbers beyond `f64` (`1e400`) as a malformed line, which ends the run. Planned fix: `&RawValue` (step 7).
-- Successor hubs missing from the post-merger board are not reported: a missing hub reads as room 0, so TOO_HEAVY (section 4).
 - `mapping.csv` is split on commas, without CSV quoting.

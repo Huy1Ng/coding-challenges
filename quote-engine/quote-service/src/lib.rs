@@ -15,10 +15,11 @@ pub mod store;
 use std::io;
 use std::path::Path;
 
+use crate::edge::text::Ymd;
 use crate::edge::{build, name::Scratch, output, raw::RawOrder, reason::Reason};
 use crate::load::{DataFolder, LoadError};
 use quote_core::NotBooked;
-use quote_core::calendar::OutOfCalendar;
+use quote_core::calendar::OutOfCalendarError;
 use quote_core::dispatch::{Booking, Ledger};
 use store::Store;
 
@@ -62,7 +63,7 @@ impl Engine {
     }
 }
 
-/// Every check in spec order, then the booking. The edge's reasons and the core's come back as one `Reason`, an output line; running out of calendar is an `io::Error`, which stops the run.
+/// Every check in spec order, then the booking. The edge's reasons and the core's come back as one `Reason`, an output line. Running out of calendar, an order from a hub not in capacity.json, or a price past `u64::MAX` dong is an `io::Error`, which stops the run: no output line would be right.
 fn evaluate(
     data: &DataFolder,
     ledger: &mut Ledger,
@@ -77,6 +78,13 @@ fn evaluate(
     match quote_core::process(ledger, &terms, rulebook.fees(), editions, hubs, shipment) {
         Ok(booking) => Ok(Ok(booking)),
         Err(NotBooked::Rejected(r)) => Ok(Err(Reason::from(r))), // NO_ROUTE, TOO_HEAVY
-        Err(NotBooked::OutOfCalendar) => Err(io::Error::other(OutOfCalendar)),
+        Err(NotBooked::OutOfCalendar) => Err(io::Error::other(OutOfCalendarError)),
+        Err(NotBooked::MoneyOverflow(e)) => Err(io::Error::other(format!("{}: {e}", raw.order_id))),
+        Err(NotBooked::HubNotOnBoard(n)) => Err(io::Error::other(format!(
+            "{}: hub {} is not in capacity.json on {} (spec 2.1: orders only use hubs that are in the file)",
+            raw.order_id,
+            places.hub_name(n.hub),
+            Ymd(n.day)
+        ))),
     }
 }

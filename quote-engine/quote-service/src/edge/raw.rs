@@ -1,8 +1,9 @@
 //! One input line as serde sees it. Strings borrow from the line where they can.
 
 use std::borrow::Cow;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroU128};
 
+use quote_core::pricing::Whole;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
@@ -50,14 +51,21 @@ impl RawAddress<'_> {
     }
 }
 
-/// A positive whole number (spec 2.7). `1500` and `1500.0` pass. `1.5`, `"1500"`, `true`, `null`, `0`, negatives and a missing key do not. A whole number too big for `u64` saturates, so it becomes TOO_HEAVY later.
-pub fn positive_whole(v: Option<&Value>) -> Option<NonZeroU64> {
+/// A positive whole number (spec 2.7). `1500` and `1500.0` pass. `1.5`, `"1500"`, `true`, `null`, `0`, negatives and a missing key do not. Kept exact: a whole `f64` below 2¹²⁸ converts to `u128` without loss, and one at or above it is `AboveU128`, a real size no hub takes (TOO_HEAVY later), not a clamped number.
+pub fn positive_whole(v: Option<&Value>) -> Option<Whole> {
     let Value::Number(n) = v? else { return None };
-    let whole = n.as_u64().or_else(|| {
-        let f = n.as_f64()?;
-        (f.fract() == 0.0 && f >= 1.0).then_some(f as u64)
-    })?;
-    NonZeroU64::new(whole)
+    if let Some(u) = n.as_u64() {
+        return NonZeroU64::new(u).map(|u| Whole::Exact(u.into()));
+    }
+    let f = n.as_f64()?;
+    if f.fract() != 0.0 || f < 1.0 {
+        return None;
+    }
+    const TWO_TO_128: f64 = 340_282_366_920_938_463_463_374_607_431_768_211_456.0;
+    if f >= TWO_TO_128 {
+        return Some(Whole::AboveU128);
+    }
+    NonZeroU128::new(f as u128).map(Whole::Exact) // whole and in range: exact
 }
 
 fn day<'de, D: Deserializer<'de>>(d: D) -> Result<Date, D::Error> {
@@ -69,16 +77,21 @@ fn day<'de, D: Deserializer<'de>>(d: D) -> Result<Date, D::Error> {
 mod tests {
     use super::*;
 
-    fn parse(json: &str) -> Option<u64> {
-        positive_whole(serde_json::from_str::<Option<Value>>(json).unwrap().as_ref()).map(NonZeroU64::get)
+    fn parse(json: &str) -> Option<Whole> {
+        positive_whole(serde_json::from_str::<Option<Value>>(json).unwrap().as_ref())
+    }
+
+    fn exact(n: u128) -> Option<Whole> {
+        Some(Whole::Exact(NonZeroU128::new(n).unwrap()))
     }
 
     #[test]
     fn whole_numbers_only() {
-        assert_eq!(parse("1500"), Some(1500));
-        assert_eq!(parse("1500.0"), Some(1500));
-        assert_eq!(parse("1e3"), Some(1000));
-        assert_eq!(parse("1e30"), Some(u64::MAX));
+        assert_eq!(parse("1500"), exact(1500));
+        assert_eq!(parse("1500.0"), exact(1500));
+        assert_eq!(parse("1e3"), exact(1000));
+        assert_eq!(parse("1e30"), exact(1_000_000_000_000_000_019_884_624_838_656)); // the `f64` nearest 10³⁰, exactly; not clamped
+        assert_eq!(parse("1e40"), Some(Whole::AboveU128));
         for bad in ["1.5", "\"1500\"", "true", "null", "0", "-5", "0.0"] {
             assert_eq!(parse(bad), None, "{bad}");
         }
