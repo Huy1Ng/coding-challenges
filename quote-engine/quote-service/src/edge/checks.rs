@@ -6,13 +6,39 @@ Each check takes the previous check's result: `dated → located → measured �
 use quote_core::calendar::Schedule;
 use quote_core::edition::{DistrictId, Edition, Legacy, LegacyAddress, Wards2025, Wards2025Address};
 use quote_core::geo::Geo;
-use quote_core::pricing::{Dims, Parcel, Shipment};
+use quote_core::pricing::{ChargeableGrams, Dims, Parcel, Shipment, WeightOverflowError};
 use quote_core::rules::{Rulebook, Terms};
 
 use super::name::Scratch;
 use super::places::{Named, Places};
-use super::raw::{RawAddress, RawOrder, positive_whole};
+use super::raw::{NumberTooLargeError, RawAddress, RawOrder, positive_whole};
 use super::reason::Reason;
+
+/// Why the checks made no shipment: a reason (an output line; the run goes on) or a number past `u64` (the run stops). Match it with no wildcard, so neither is taken for the other.
+#[derive(Debug)]
+pub enum NotBuilt {
+    Rejected(Reason),
+    NumberTooLarge(NumberTooLargeError),
+    WeightOverflow(WeightOverflowError),
+}
+
+impl From<Reason> for NotBuilt {
+    fn from(r: Reason) -> NotBuilt {
+        NotBuilt::Rejected(r)
+    }
+}
+
+impl From<NumberTooLargeError> for NotBuilt {
+    fn from(e: NumberTooLargeError) -> NotBuilt {
+        NotBuilt::NumberTooLarge(e)
+    }
+}
+
+impl From<WeightOverflowError> for NotBuilt {
+    fn from(e: WeightOverflowError) -> NotBuilt {
+        NotBuilt::WeightOverflow(e)
+    }
+}
 
 /// NO_PRICE_BOARD passed: a fuel board is in force on the order day, and the order's edition is known.
 pub struct Dated<'r> {
@@ -34,10 +60,10 @@ enum Ends<'r> {
     Wards2025 { edition: &'r Wards2025, from: Named, to: Named },
 }
 
-/// BAD_WEIGHT and BAD_DIMENSIONS passed.
+/// BAD_WEIGHT and BAD_DIMENSIONS passed, and the weight it is charged by is known.
 pub struct Measured<'r> {
     located: Located<'r>,
-    parcel: Parcel,
+    chargeable: ChargeableGrams,
 }
 
 /// NO_PRICE_BOARD.
@@ -74,23 +100,25 @@ pub fn located<'r>(places: &Places, names: &mut Scratch, d: Dated<'r>) -> Result
     Ok(Located { raw, terms, ends })
 }
 
-/// BAD_WEIGHT, then BAD_DIMENSIONS.
-pub fn measured(located: Located<'_>) -> Result<Measured<'_>, Reason> {
+/// BAD_WEIGHT, then BAD_DIMENSIONS. A number past `u64` stops the run ahead of both, so it is never hidden behind a reason; then so does a volume weight past `u64` grams.
+pub fn measured(located: Located<'_>) -> Result<Measured<'_>, NotBuilt> {
     let raw = located.raw;
-    let weight = positive_whole(raw.weight_g.as_ref()).ok_or(Reason::BadWeight)?;
-    let parcel = match [&raw.length_cm, &raw.width_cm, &raw.height_cm] {
-        [None, None, None] => Parcel::WeightOnly(weight),
-        [l, w, h] => match [l, w, h].map(|d| positive_whole(d.as_ref())) {
-            [Some(l), Some(w), Some(h)] => Parcel::Measured { weight, dims: Dims::new(l, w, h) },
-            _ => return Err(Reason::BadDimensions),
-        },
+    let given = [&raw.length_cm, &raw.width_cm, &raw.height_cm];
+    let weight = positive_whole(raw.weight_g.as_ref())?;
+    let [l, w, h] = given.map(|d| positive_whole(d.as_ref()));
+    let sides = [l?, w?, h?];
+    let weight = weight.ok_or(Reason::BadWeight)?;
+    let parcel = match (given, sides) {
+        ([None, None, None], _) => Parcel::WeightOnly(weight),
+        (_, [Some(l), Some(w), Some(h)]) => Parcel::Measured { weight, dims: Dims::new(l, w, h) },
+        _ => return Err(Reason::BadDimensions.into()),
     };
-    Ok(Measured { located, parcel })
+    Ok(Measured { located, chargeable: parcel.chargeable()? })
 }
 
 /// In `Wards2025`: UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS, `from` first, then `to`. Then the shipment, its leg read in the order's edition.
 pub fn resolved(places: &Places, names: &mut Scratch, geo: &Geo, m: Measured<'_>) -> Result<(Terms, Shipment), Reason> {
-    let Measured { located: Located { raw, terms, ends }, parcel } = m;
+    let Measured { located: Located { raw, terms, ends }, chargeable } = m;
     let leg = match ends {
         Ends::Legacy { edition, from, to } => edition.leg(geo, from, to),
         Ends::Wards2025 { edition, from, to } => {
@@ -99,7 +127,7 @@ pub fn resolved(places: &Places, names: &mut Scratch, geo: &Geo, m: Measured<'_>
             edition.leg(geo, from, to)
         }
     };
-    Ok((terms, Shipment::new(leg, parcel)))
+    Ok((terms, Shipment::new(leg, chargeable)))
 }
 
 /// Equal names get equal ids; ids mean nothing outside this order.

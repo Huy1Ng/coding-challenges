@@ -15,11 +15,11 @@ pub mod store;
 use std::io;
 use std::path::Path;
 
+use crate::edge::build::NotBuilt;
 use crate::edge::text::Ymd;
 use crate::edge::{build, name::Scratch, output, raw::RawOrder, reason::Reason};
 use crate::load::{DataFolder, LoadError};
 use quote_core::NotBooked;
-use quote_core::calendar::OutOfCalendarError;
 use quote_core::dispatch::{Booking, Ledger};
 use store::Store;
 
@@ -73,12 +73,14 @@ fn evaluate(
     let DataFolder { rulebook, editions, geo, hubs, places } = data;
     let (terms, shipment) = match build::shipment(rulebook, editions, places, names, geo, raw) {
         Ok(built) => built,
-        Err(reason) => return Ok(Err(reason)), // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
+        Err(NotBuilt::Rejected(reason)) => return Ok(Err(reason)), // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
+        Err(NotBuilt::NumberTooLarge(e)) => return Err(io::Error::other(format!("{}: {e}", raw.order_id))),
+        Err(NotBuilt::WeightOverflow(e)) => return Err(io::Error::other(format!("{}: {e}", raw.order_id))),
     };
     match quote_core::process(ledger, &terms, rulebook.fees(), editions, hubs, shipment) {
         Ok(booking) => Ok(Ok(booking)),
         Err(NotBooked::Rejected(r)) => Ok(Err(Reason::from(r))), // NO_ROUTE, TOO_HEAVY
-        Err(NotBooked::OutOfCalendar) => Err(io::Error::other(OutOfCalendarError)),
+        Err(NotBooked::OutOfCalendar(e)) => Err(io::Error::other(e)),
         Err(NotBooked::MoneyOverflow(e)) => Err(io::Error::other(format!("{}: {e}", raw.order_id))),
         Err(NotBooked::HubNotOnBoard(n)) => Err(io::Error::other(format!(
             "{}: hub {} is not in capacity.json on {} (spec 2.1: orders only use hubs that are in the file)",

@@ -24,7 +24,7 @@ use pricing::{MoneyOverflowError, Shipment};
 use rules::{Fees, Terms};
 
 /* The shared vocabulary. Each unit is its own type, so a signature that takes `Grams` rejects `Dong`. The field is public: any number is a valid amount, and a body that mixes units unpacks them on purpose (`let Grams(g) = ..`).
-Arithmetic stays on the unpacked numbers, and the types add no operators. Where input or data can push a value past its type, the step checks it and says what that means (a rejection or an error); elsewhere plain operators, which panic on overflow in every build (`overflow-checks`), so only a bug reaches one.
+Arithmetic stays on the unpacked numbers, and the types add no operators. Where input or data can push a value past its type, the step checks it and says what that means (a rejection or an error), or saturates where the bound is the spec's own answer (a floor of zero, a cap); elsewhere plain operators, which panic on overflow in every build (`overflow-checks`), so only a bug reaches one.
 */
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct Grams(pub u64);
@@ -63,7 +63,7 @@ pub enum Rejection {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NotBooked {
     Rejected(Rejection),
-    OutOfCalendar,
+    OutOfCalendar(OutOfCalendarError),
     HubNotOnBoard(HubNotOnBoardError),
     MoneyOverflow(MoneyOverflowError),
 }
@@ -85,8 +85,8 @@ impl From<Rejection> for NotBooked {
 }
 
 impl From<OutOfCalendarError> for NotBooked {
-    fn from(_: OutOfCalendarError) -> NotBooked {
-        NotBooked::OutOfCalendar
+    fn from(e: OutOfCalendarError) -> NotBooked {
+        NotBooked::OutOfCalendar(e)
     }
 }
 
@@ -107,7 +107,7 @@ pub fn process(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::num::{NonZeroU32, NonZeroU64, NonZeroU128};
+    use std::num::{NonZeroU32, NonZeroU64};
 
     use time::macros::date;
 
@@ -115,7 +115,7 @@ mod tests {
     use dispatch::{CapacityBoard, Hub};
     use edition::{DistrictId, Legacy, LegacyAddress, Place, ProvinceId, RegionId, Wards2025};
     use geo::{Depot, Geo};
-    use pricing::{Parcel, Whole};
+    use pricing::Parcel;
     use rules::{
         Blocks, DistanceRule, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Posted, Routing, Rulebook, Service,
         SurchargeRule,
@@ -175,8 +175,8 @@ mod tests {
         let Edition::Legacy(legacy) = editions.on(terms.day()) else { panic!("before the merger") };
         let from = LegacyAddress::new(Depot::new(0).unwrap(), DistrictId::new(0)); // Thủ Dầu Một, Bình Dương
         let to = LegacyAddress::new(Depot::new(1).unwrap(), DistrictId::new(1)); // Quận 1, Hồ Chí Minh
-        let parcel = Parcel::WeightOnly(Whole::Exact(NonZeroU128::new(1500).unwrap()));
-        let shipment = Shipment::new(legacy.leg(&geo, from, to), parcel);
+        let chargeable = Parcel::WeightOnly(NonZeroU64::new(1500).unwrap()).chargeable().unwrap();
+        let shipment = Shipment::new(legacy.leg(&geo, from, to), chargeable);
 
         let booking = process(&mut Ledger::default(), &terms, rulebook.fees(), &editions, &hubs, shipment).unwrap();
         assert_eq!(booking.lane, leg::Lane::SameRegion); // two provinces, one region

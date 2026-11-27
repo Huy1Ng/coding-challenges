@@ -9,7 +9,7 @@ use super::calendar::{self, OutOfCalendarError, Schedule};
 use super::edition::{Edition, Grouping, ProvinceId, RegionId};
 use super::geo::Depot;
 use super::leg::Lane;
-use super::pricing::{ChargeableGrams, Distance, Load, MoneyOverflowError, Price, Priced};
+use super::pricing::{ChargeableGrams, Distance, MoneyOverflowError, Price, Priced};
 use super::{Days, Grams, Rejection, Vehicle};
 
 /// A motorbike hub is a province, a truck hub is a region.
@@ -149,14 +149,11 @@ pub enum NotQuoted {
 
 /** Stage `Priced → Quote`: TOO_HEAVY, the last check. Pure and independent of bookings, so quotes can be made in parallel and never go stale.
 
-In this order, so a fatal error is never hidden behind a rejection and a rejection never behind an error that would not matter: the hub must be on the board (else the run stops); a parcel past every room, or heavier than the daily room of its hub on the order day or than the room it settles at, is TOO_HEAVY; only a parcel that fits needs its price, and a price that overflowed stops the run. The settled bound is what lets `book` end for any data. From `settled` on, the room is constant forever, so a parcel that fits it finds an empty day. The spec promises a hub never gets smaller (2.1), so on real data the settled room is never the smaller one and the answer is the spec's; on data that breaks the promise it is still an answer, not a hang.
+In this order, so a fatal error is never hidden behind a rejection and a rejection never behind an error that would not matter: the hub must be on the board (else the run stops); a parcel heavier than the daily room of its hub on the order day or than the room it settles at, is TOO_HEAVY; only a parcel that fits needs its price, and a price that overflowed stops the run. The settled bound is what lets `book` end for any data. From `settled` on, the room is constant forever, so a parcel that fits it finds an empty day. The spec promises a hub never gets smaller (2.1), so on real data the settled room is never the smaller one and the answer is the spec's; on data that breaks the promise it is still an answer, not a hang.
 */
 pub fn quote(hubs: &Hubs, editions: &Schedule<Edition>, priced: Priced) -> Result<Quote, NotQuoted> {
-    let Priced { lane, distance, vehicle, origin, day, load, transit, extra_days } = priced;
+    let Priced { lane, distance, vehicle, origin, day, chargeable, price, transit, extra_days } = priced;
     let ceiling = hubs.ceiling(editions, vehicle, origin, day).map_err(NotQuoted::HubNotOnBoard)?;
-    let Load::Charged { chargeable, price } = load else {
-        return Err(NotQuoted::Rejected(Rejection::TooHeavy)); // past every room
-    };
     if Grams::from(chargeable) > ceiling {
         return Err(NotQuoted::Rejected(Rejection::TooHeavy));
     }
@@ -228,13 +225,13 @@ pub struct Booking {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::num::NonZeroU128;
+    use std::num::NonZeroU64;
 
     use time::macros::date;
 
     use super::*;
     use crate::edition::{Legacy, Place, Wards2025};
-    use crate::pricing::{Chargeable, Parcel, Whole};
+    use crate::pricing::Parcel;
     use crate::{Days, Dong};
 
     fn province() -> ProvinceId {
@@ -256,39 +253,36 @@ mod tests {
         Depot::new(0).unwrap()
     }
 
-    /// A board with these hubs on it.
+    /// A board with these hubs on it, room in grams.
     fn board(hubs: &[(Hub, u64)]) -> CapacityBoard {
         let mut room = CapacityBoard::default();
-        hubs.iter().for_each(|&(hub, kg)| room.set(hub, Grams(kg * 1000)));
+        hubs.iter().for_each(|&(hub, g)| room.set(hub, Grams(g)));
         room
     }
 
     /// Its motorbike hub has 60 kg a day, then only 10 kg from 06-28: data that breaks the spec's promise that a hub never gets smaller.
     fn shrinking(editions: &Schedule<Edition>) -> Hubs {
         let truck = (Hub::Region(region()), 0);
-        let (wide, narrow) =
-            (board(&[(Hub::Province(province()), 60), truck]), board(&[(Hub::Province(province()), 10), truck]));
+        let (wide, narrow) = (
+            board(&[(Hub::Province(province()), 60_000), truck]),
+            board(&[(Hub::Province(province()), 10_000), truck]),
+        );
         let boards = Schedule::new(wide, BTreeMap::from([(date!(2025 - 06 - 28), narrow)])); // the first board also covers the days before it
         Hubs::new(boards, editions, std::iter::once(depot())).unwrap()
     }
 
-    fn priced_as(load: Load, day: Date) -> Priced {
-        let (lane, distance, vehicle, origin) = (Lane::Local, Distance::ByLane, Vehicle::Motorbike, depot());
-        Priced { lane, distance, vehicle, origin, day, load, transit: Days(1), extra_days: Days(0) }
+    fn priced_as(grams: u64, price: Result<Price, MoneyOverflowError>, day: Date) -> Priced {
+        let (lane, distance, vehicle, origin, chargeable) =
+            (Lane::Local, Distance::ByLane, Vehicle::Motorbike, depot(), charged(grams));
+        Priced { lane, distance, vehicle, origin, day, chargeable, price, transit: Days(1), extra_days: Days(0) }
     }
 
     fn charged(grams: u64) -> ChargeableGrams {
-        let Chargeable::Grams(g) =
-            Parcel::WeightOnly(Whole::Exact(NonZeroU128::new(grams.into()).unwrap())).chargeable()
-        else {
-            panic!("{grams} g fits")
-        };
-        g
+        Parcel::WeightOnly(NonZeroU64::new(grams).unwrap()).chargeable().unwrap()
     }
 
     fn priced(kg: u64, day: Date) -> Priced {
-        let price = Price::new(Dong(0), Dong(0));
-        priced_as(Load::Charged { chargeable: charged(kg * 1000), price }, day)
+        priced_as(kg * 1000, Price::new(Dong(0), Dong(0)), day)
     }
 
     fn quoted(grams: u64, day: Date) -> Quote {
@@ -322,7 +316,7 @@ mod tests {
     #[test]
     fn an_order_from_a_hub_not_on_the_board_is_fatal_not_too_heavy() {
         let editions = alone();
-        let only_trucks = Schedule::new(board(&[(Hub::Region(region()), 500)]), BTreeMap::new());
+        let only_trucks = Schedule::new(board(&[(Hub::Region(region()), 500_000)]), BTreeMap::new());
         let hubs = Hubs::new(only_trucks, &editions, std::iter::once(depot())).unwrap(); // never on the board, so never leaves it
         let day = date!(2025 - 06 - 26);
         let not_on_board = HubNotOnBoardError { hub: Hub::Province(province()), day };
@@ -330,25 +324,21 @@ mod tests {
     }
 
     #[test]
-    fn past_every_room_is_too_heavy_and_an_overflowing_price_is_fatal_only_if_it_fits() {
+    fn an_overflowing_price_is_fatal_only_if_it_fits() {
         let editions = alone();
         let hubs = shrinking(&editions);
         let day = date!(2025 - 06 - 26);
         let too_heavy = Some(NotQuoted::Rejected(Rejection::TooHeavy));
-        assert_eq!(quote(&hubs, &editions, priced_as(Load::BeyondAnyHub, day)).err(), too_heavy);
-        let overflowing = |g| Load::Charged { chargeable: charged(g), price: Err(MoneyOverflowError) };
-        assert_eq!(quote(&hubs, &editions, priced_as(overflowing(20_000), day)).err(), too_heavy); // heavier than 10 kg: the price does not matter
+        let overflowing = |g| priced_as(g, Err(MoneyOverflowError), day);
+        assert_eq!(quote(&hubs, &editions, overflowing(20_000)).err(), too_heavy); // heavier than 10 kg: the price does not matter
         let fatal = Some(NotQuoted::MoneyOverflow(MoneyOverflowError));
-        assert_eq!(quote(&hubs, &editions, priced_as(overflowing(5_000), day)).err(), fatal);
+        assert_eq!(quote(&hubs, &editions, overflowing(5_000)).err(), fatal);
     }
 
     #[test]
     fn a_sum_past_u64_does_not_fit_even_a_room_of_u64_max() {
         let editions = alone();
-        let full = (Hub::Province(province()), u64::MAX);
-        let mut endless = CapacityBoard::default();
-        endless.set(full.0, Grams(full.1));
-        endless.set(Hub::Region(region()), Grams(0));
+        let endless = board(&[(Hub::Province(province()), u64::MAX), (Hub::Region(region()), 0)]);
         let hubs = Hubs::new(Schedule::new(endless, BTreeMap::new()), &editions, std::iter::once(depot())).unwrap();
         let mut ledger = Ledger::default();
         let day = date!(2025 - 06 - 26);
@@ -360,8 +350,8 @@ mod tests {
     #[test]
     fn a_hub_that_leaves_a_later_board_stops_the_load() {
         let editions = alone();
-        let truck = (Hub::Region(region()), 500);
-        let first = board(&[(Hub::Province(province()), 60), truck]);
+        let truck = (Hub::Region(region()), 500_000);
+        let first = board(&[(Hub::Province(province()), 60_000), truck]);
         let boards = Schedule::new(first, BTreeMap::from([(date!(2025 - 06 - 28), board(&[truck]))]));
         let leaves =
             BoardIncompleteError { depot: depot(), hub: Hub::Province(province()), day: date!(2025 - 06 - 28) };

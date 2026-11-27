@@ -1,7 +1,7 @@
 //! Spec 2.2: lane, chargeable weight, base fee, surcharge and total, each its own step.
 
 use std::fmt;
-use std::num::NonZeroU128;
+use std::num::NonZeroU64;
 
 use time::Date;
 
@@ -10,7 +10,7 @@ use super::leg::{Lane, Leg};
 use super::rules::{Blocks, Fees, FuelRule, Routing, Service, SurchargeRule, Terms};
 use super::{Days, Dong, Grams, Km, Rejection, Vehicle};
 
-// Nothing here saturates or wraps: every value is exact, or the step says why it is not. A parcel past every hub's room is `Chargeable::BeyondAnyHub`, so TOO_HEAVY; a price past `u64::MAX` dong is `MoneyOverflowError`, fatal once `quote` finds the parcel fits its hub.
+// Every value is exact, or the step says why it is not. The few saturating steps are exact too: each bound is the spec's own answer (nothing over the first block, no step below the reference, the cap). A volume weight past `u64::MAX` grams is `WeightOverflowError`, and a price past `u64::MAX` dong is `MoneyOverflowError`: both fatal, the second only once `quote` finds the parcel fits its hub.
 
 /// cm³ per gram of volume weight (spec 2.2 step 2).
 const VOLUMETRIC_DIVISOR: u128 = 5;
@@ -21,23 +21,16 @@ const TOTAL_STEP: u64 = 1_000;
 
 // ---- The parcel: a positive weight, and all three dimensions or none
 
-/// A positive whole number of the input (spec 2.7), kept exact: up to `u128`, or above it. Above is not an error: it is a real size, only one no hub can take.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Whole {
-    Exact(NonZeroU128),
-    AboveU128,
-}
-
 /// Grams in the input, positive.
 #[derive(Clone, Copy, Debug)]
 pub enum Parcel {
-    WeightOnly(Whole),
-    Measured { weight: Whole, dims: Dims },
+    WeightOnly(NonZeroU64),
+    Measured { weight: NonZeroU64, dims: Dims },
 }
 
 /// Length, width and height in cm, all positive.
 #[derive(Clone, Copy, Debug)]
-pub struct Dims([Whole; 3]);
+pub struct Dims([NonZeroU64; 3]);
 
 /// The weight the spec charges. The field is private and only `Parcel::chargeable` makes one, so code that takes a `ChargeableGrams` cannot be handed a raw weight. It converts into `Grams`, never the other way.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -49,71 +42,53 @@ impl From<ChargeableGrams> for Grams {
     }
 }
 
-/// What the spec charges by: grams, or more than `u64::MAX` grams. Every hub's room is a `u64` of grams, so the second is too heavy for any hub: TOO_HEAVY, not an error. Ordered as weights are: `BeyondAnyHub` is heavier than any grams.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum Chargeable {
-    Grams(ChargeableGrams),
-    BeyondAnyHub,
-}
+/// A volume weight past `u64::MAX` grams. Not a rejection: no real parcel gets there, so the run stops.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WeightOverflowError;
 
-impl Chargeable {
-    /// Exact grams: within `u64`, or past every room.
-    fn of(grams: u128) -> Chargeable {
-        match u64::try_from(grams) {
-            Ok(g) => Chargeable::Grams(ChargeableGrams(Grams(g))),
-            Err(_) => Chargeable::BeyondAnyHub,
-        }
+impl fmt::Display for WeightOverflowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the volume weight is past 18,446,744,073,709,551,615 g")
     }
 }
 
-impl From<Whole> for Chargeable {
-    /// An input weight in grams.
-    fn from(weight: Whole) -> Chargeable {
-        match weight {
-            Whole::Exact(g) => Chargeable::of(g.get()),
-            Whole::AboveU128 => Chargeable::BeyondAnyHub,
-        }
-    }
-}
+impl std::error::Error for WeightOverflowError {}
 
 impl Parcel {
-    /// The larger of actual and volume weight (l × w × h / 5, rounded up), exact.
-    pub fn chargeable(&self) -> Chargeable {
-        match *self {
-            Parcel::WeightOnly(weight) => weight.into(),
-            Parcel::Measured { weight, dims } => Chargeable::from(weight).max(dims.volume_weight()),
-        }
+    /// The larger of actual and volume weight (l × w × h / 5, rounded up).
+    pub fn chargeable(&self) -> Result<ChargeableGrams, WeightOverflowError> {
+        let grams = match *self {
+            Parcel::WeightOnly(weight) => weight.get(),
+            Parcel::Measured { weight, dims } => weight.get().max(dims.volume_weight()?),
+        };
+        Ok(ChargeableGrams(Grams(grams)))
     }
 }
 
 impl Dims {
-    pub fn new(l: Whole, w: Whole, h: Whole) -> Self {
+    pub fn new(l: NonZeroU64, w: NonZeroU64, h: NonZeroU64) -> Self {
         Dims([l, w, h])
     }
 
-    /// Grams, rounded up. A side past `u128` cm, or a volume past `u128` cm³, is past every room.
-    fn volume_weight(self) -> Chargeable {
-        let Dims([Whole::Exact(l), Whole::Exact(w), Whole::Exact(h)]) = self else {
-            return Chargeable::BeyondAnyHub;
-        };
-        match l.get().checked_mul(w.get()).and_then(|lw| lw.checked_mul(h.get())) {
-            Some(cm3) => Chargeable::of(cm3.div_ceil(VOLUMETRIC_DIVISOR)),
-            None => Chargeable::BeyondAnyHub,
-        }
+    /// Grams, rounded up. Three `u64` sides multiply past `u128`, so both the volume and the grams are checked.
+    fn volume_weight(self) -> Result<u64, WeightOverflowError> {
+        let [l, w, h] = self.0.map(|x| u128::from(x.get()));
+        let cm3 = l.checked_mul(w).and_then(|lw| lw.checked_mul(h)).ok_or(WeightOverflowError)?;
+        u64::try_from(cm3.div_ceil(VOLUMETRIC_DIVISOR)).map_err(|_| WeightOverflowError)
     }
 }
 
 // ---- Shipments
 
-/// What is sent and how far: the leg and the parcel. Not `Clone`: `price` consumes it.
+/// What is sent and how far: the leg and the weight it is charged by. Not `Clone`: `price` consumes it.
 pub struct Shipment {
     leg: Leg,
-    parcel: Parcel,
+    chargeable: ChargeableGrams,
 }
 
 impl Shipment {
-    pub fn new(leg: Leg, parcel: Parcel) -> Self {
-        Shipment { leg, parcel }
+    pub fn new(leg: Leg, chargeable: ChargeableGrams) -> Self {
+        Shipment { leg, chargeable }
     }
 }
 
@@ -221,13 +196,6 @@ impl From<RoundedTotal> for Dong {
     }
 }
 
-/// What the parcel weighs and costs, as far as `price` can tell before TOO_HEAVY. A price that overflows is kept as the error: it matters only if `quote` finds the parcel fits its hub.
-#[derive(Debug)]
-pub(crate) enum Load {
-    Charged { chargeable: ChargeableGrams, price: Result<Price, MoneyOverflowError> },
-    BeyondAnyHub,
-}
-
 /// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `dispatch::quote` turns it into a `Quote`. Not `Clone`: one shipment, one priced, one quote.
 #[derive(Debug)]
 pub struct Priced {
@@ -236,28 +204,26 @@ pub struct Priced {
     pub(super) vehicle: Vehicle,
     pub(super) origin: Depot, // the hub follows it
     pub(super) day: Date,
-    pub(super) load: Load,
-    pub(super) transit: Days,    // the lane's
-    pub(super) extra_days: Days, // for distance, added after `transit`
+    pub(super) chargeable: ChargeableGrams,
+    pub(super) price: Result<Price, MoneyOverflowError>, // kept as the error: it matters only if `quote` finds the parcel fits its hub
+    pub(super) transit: Days,                            // the lane's
+    pub(super) extra_days: Days,                         // for distance, added after `transit`
 }
 
 /// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. Rejects with NO_ROUTE.
 pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, Rejection> {
-    let Shipment { leg, parcel } = s;
+    let Shipment { leg, chargeable } = s;
     let lane = leg.lane();
     let service = fees.lanes.get(lane);
     let Route { distance, vehicle, extra_days } = route(terms, &leg, service.vehicle)?;
-    let load = match parcel.chargeable() {
-        Chargeable::BeyondAnyHub => Load::BeyondAnyHub,
-        Chargeable::Grams(g) => Load::Charged { chargeable: g, price: cost(terms, fees, service, vehicle, g) },
-    };
     Ok(Priced {
         lane,
         distance,
         vehicle,
         origin: leg.origin(),
         day: terms.day(),
-        load,
+        chargeable,
+        price: cost(terms, fees, service, vehicle, chargeable),
         transit: service.transit_days,
         extra_days,
     })
@@ -279,8 +245,6 @@ fn cost(
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
-
     use super::*;
     use crate::rules::Fuel;
 
@@ -288,12 +252,8 @@ mod tests {
         NonZeroU64::new(x).unwrap()
     }
 
-    fn whole(x: u64) -> Whole {
-        Whole::Exact(n(x).into())
-    }
-
-    fn grams(g: u64) -> Chargeable {
-        Chargeable::Grams(ChargeableGrams(Grams(g)))
+    fn grams(g: u64) -> Result<ChargeableGrams, WeightOverflowError> {
+        Ok(ChargeableGrams(Grams(g)))
     }
 
     fn rate(first: u64, extra: u64) -> Service {
@@ -303,16 +263,15 @@ mod tests {
 
     #[test]
     fn chargeable_is_the_larger_weight() {
-        let measured = |weight, l, w, h| Parcel::Measured { weight, dims: Dims::new(l, w, h) };
-        let m = |weight, l, w, h| measured(whole(weight), whole(l), whole(w), whole(h)).chargeable();
+        let m =
+            |weight, l, w, h| Parcel::Measured { weight: n(weight), dims: Dims::new(n(l), n(w), n(h)) }.chargeable();
         assert_eq!(m(800, 30, 20, 20), grams(2400));
         assert_eq!(m(800, 1, 1, 6), grams(800));
         assert_eq!(m(1, 1, 1, 6), grams(2)); // 6 / 5 rounds up
-        assert_eq!(Parcel::WeightOnly(whole(1500)).chargeable(), grams(1500));
-        assert_eq!(Parcel::WeightOnly(whole(u64::MAX)).chargeable(), grams(u64::MAX)); // exact, not a sentinel
-        assert_eq!(m(1, u64::MAX, u64::MAX, u64::MAX), Chargeable::BeyondAnyHub); // past `u128` cm³
-        assert_eq!(m(1, u64::MAX, 6, 1), Chargeable::BeyondAnyHub); // fits `u128`, past `u64` grams
-        assert_eq!(Parcel::WeightOnly(Whole::AboveU128).chargeable(), Chargeable::BeyondAnyHub);
+        assert_eq!(Parcel::WeightOnly(n(1500)).chargeable(), grams(1500));
+        assert_eq!(Parcel::WeightOnly(n(u64::MAX)).chargeable(), grams(u64::MAX));
+        assert_eq!(m(1, u64::MAX, u64::MAX, u64::MAX), Err(WeightOverflowError)); // past `u128` cm³
+        assert_eq!(m(1, u64::MAX, 6, 1), Err(WeightOverflowError)); // fits `u128`, past `u64` grams
     }
 
     #[test]

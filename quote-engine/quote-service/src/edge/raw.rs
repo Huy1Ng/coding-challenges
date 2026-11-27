@@ -1,9 +1,9 @@
 //! One input line as serde sees it. Strings borrow from the line where they can.
 
 use std::borrow::Cow;
-use std::num::{NonZeroU64, NonZeroU128};
+use std::fmt;
+use std::num::NonZeroU64;
 
-use quote_core::pricing::Whole;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
@@ -51,21 +51,30 @@ impl RawAddress<'_> {
     }
 }
 
-/// A positive whole number (spec 2.7). `1500` and `1500.0` pass. `1.5`, `"1500"`, `true`, `null`, `0`, negatives and a missing key do not. Kept exact: a whole `f64` below 2¹²⁸ converts to `u128` without loss, and one at or above it is `AboveU128`, a real size no hub takes (TOO_HEAVY later), not a clamped number.
-pub fn positive_whole(v: Option<&Value>) -> Option<Whole> {
-    let Value::Number(n) = v? else { return None };
+/// A whole number past `u64::MAX` in a weight or a dimension. Not a rejection: no real parcel gets there, so the run stops.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NumberTooLargeError;
+
+impl fmt::Display for NumberTooLargeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a weight or dimension is past 18,446,744,073,709,551,615")
+    }
+}
+
+impl std::error::Error for NumberTooLargeError {}
+
+/// A positive whole number (spec 2.7), or `None`. `1500` and `1500.0` pass. `1.5`, `"1500"`, `true`, `null`, `0`, negatives and a missing key do not. A whole number past `u64::MAX` fails.
+pub fn positive_whole(v: Option<&Value>) -> Result<Option<NonZeroU64>, NumberTooLargeError> {
+    let Some(Value::Number(n)) = v else { return Ok(None) };
     if let Some(u) = n.as_u64() {
-        return NonZeroU64::new(u).map(|u| Whole::Exact(u.into()));
+        return Ok(NonZeroU64::new(u));
     }
-    let f = n.as_f64()?;
-    if f.fract() != 0.0 || f < 1.0 {
-        return None;
+    let Some(f) = n.as_f64().filter(|f| f.fract() == 0.0 && *f >= 1.0) else { return Ok(None) };
+    const TWO_TO_64: f64 = 18_446_744_073_709_551_616.0;
+    if f >= TWO_TO_64 {
+        return Err(NumberTooLargeError);
     }
-    const TWO_TO_128: f64 = 340_282_366_920_938_463_463_374_607_431_768_211_456.0;
-    if f >= TWO_TO_128 {
-        return Some(Whole::AboveU128);
-    }
-    NonZeroU128::new(f as u128).map(Whole::Exact) // whole and in range: exact
+    Ok(NonZeroU64::new(f as u64)) // whole and below 2⁶⁴: exact
 }
 
 fn day<'de, D: Deserializer<'de>>(d: D) -> Result<Date, D::Error> {
@@ -77,23 +86,21 @@ fn day<'de, D: Deserializer<'de>>(d: D) -> Result<Date, D::Error> {
 mod tests {
     use super::*;
 
-    fn parse(json: &str) -> Option<Whole> {
-        positive_whole(serde_json::from_str::<Option<Value>>(json).unwrap().as_ref())
-    }
-
-    fn exact(n: u128) -> Option<Whole> {
-        Some(Whole::Exact(NonZeroU128::new(n).unwrap()))
+    fn parse(json: &str) -> Result<Option<u64>, NumberTooLargeError> {
+        positive_whole(serde_json::from_str::<Option<Value>>(json).unwrap().as_ref()).map(|n| n.map(NonZeroU64::get))
     }
 
     #[test]
     fn whole_numbers_only() {
-        assert_eq!(parse("1500"), exact(1500));
-        assert_eq!(parse("1500.0"), exact(1500));
-        assert_eq!(parse("1e3"), exact(1000));
-        assert_eq!(parse("1e30"), exact(1_000_000_000_000_000_019_884_624_838_656)); // the `f64` nearest 10³⁰, exactly; not clamped
-        assert_eq!(parse("1e40"), Some(Whole::AboveU128));
+        assert_eq!(parse("1500"), Ok(Some(1500)));
+        assert_eq!(parse("1500.0"), Ok(Some(1500)));
+        assert_eq!(parse("1e3"), Ok(Some(1000)));
+        assert_eq!(parse("18446744073709551615"), Ok(Some(u64::MAX)));
+        assert_eq!(parse("1e19"), Ok(Some(10_000_000_000_000_000_000))); // as an `f64`, below 2⁶⁴
+        assert_eq!(parse("18446744073709551616"), Err(NumberTooLargeError)); // 2⁶⁴
+        assert_eq!(parse("1e30"), Err(NumberTooLargeError));
         for bad in ["1.5", "\"1500\"", "true", "null", "0", "-5", "0.0"] {
-            assert_eq!(parse(bad), None, "{bad}");
+            assert_eq!(parse(bad), Ok(None), "{bad}");
         }
     }
 }

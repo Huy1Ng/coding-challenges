@@ -56,17 +56,17 @@ pub struct DataFolder {
 
 pub fn load(dir: &Path) -> Result<DataFolder> {
     let names: Vec<String> = json(dir, "provinces.json")?;
-    let mut places = Places::default();
+    let mut provinces = HashMap::new();
     let mut rows = Vec::with_capacity(names.len());
     for (i, name) in names.iter().enumerate() {
         let row = Named::new(i).map_err(|e| LoadError(format!("provinces.json: more than {i} provinces: {e}")))?;
-        if places.provinces.insert(normalise(name), row).is_some() {
+        if provinces.insert(normalise(name), row).is_some() {
             return fail(format!("provinces.json: {name} twice"));
         }
         rows.push(row);
     }
     let province = |name: &str| {
-        places.provinces.get(&normalise(name)).copied().ok_or_else(|| LoadError(format!("unknown province {name}")))
+        provinces.get(&normalise(name)).copied().ok_or_else(|| LoadError(format!("unknown province {name}")))
     };
 
     let Regions { region_of, ids: regions, names: region_names } = regions(&names, json(dir, "regions.json")?)?;
@@ -79,8 +79,6 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let roads = roads(json(dir, "roads.json")?, &province)?;
 
     let Mapping { merger, merge_into, old_wards, new_wards } = mapping;
-    places.old_wards = old_wards;
-    places.new_wards = new_wards;
     // Every edition places every depot, so the core never meets a province without a region.
     let place = |province: ProvinceId| -> Result<Place> {
         let Some(&region) = region_of.get(province.index()) else {
@@ -98,23 +96,19 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
         BTreeMap::from([(merger, Edition::Wards2025(Wards2025::new(wards)))]),
     );
     let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(roads.from, Routing::ByRoad(roads.rule))]));
-    places.province_names = names.clone();
-    places.region_names = region_names;
-    let hubs = Hubs::new(capacity, &editions, rows.iter().map(|n| n.depot())).map_err(|BoardIncompleteError { depot, hub, day }| {
-        LoadError(format!(
-            "capacity.json: from {}, orders from {} have no hub on the board: {} is missing though their hub was on it the day before (spec 2.1: each board is complete)",
-            Ymd(day),
-            places.depot_name(depot),
-            places.hub_name(hub)
-        ))
-    })?;
-    Ok(DataFolder {
-        rulebook: Rulebook::new(fees, fuel, routing),
-        hubs,
-        editions,
-        geo: Geo::new(names.len(), &roads.edges).map_err(|e| LoadError(format!("roads.json: {e}")))?,
-        places,
-    })
+    let geo = Geo::new(names.len(), &roads.edges).map_err(|e| LoadError(format!("roads.json: {e}")))?;
+    let places = Places { provinces, old_wards, new_wards, province_names: names, region_names };
+    let hubs = Hubs::new(capacity, &editions, rows.iter().map(|n| n.depot())).map_err(
+        |BoardIncompleteError { depot, hub, day }| {
+            LoadError(format!(
+                "capacity.json: from {}, the hub of {}, {}, is not on the board (spec 2.1: each board is complete)",
+                Ymd(day),
+                places.depot_name(depot),
+                places.hub_name(hub)
+            ))
+        },
+    )?;
+    Ok(DataFolder { rulebook: Rulebook::new(fees, fuel, routing), hubs, editions, geo, places })
 }
 
 fn read(dir: &Path, file: &str) -> Result<String> {

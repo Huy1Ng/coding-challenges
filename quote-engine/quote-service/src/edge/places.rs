@@ -29,7 +29,6 @@ impl Named {
 }
 
 /// Keys are normalised names. Nested maps let a lookup borrow `&str` keys.
-#[derive(Default)]
 pub struct Places {
     pub(crate) provinces: HashMap<String, Named>,
     /// depot → district → ward → `Wards2025` address (mapping rows, old side)
