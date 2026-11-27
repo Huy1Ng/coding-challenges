@@ -22,6 +22,11 @@ impl Depot {
     pub fn index(self) -> usize {
         self.0 as usize
     }
+
+    /// The first `n` depots, in id order. Every depot is numbered by `new`, so no table of depots is longer than a `u16` can number.
+    pub(crate) fn first(n: usize) -> impl Iterator<Item = Depot> {
+        (0..=u16::MAX).map(Depot).take(n)
+    }
 }
 
 /// Road distances between the depots. Nothing here changes with the date.

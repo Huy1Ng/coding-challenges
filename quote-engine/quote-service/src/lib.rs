@@ -70,23 +70,23 @@ fn evaluate(
     names: &mut Scratch,
     raw: &RawOrder,
 ) -> io::Result<Result<Booking, Reason>> {
-    let DataFolder { rulebook, editions, geo, hubs, places } = data;
+    let DataFolder { rulebook, editions, geo, capacity, places } = data;
     let (terms, shipment) = match build::shipment(rulebook, editions, places, names, geo, raw) {
         Ok(built) => built,
         Err(NotBuilt::Rejected(reason)) => return Ok(Err(reason)), // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
         Err(NotBuilt::NumberTooLarge(e)) => return Err(io::Error::other(format!("{}: {e}", raw.order_id))),
         Err(NotBuilt::WeightOverflow(e)) => return Err(io::Error::other(format!("{}: {e}", raw.order_id))),
     };
-    match quote_core::process(ledger, &terms, rulebook.fees(), editions, hubs, shipment) {
+    match quote_core::process(ledger, &terms, rulebook.fees(), capacity, shipment) {
         Ok(booking) => Ok(Ok(booking)),
         Err(NotBooked::Rejected(r)) => Ok(Err(Reason::from(r))), // NO_ROUTE, TOO_HEAVY
         Err(NotBooked::OutOfCalendar(e)) => Err(io::Error::other(e)),
         Err(NotBooked::MoneyOverflow(e)) => Err(io::Error::other(format!("{}: {e}", raw.order_id))),
-        Err(NotBooked::HubNotOnBoard(n)) => Err(io::Error::other(format!(
+        Err(NotBooked::OffBoard(e)) => Err(io::Error::other(format!(
             "{}: hub {} is not in capacity.json on {} (spec 2.1: orders only use hubs that are in the file)",
             raw.order_id,
-            places.hub_name(n.hub),
-            Ymd(n.day)
+            places.hub_name(&e),
+            Ymd(e.day)
         ))),
     }
 }

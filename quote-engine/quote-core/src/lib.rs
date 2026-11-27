@@ -17,9 +17,8 @@ pub mod rules;
 pub use dispatch::{book, quote};
 pub use pricing::price;
 
-use calendar::{OutOfCalendarError, Schedule};
-use dispatch::{Booking, HubNotOnBoardError, Hubs, Ledger, NotQuoted};
-use edition::Edition;
+use calendar::OutOfCalendarError;
+use dispatch::{Booking, Capacity, Ledger, NotQuoted, OffBoardError};
 use pricing::{MoneyOverflowError, Shipment};
 use rules::{Fees, Terms};
 
@@ -64,7 +63,7 @@ pub enum Rejection {
 pub enum NotBooked {
     Rejected(Rejection),
     OutOfCalendar(OutOfCalendarError),
-    HubNotOnBoard(HubNotOnBoardError),
+    OffBoard(OffBoardError),
     MoneyOverflow(MoneyOverflowError),
 }
 
@@ -72,7 +71,7 @@ impl From<NotQuoted> for NotBooked {
     fn from(n: NotQuoted) -> NotBooked {
         match n {
             NotQuoted::Rejected(r) => NotBooked::Rejected(r),
-            NotQuoted::HubNotOnBoard(n) => NotBooked::HubNotOnBoard(n),
+            NotQuoted::OffBoard(e) => NotBooked::OffBoard(e),
             NotQuoted::MoneyOverflow(m) => NotBooked::MoneyOverflow(m),
         }
     }
@@ -90,30 +89,30 @@ impl From<OutOfCalendarError> for NotBooked {
     }
 }
 
-/// The whole flow for one order, in one process. Across machines, call the steps instead: `price` and `quote` anywhere, `book` where the hub's ledger lives.
+/// The whole flow for one order, in one process. Across machines, call the steps instead: `price` and `quote` anywhere, `book` where the ledger lives.
 pub fn process(
     ledger: &mut Ledger,
     terms: &Terms,
     fees: &Fees,
-    editions: &Schedule<Edition>,
-    hubs: &Hubs,
+    capacity: &Capacity,
     s: Shipment,
 ) -> Result<Booking, NotBooked> {
     let priced = price(terms, fees, s)?;
-    let quote = quote(hubs, editions, priced)?;
-    Ok(book(ledger, hubs, editions, quote)?)
+    let quote = quote(capacity, priced)?;
+    Ok(book(ledger, capacity, quote)?)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::num::{NonZeroU32, NonZeroU64};
 
     use time::macros::date;
 
     use super::*;
-    use dispatch::{CapacityBoard, Hub};
-    use edition::{DistrictId, Legacy, LegacyAddress, Place, ProvinceId, RegionId, Wards2025};
+    use calendar::Schedule;
+    use dispatch::CapacityBoard;
+    use edition::{DistrictId, Edition, Legacy, LegacyAddress, Place, ProvinceId, RegionId, Wards2025};
     use geo::{Depot, Geo};
     use pricing::Parcel;
     use rules::{
@@ -163,12 +162,10 @@ mod tests {
             surcharge: SurchargeRule { per_step: 3, cap: 15 },
         };
         let rulebook = Rulebook::new(fees, fuel, routing);
-        let mut board = CapacityBoard::default();
-        board.set(Hub::Province(binh_duong), Grams(60_000));
-        board.set(Hub::Province(ho_chi_minh), Grams(60_000));
-        board.set(Hub::Region(south), Grams(500_000));
+        let motorbike = HashMap::from([(binh_duong, Grams(60_000)), (ho_chi_minh, Grams(60_000))]);
+        let board = CapacityBoard::new(motorbike, HashMap::from([(south, Grams(500_000))]));
         let boards = Schedule::new(board, BTreeMap::new()); // one board, so it covers every day
-        let hubs = Hubs::new(boards, &editions, [0, 1].into_iter().map(|i| Depot::new(i).unwrap())).unwrap();
+        let capacity = Capacity::new(boards, &editions).unwrap();
 
         // The order, as the edge builds it from JSON.
         let terms = rulebook.terms(date!(2025 - 06 - 30)).unwrap();
@@ -178,7 +175,7 @@ mod tests {
         let chargeable = Parcel::WeightOnly(NonZeroU64::new(1500).unwrap()).chargeable().unwrap();
         let shipment = Shipment::new(legacy.leg(&geo, from, to), chargeable);
 
-        let booking = process(&mut Ledger::default(), &terms, rulebook.fees(), &editions, &hubs, shipment).unwrap();
+        let booking = process(&mut Ledger::default(), &terms, rulebook.fees(), &capacity, shipment).unwrap();
         assert_eq!(booking.lane, leg::Lane::SameRegion); // two provinces, one region
         assert_eq!(booking.price, pricing::Price::new(Dong(35_000), Dong(1_050)).unwrap()); // 30,000 + one extra block; diesel 19,707: one step of 3%
         assert_eq!(Dong::from(booking.price.total()), Dong(36_000));

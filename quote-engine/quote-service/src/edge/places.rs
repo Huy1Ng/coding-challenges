@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::num::TryFromIntError;
 
 use super::name::Scratch;
-use quote_core::dispatch::Hub;
+use quote_core::Vehicle;
+use quote_core::dispatch::OffBoardError;
 use quote_core::edition::{ProvinceId, Wards2025Address};
 use quote_core::geo::Depot;
 
@@ -45,10 +46,11 @@ impl Places {
         &self.province_names[depot.index()]
     }
 
-    pub fn hub_name(&self, hub: Hub) -> &str {
-        match hub {
-            Hub::Province(p) => &self.province_names[p.index()],
-            Hub::Region(r) => &self.region_names[r.index()],
+    /// The spec's hub that is missing: the province (motorbike) or region (truck) the error's place names.
+    pub fn hub_name(&self, e: &OffBoardError) -> &str {
+        match e.vehicle {
+            Vehicle::Motorbike => &self.province_names[e.place.province.index()],
+            Vehicle::Truck => &self.region_names[e.place.region.index()],
         }
     }
 

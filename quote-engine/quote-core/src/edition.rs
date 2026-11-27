@@ -41,7 +41,7 @@ impl RegionId {
 // ---- The editions
 
 /// One drawing of the map. Matching on it is how code says what differs between editions; the facts every edition has are its `Grouping`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Edition {
     Legacy(Legacy),
     Wards2025(Wards2025),
@@ -55,13 +55,13 @@ pub struct Place {
 }
 
 /// 63 provinces, addressed by province and district. Every depot is its own province; the loader builds the places that way.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Legacy {
     places: Vec<Place>, // entry `i` is the place of `Depot(i)`
 }
 
 /// 34 provinces, addressed by province and ward (mapping.csv).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Wards2025 {
     places: Vec<Place>, // entry `i` is the place of `Depot(i)`
 }
@@ -75,6 +75,17 @@ impl Legacy {
 impl Wards2025 {
     pub fn new(places: Vec<Place>) -> Self {
         Wards2025 { places }
+    }
+}
+
+impl Edition {
+    /// Every depot it places, in id order.
+    pub(crate) fn depots(&self) -> impl Iterator<Item = Depot> + use<> {
+        let places = match self {
+            Edition::Legacy(e) => &e.places,
+            Edition::Wards2025(e) => &e.places,
+        };
+        Depot::first(places.len())
     }
 }
 

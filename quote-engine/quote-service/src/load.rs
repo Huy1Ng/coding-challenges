@@ -17,7 +17,7 @@ use crate::edge::name::normalise;
 use crate::edge::places::{Named, Places};
 use crate::edge::text::Ymd;
 use quote_core::calendar::Schedule;
-use quote_core::dispatch::{BoardIncompleteError, CapacityBoard, Hub, Hubs};
+use quote_core::dispatch::{Capacity, CapacityBoard, OffBoardError};
 use quote_core::edition::{Edition, Legacy, Place, ProvinceId, RegionId, WardId, Wards2025, Wards2025Address};
 use quote_core::geo::{Depot, Geo};
 use quote_core::leg::Lane;
@@ -50,7 +50,7 @@ pub struct DataFolder {
     pub rulebook: Rulebook,
     pub editions: Schedule<Edition>,
     pub geo: Geo,
-    pub hubs: Hubs,
+    pub capacity: Capacity,
     pub places: Places,
 }
 
@@ -98,17 +98,15 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(roads.from, Routing::ByRoad(roads.rule))]));
     let geo = Geo::new(names.len(), &roads.edges).map_err(|e| LoadError(format!("roads.json: {e}")))?;
     let places = Places { provinces, old_wards, new_wards, province_names: names, region_names };
-    let hubs = Hubs::new(capacity, &editions, rows.iter().map(|n| n.depot())).map_err(
-        |BoardIncompleteError { depot, hub, day }| {
-            LoadError(format!(
-                "capacity.json: from {}, the hub of {}, {}, is not on the board (spec 2.1: each board is complete)",
-                Ymd(day),
-                places.depot_name(depot),
-                places.hub_name(hub)
-            ))
-        },
-    )?;
-    Ok(DataFolder { rulebook: Rulebook::new(fees, fuel, routing), hubs, editions, geo, places })
+    let capacity = Capacity::new(capacity, &editions).map_err(|e @ OffBoardError { depot, day, .. }| {
+        LoadError(format!(
+            "capacity.json: from {}, the hub of {}, {}, is not on the board (spec 2.1: each board is complete)",
+            Ymd(day),
+            places.depot_name(depot),
+            places.hub_name(&e)
+        ))
+    })?;
+    Ok(DataFolder { rulebook: Rulebook::new(fees, fuel, routing), capacity, editions, geo, places })
 }
 
 fn read(dir: &Path, file: &str) -> Result<String> {
@@ -273,14 +271,10 @@ fn capacity(
     region: &impl Fn(&str) -> Result<RegionId>,
 ) -> Result<Schedule<CapacityBoard>> {
     let board = |b: CapacityFile| -> Result<(Date, CapacityBoard)> {
-        let mut room = CapacityBoard::default();
-        for (name, n) in b.motorbike_kg_per_day {
-            room.set(Hub::Province(province(&name)?.province()), kg(n)?);
-        }
-        for (name, n) in b.truck_kg_per_day {
-            room.set(Hub::Region(region(&name)?), kg(n)?);
-        }
-        Ok((day(&b.effective_from)?, room))
+        let motorbike = b.motorbike_kg_per_day.into_iter().map(|(name, n)| Ok((province(&name)?.province(), kg(n)?)));
+        let truck = b.truck_kg_per_day.into_iter().map(|(name, n)| Ok((region(&name)?, kg(n)?)));
+        let board = CapacityBoard::new(motorbike.collect::<Result<_>>()?, truck.collect::<Result<_>>()?);
+        Ok((day(&b.effective_from)?, board))
     };
     let mut later = boards("capacity.json", files.into_iter().map(board))?;
     let Some((_, first)) = later.pop_first() else {
