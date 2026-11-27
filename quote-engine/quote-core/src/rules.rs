@@ -1,6 +1,6 @@
-/*! Facts: the fees (fees.json), fuel price boards and the distance rule (spec 2.2, 2.5). `Rulebook::terms` reads the dated ones on an order date.
+/*! Facts: the fees (fees.json), fuel price boards, the merger (mapping.csv) and the distance rule (spec 2.2, 2.4, 2.5). `Rulebook::terms` reads the dated ones on an order date.
 
-Fuel and routing are each a `Schedule`, so both dated rule changes are looked up the same way: the latest board on or before the order date. Each holds a value from the beginning of time, like the editions: routing is by lane until the distance rule starts, and fuel is `Posted::NotYet` until the first board, so no price (NO_PRICE_BOARD). Fees are not dated: fees.json has no effective period, and a fee change is a relaunch with another file.
+Fuel, addressing and routing are each a `Schedule`, so every dated rule change is looked up the same way: the latest change on or before the day. Each holds a value from the beginning of time: addresses are legacy until the merger, routing is by lane until the distance rule starts, and fuel is `Posted::NotYet` until the first board, so no price (NO_PRICE_BOARD). Fees are not dated: fees.json has no effective period, and a fee change is a relaunch with another file.
 */
 
 use std::num::{NonZeroU32, NonZeroU64};
@@ -8,6 +8,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use time::Date;
 
 use super::calendar::Schedule;
+use super::geo::Addressing;
 use super::leg::Lane;
 use super::{Days, Dong, Grams, Km, Percent, Rejection, Vehicle};
 
@@ -148,16 +149,27 @@ pub enum Routing {
     ByRoad(DistanceRule),
 }
 
-/// Every pricing fact: the fees (fees.json), fuel boards (fuel-prices.json) and routing (roads.json).
+/// Every dated fact an order reads: the fees (fees.json), fuel boards (fuel-prices.json), addressing (mapping.csv) and routing (roads.json).
 pub struct Rulebook {
     fees: Fees,
     fuel: Schedule<Posted>,
+    addressing: Schedule<Addressing>,
     routing: Schedule<Routing>,
 }
 
 impl Rulebook {
-    pub fn new(fees: Fees, fuel: Schedule<Posted>, routing: Schedule<Routing>) -> Self {
-        Rulebook { fees, fuel, routing }
+    pub fn new(
+        fees: Fees,
+        fuel: Schedule<Posted>,
+        addressing: Schedule<Addressing>,
+        routing: Schedule<Routing>,
+    ) -> Self {
+        Rulebook { fees, fuel, addressing, routing }
+    }
+
+    /// The side of the merger by day: what `Capacity` takes room by on each pickup day.
+    pub fn addressing(&self) -> &Schedule<Addressing> {
+        &self.addressing
     }
 
     /// Not dated: the same on every day.
@@ -170,15 +182,16 @@ impl Rulebook {
         let Posted::Board(fuel) = *self.fuel.on(day) else {
             return Err(Rejection::NoPriceBoard);
         };
-        Ok(Terms { day, fuel, routing: *self.routing.on(day) })
+        Ok(Terms { day, fuel, addressing: *self.addressing.on(day), routing: *self.routing.on(day) })
     }
 }
 
-/// The pricing rules in force on one order day. The fields are private and only `Rulebook::terms` builds one.
+/// The rules in force on one order day. The fields are private and only `Rulebook::terms` builds one.
 #[derive(Clone, Copy)]
 pub struct Terms {
     day: Date,
     fuel: FuelBoard,
+    addressing: Addressing,
     routing: Routing,
 }
 
@@ -189,6 +202,10 @@ impl Terms {
 
     pub fn fuel(&self) -> FuelBoard {
         self.fuel
+    }
+
+    pub fn addressing(&self) -> Addressing {
+        self.addressing
     }
 
     pub fn routing(&self) -> Routing {

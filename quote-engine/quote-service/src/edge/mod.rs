@@ -1,7 +1,6 @@
-//! Input JSON and names → typed shipments. Owns the reasons about bad input.
+//! Input JSON and names → requests of ids, and the output line. Parsing and names only: every reason is the core's.
 
 pub mod build;
-mod checks;
 pub mod name;
 pub mod output;
 pub mod places;

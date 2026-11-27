@@ -3,14 +3,14 @@
 use std::fmt::Display;
 use std::io::{self, Write};
 
-use super::reason::Reason;
+use super::reason;
 use super::text::Ymd;
 use quote_core::dispatch::Booking;
 use quote_core::pricing::Distance;
-use quote_core::{Dong, Grams, Km};
+use quote_core::{Dong, Grams, Km, Rejection};
 
 /// One JSON line, keys in the spec's order. A booking is what the spec calls a quote: `Ok` prints `"status": "quoted"`. The last stop for the outcome, so it is consumed.
-pub fn write(out: &mut Vec<u8>, id: &str, outcome: Result<Booking, Reason>, duplicate: bool) -> io::Result<()> {
+pub fn write(out: &mut Vec<u8>, id: &str, outcome: Result<Booking, Rejection>, duplicate: bool) -> io::Result<()> {
     out.extend_from_slice(b"{\"order_id\": ");
     serde_json::to_writer(&mut *out, id)?;
     match outcome {
@@ -41,7 +41,7 @@ pub fn write(out: &mut Vec<u8>, id: &str, outcome: Result<Booking, Reason>, dupl
             ", \"status\": \"rejected\", \"lane\": null, \"chargeable_g\": null, \"base\": null, \"surcharge\": null, \
              \"total\": null, \"distance_km\": null, \"pickup_date\": null, \"promised_date\": null, \
              \"duplicate\": {duplicate}, \"reason\": \"{}\"}}",
-            r.as_str(),
+            reason::as_str(r),
         ),
     }
 }

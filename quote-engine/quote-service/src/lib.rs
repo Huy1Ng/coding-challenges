@@ -1,6 +1,6 @@
 /*! Merger Day quote engine: everything around `quote-core`. See DESIGN.md.
 
-- `edge`: input JSON and names → typed shipments; the output line.
+- `edge`: input JSON and names → requests of ids; the output line.
 - `load`: the shell that reads the data folder once.
 - `Engine` (this file) and `store`: the application layer (spec 2.8, "Running as a Service"), between the edge and the core. It owns the run's state, the ledger and the store, and keeps their invariant:
 
@@ -15,12 +15,11 @@ pub mod store;
 use std::io;
 use std::path::Path;
 
-use crate::edge::build::NotBuilt;
 use crate::edge::text::Ymd;
-use crate::edge::{build, name::Scratch, output, raw::RawOrder, reason::Reason};
+use crate::edge::{build, name::Scratch, output, raw::RawOrder};
 use crate::load::{DataFolder, LoadError};
-use quote_core::NotBooked;
 use quote_core::dispatch::{Booking, Ledger};
+use quote_core::{NotBooked, Rejection};
 use store::Store;
 
 pub struct Engine {
@@ -63,24 +62,20 @@ impl Engine {
     }
 }
 
-/// Every check in spec order, then the booking. The edge's reasons and the core's come back as one `Reason`, an output line. Running out of calendar, an order whose province or region has no capacity in capacity.json, or a price past `u64::MAX` dong is an `io::Error`, which stops the run: no output line would be right.
+/// The edge parses and looks up, then the core checks, prices and books. A rejection is an output line. A number past `u64`, a volume weight past `u64` grams, running out of calendar, an order whose province or region has no capacity in capacity.json, or a price past `u64::MAX` dong is an `io::Error`, which stops the run: no output line would be right.
 fn evaluate(
     data: &DataFolder,
     ledger: &mut Ledger,
     names: &mut Scratch,
     raw: &RawOrder,
-) -> io::Result<Result<Booking, Reason>> {
-    let DataFolder { rulebook, editions, geo, capacity, places } = data;
-    let (terms, shipment) = match build::shipment(rulebook, editions, places, names, geo, raw) {
-        Ok(built) => built,
-        Err(NotBuilt::Rejected(reason)) => return Ok(Err(reason)), // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
-        Err(NotBuilt::NumberTooLarge(e)) => return Err(io::Error::other(format!("{}: {e}", raw.order_id))),
-        Err(NotBuilt::WeightOverflow(e)) => return Err(io::Error::other(format!("{}: {e}", raw.order_id))),
-    };
-    match quote_core::process(ledger, &terms, rulebook.fees(), capacity, shipment) {
+) -> io::Result<Result<Booking, Rejection>> {
+    let DataFolder { rulebook, geo, capacity, places } = data;
+    let request = build::request(places, names, raw).map_err(|e| io::Error::other(format!("{}: {e}", raw.order_id)))?;
+    match quote_core::process(ledger, rulebook, geo, capacity, request) {
         Ok(booking) => Ok(Ok(booking)),
-        Err(NotBooked::Rejected(r)) => Ok(Err(Reason::from(r))), // NO_ROUTE, TOO_HEAVY
+        Err(NotBooked::Rejected(r)) => Ok(Err(r)), // NO_PRICE_BOARD … TOO_HEAVY
         Err(NotBooked::OutOfCalendar(e)) => Err(io::Error::other(e)),
+        Err(NotBooked::WeightOverflow(e)) => Err(io::Error::other(format!("{}: {e}", raw.order_id))),
         Err(NotBooked::MoneyOverflow(e)) => Err(io::Error::other(format!("{}: {e}", raw.order_id))),
         Err(NotBooked::NoCapacity(e)) => Err(io::Error::other(format!(
             "{}: {} has no capacity in capacity.json on {} (spec 2.1: orders only use hubs that are in the file)",

@@ -1,14 +1,13 @@
 /*! The functional core: no IO and no names. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`book(&mut Ledger, ..)`); reaching outside the arguments is not.
 
-The data comes in three layers, each built on the ones before. Substrate never changes: places and roads (`geo`), days (`calendar`). Containers group it: editions in space (`edition`, one per drawing of the map) and effective periods in time (`calendar::Schedule`). Facts live inside the containers: fees per lane and dated rules (`rules::Rulebook`), capacity per province or region and period (`dispatch`).
+The data comes in three layers, each built on the ones before. Substrate never changes: depots, the places they sit in before and after the merger, and roads (`geo`), days (`calendar`). Containers group it in time: effective periods (`calendar::Schedule`). Facts live inside the containers: fees per lane and dated rules (`rules::Rulebook`), capacity per province or region and period (`dispatch`).
 
-Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`pricing::price`: `Shipment → Priced`; `dispatch::fit`: `Priced → Fitted`; `dispatch::book`: `Fitted → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
+Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`Shipment::new`: `Request → Shipment`; `pricing::price`: `Shipment → Priced`; `dispatch::fit`: `Priced → Fitted`; `dispatch::book`: `Fitted → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
 */
 #![forbid(unsafe_code)]
 
 pub mod calendar;
 pub mod dispatch;
-pub mod edition;
 pub mod geo;
 pub mod leg;
 pub mod pricing;
@@ -19,8 +18,9 @@ pub use pricing::price;
 
 use calendar::OutOfCalendarError;
 use dispatch::{Booking, Capacity, Ledger, NoCapacityError, NotFitted};
-use pricing::{MoneyOverflowError, NotPriced, Shipment};
-use rules::{Fees, Terms};
+use geo::Geo;
+use pricing::{MoneyOverflowError, NotPriced, NotShippable, Request, Shipment, WeightOverflowError};
+use rules::Rulebook;
 
 /* The shared vocabulary. Each unit is its own type, so a signature that takes `Grams` rejects `Dong`. The field is public: any number is a valid amount, and a body that mixes units unpacks them on purpose (`let Grams(g) = ..`).
 Arithmetic stays on the unpacked numbers, and the types add no operators. Where input or data can push a value past its type, the step checks it and says what that means (a rejection or an error), or saturates where the bound is the spec's own answer (a floor of zero, a cap); elsewhere plain operators, which panic on overflow in every build (`overflow-checks`), so only a bug reaches one.
@@ -48,15 +48,21 @@ pub enum Vehicle {
     Truck,
 }
 
-/// What the core can reject. A business answer, not a failure: it becomes an output line.
+/// Why an order is rejected: all nine reasons, in spec check order. A business answer, not a failure: it becomes an output line.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rejection {
     NoPriceBoard,
+    UnknownProvince,
+    MissingDistrict,
+    BadWeight,
+    BadDimensions,
+    UnknownWard,
+    UnknownNewAddress,
     NoRoute,
     TooHeavy,
 }
 
-// ---- The flow: Shipment → Priced → Fitted → Booking, one stage per module
+// ---- The flow: Request → Shipment → Priced → Fitted → Booking, one stage per step
 
 /// Why `process` made no booking: a business answer (an output line; the run goes on) or a fatal error (the run stops). Match it with no wildcard, so neither is taken for the other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,7 +70,17 @@ pub enum NotBooked {
     Rejected(Rejection),
     OutOfCalendar(OutOfCalendarError),
     NoCapacity(NoCapacityError),
+    WeightOverflow(WeightOverflowError),
     MoneyOverflow(MoneyOverflowError),
+}
+
+impl From<NotShippable> for NotBooked {
+    fn from(n: NotShippable) -> NotBooked {
+        match n {
+            NotShippable::Rejected(r) => NotBooked::Rejected(r),
+            NotShippable::WeightOverflow(e) => NotBooked::WeightOverflow(e),
+        }
+    }
 }
 
 impl From<NotPriced> for NotBooked {
@@ -91,16 +107,18 @@ impl From<OutOfCalendarError> for NotBooked {
     }
 }
 
-/// The whole flow for one order, in one process. Across machines, call the steps instead: `price` and `fit` anywhere, `book` where the ledger lives.
+/// The whole flow for one order, in one process; each step raises its own reasons, in spec order. Across machines, call the steps instead: `terms`, `Shipment::new`, `price` and `fit` anywhere, `book` where the ledger lives.
 pub fn process(
     ledger: &mut Ledger,
-    terms: &Terms,
-    fees: &Fees,
+    rulebook: &Rulebook,
+    geo: &Geo,
     capacity: &Capacity,
-    s: Shipment,
+    request: Request,
 ) -> Result<Booking, NotBooked> {
-    let priced = price(terms, fees, s)?;
-    let fitted = fit(capacity, priced)?;
+    let terms = rulebook.terms(request.day).map_err(NotBooked::Rejected)?; // NO_PRICE_BOARD
+    let shipment = Shipment::new(&terms, geo, request)?; // UNKNOWN_PROVINCE … UNKNOWN_NEW_ADDRESS
+    let priced = price(&terms, rulebook.fees(), shipment)?; // NO_ROUTE
+    let fitted = fit(capacity, priced)?; // TOO_HEAVY
     Ok(book(ledger, capacity, fitted)?)
 }
 
@@ -114,11 +132,10 @@ mod tests {
     use super::*;
     use calendar::Schedule;
     use dispatch::CapacityBoard;
-    use edition::{DistrictId, Edition, Legacy, LegacyAddress, Place, ProvinceId, RegionId, Wards2025};
-    use geo::{Depot, Geo};
-    use pricing::Parcel;
+    use geo::{Addressing, Depot, DepotId, DistrictId, End, Place, ProvinceId, RegionId, Ward};
+    use pricing::Field;
     use rules::{
-        Blocks, DistanceRule, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Posted, Routing, Rulebook, Service,
+        Blocks, DistanceRule, Fees, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Posted, Routing, Service,
         SurchargeRule,
     };
 
@@ -136,12 +153,11 @@ mod tests {
         let rule = DistanceRule::new(Km(100), NonZeroU32::new(200).unwrap());
         let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(date!(2025 - 09 - 01), Routing::ByRoad(rule))]));
         let place = |province| Place { province, region: south };
-        let legacy = Legacy::new(vec![place(binh_duong), place(ho_chi_minh)]);
-        let wards = Wards2025::new(vec![place(ho_chi_minh); 2]); // Bình Dương joins Hồ Chí Minh
-        let editions = Schedule::new(
-            Edition::Legacy(legacy),
-            BTreeMap::from([(date!(2025 - 07 - 01), Edition::Wards2025(wards))]),
-        );
+        let depot = |i, legacy, current| Depot { id: DepotId::new(i).unwrap(), legacy, current };
+        let bd = depot(0, place(binh_duong), place(ho_chi_minh)); // Bình Dương joins Hồ Chí Minh
+        let hcm = depot(1, place(ho_chi_minh), place(ho_chi_minh));
+        let addressing =
+            Schedule::new(Addressing::Legacy, BTreeMap::from([(date!(2025 - 07 - 01), Addressing::Current)]));
         let geo = Geo::new(2, &[]).unwrap();
         let service = |first, extra, vehicle, transit| Service {
             first_block_fee: Dong(first),
@@ -163,21 +179,24 @@ mod tests {
             },
             surcharge: SurchargeRule { per_step: 3, cap: 15 },
         };
-        let rulebook = Rulebook::new(fees, fuel, routing);
+        let rulebook = Rulebook::new(fees, fuel, addressing, routing);
         let motorbike = HashMap::from([(binh_duong, Grams(60_000)), (ho_chi_minh, Grams(60_000))]);
         let board = CapacityBoard::new(motorbike, HashMap::from([(south, Grams(500_000))]));
         let boards = Schedule::new(board, BTreeMap::new()); // one board, so it covers every day
-        let capacity = Capacity::new(boards, &editions).unwrap();
+        let capacity = Capacity::new(boards, rulebook.addressing(), &[bd, hcm]).unwrap();
 
-        // The order, as the edge builds it from JSON.
-        let terms = rulebook.terms(date!(2025 - 06 - 30)).unwrap();
-        let Edition::Legacy(legacy) = editions.on(terms.day()) else { panic!("before the merger") };
-        let from = LegacyAddress::new(Depot::new(0).unwrap(), DistrictId::new(0)); // Thủ Dầu Một, Bình Dương
-        let to = LegacyAddress::new(Depot::new(1).unwrap(), DistrictId::new(1)); // Quận 1, Hồ Chí Minh
-        let chargeable = Parcel::WeightOnly(NonZeroU64::new(1500).unwrap()).chargeable().unwrap();
-        let shipment = Shipment::new(legacy.leg(&geo, from, to), chargeable);
+        // The order, as the edge builds it from JSON: every lookup made, nothing judged. This world has no mapping rows, so both ward lookups miss; before the merger no check reads them.
+        let end = |depot| End { province: Some(depot), ward: Ward::OldFormat(None) };
+        let request = Request {
+            day: date!(2025 - 06 - 30),
+            from: end(bd),                                             // Bình Dương
+            to: end(hcm),                                              // Hồ Chí Minh
+            districts: Some((DistrictId::new(0), DistrictId::new(1))), // Thủ Dầu Một, Quận 1: different
+            weight: Field::Positive(NonZeroU64::new(1500).unwrap()),
+            dims: [Field::Absent; 3],
+        };
 
-        let booking = process(&mut Ledger::default(), &terms, rulebook.fees(), &capacity, shipment).unwrap();
+        let booking = process(&mut Ledger::default(), &rulebook, &geo, &capacity, request).unwrap();
         assert_eq!(booking.lane, leg::Lane::SameRegion); // two provinces, one region
         assert_eq!(booking.price, pricing::Price::new(Dong(35_000), Dong(1_050)).unwrap()); // 30,000 + one extra block; diesel 19,707: one step of 3%
         assert_eq!(Dong::from(booking.price.total()), Dong(36_000));

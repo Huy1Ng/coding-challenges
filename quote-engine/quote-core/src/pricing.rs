@@ -1,11 +1,14 @@
-//! Spec 2.2: lane, chargeable weight, base fee, surcharge and total, each its own step.
+/*! Spec 2.2: the input checks, lane, chargeable weight, base fee, surcharge and total, each its own step.
+
+The edge parses a line into a `Request` and judges nothing. `Shipment::new` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the side of the merger from `Terms`, a ward from `Ward`, the parcel from `Parcel::new`. Only the first failing check is printed, so the order is part of the answer.
+*/
 
 use std::fmt;
 use std::num::NonZeroU64;
 
 use time::Date;
 
-use super::geo::Depot;
+use super::geo::{Addressing, Depot, DistrictId, End, Geo, LegacyAddress, Ward};
 use super::leg::{Lane, Leg};
 use super::rules::{Blocks, Fees, FuelRule, Routing, Service, SurchargeRule, Terms};
 use super::{Days, Dong, Grams, Km, Rejection, Vehicle};
@@ -32,6 +35,16 @@ pub enum Parcel {
 #[derive(Clone, Copy, Debug)]
 pub struct Dims([NonZeroU64; 3]);
 
+/// A number of the input (spec 2.7), as parsed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Field {
+    /// Missing or `null`.
+    Absent,
+    /// Given, but not a positive whole number: `0`, `-5`, `1.5`, `"1500"`, `true`.
+    Invalid,
+    Positive(NonZeroU64),
+}
+
 /// The weight the spec charges. The field is private and only `Parcel::chargeable` makes one, so code that takes a `ChargeableGrams` cannot be handed a raw weight. It converts into `Grams`, never the other way.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct ChargeableGrams(Grams);
@@ -55,6 +68,20 @@ impl fmt::Display for WeightOverflowError {
 impl std::error::Error for WeightOverflowError {}
 
 impl Parcel {
+    /// BAD_WEIGHT, then BAD_DIMENSIONS: a positive weight, and all three dimensions or none.
+    pub fn new(weight: Field, dims: [Field; 3]) -> Result<Self, Rejection> {
+        let Field::Positive(weight) = weight else {
+            return Err(Rejection::BadWeight);
+        };
+        match dims {
+            [Field::Absent, Field::Absent, Field::Absent] => Ok(Parcel::WeightOnly(weight)),
+            [Field::Positive(l), Field::Positive(w), Field::Positive(h)] => {
+                Ok(Parcel::Measured { weight, dims: Dims::new(l, w, h) })
+            }
+            _ => Err(Rejection::BadDimensions),
+        }
+    }
+
     /// The larger of actual and volume weight (l × w × h / 5, rounded up).
     pub fn chargeable(&self) -> Result<ChargeableGrams, WeightOverflowError> {
         let grams = match *self {
@@ -80,15 +107,68 @@ impl Dims {
 
 // ---- Shipments
 
-/// What is sent and how far: the leg and the weight it is charged by. Not `Clone`: `price` consumes it.
+/// One input line, parsed and looked up by the edge. Plain data: nothing trusts it until `Shipment::new` accepts it.
+#[derive(Clone, Copy, Debug)]
+pub struct Request {
+    pub day: Date,
+    pub from: End,
+    pub to: End,
+    /// Both ends' districts, numbered against each other (equal names, equal ids); `None` when either end has none. An id means nothing without the other end's, so there is none for one end alone.
+    pub districts: Option<(DistrictId, DistrictId)>,
+    pub weight: Field,
+    pub dims: [Field; 3], // length, width, height
+}
+
+/// What is sent and how far: the leg and the weight it is charged by. Only `Shipment::new` makes one, so a shipment passed every input check for its date. Not `Clone`: `price` consumes it.
 pub struct Shipment {
     leg: Leg,
     chargeable: ChargeableGrams,
 }
 
+/// Why `Shipment::new` made no shipment: a rejection (an output line; the run goes on) or a volume weight past `u64` grams (the run stops). Match it with no wildcard, so neither is taken for the other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotShippable {
+    Rejected(Rejection),
+    WeightOverflow(WeightOverflowError),
+}
+
+impl From<Rejection> for NotShippable {
+    fn from(r: Rejection) -> NotShippable {
+        NotShippable::Rejected(r)
+    }
+}
+
+/// The two ends, once the side of the merger is known. Legacy addresses are complete here; current ones are looked up last.
+enum Ends {
+    Legacy(LegacyAddress, LegacyAddress),
+    Current(Ward, Ward),
+}
+
 impl Shipment {
-    pub fn new(leg: Leg, chargeable: ChargeableGrams) -> Self {
-        Shipment { leg, chargeable }
+    /** In spec order: UNKNOWN_PROVINCE; MISSING_DISTRICT (legacy only); BAD_WEIGHT; BAD_DIMENSIONS; UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS (current only, `from` first). Each check looks at both ends before the next starts. NO_PRICE_BOARD comes before all of them, from `Rulebook::terms`.
+
+    `terms` are those of `request.day`: they say which side of the merger it is on, so a missing district matters before the merger and an unknown ward from it on.
+    */
+    pub fn new(terms: &Terms, geo: &Geo, request: Request) -> Result<Self, NotShippable> {
+        let Request { day: _, from, to, districts, weight, dims } = request;
+        let (Some(from_depot), Some(to_depot)) = (from.province, to.province) else {
+            return Err(Rejection::UnknownProvince.into());
+        };
+        let ends = match terms.addressing() {
+            Addressing::Legacy => {
+                let Some((from_district, to_district)) = districts else {
+                    return Err(Rejection::MissingDistrict.into());
+                };
+                Ends::Legacy(LegacyAddress::new(from_depot, from_district), LegacyAddress::new(to_depot, to_district))
+            }
+            Addressing::Current => Ends::Current(from.ward, to.ward),
+        };
+        let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(NotShippable::WeightOverflow)?;
+        let leg = match ends {
+            Ends::Legacy(from, to) => Leg::new(geo, from, to),
+            Ends::Current(from, to) => Leg::new(geo, from.address()?, to.address()?),
+        };
+        Ok(Shipment { leg, chargeable })
     }
 }
 
@@ -259,8 +339,7 @@ mod tests {
 
     use super::*;
     use crate::calendar::Schedule;
-    use crate::edition::{DistrictId, Legacy, LegacyAddress, Place, ProvinceId, RegionId};
-    use crate::geo::Geo;
+    use crate::geo::{DepotId, DistrictId, Place, ProvinceId, RegionId};
     use crate::rules::{Fuel, FuelBoard, FuelRules, Lanes, Posted, Rulebook};
 
     fn n(x: u64) -> NonZeroU64 {
@@ -329,14 +408,32 @@ mod tests {
         let surcharge = SurchargeRule { per_step: 0, cap: 0 };
         let fees = Fees { blocks: Blocks::new(Grams(1000), n(500)), lanes, fuel, surcharge };
         let board = Posted::Board(FuelBoard { petrol: Dong(0), diesel: Dong(0) });
-        let rulebook =
-            Rulebook::new(fees, Schedule::new(board, BTreeMap::new()), Schedule::new(Routing::ByLane, BTreeMap::new()));
+        let rulebook = Rulebook::new(
+            fees,
+            Schedule::new(board, BTreeMap::new()),
+            Schedule::new(Addressing::Legacy, BTreeMap::new()),
+            Schedule::new(Routing::ByLane, BTreeMap::new()),
+        );
         let place = Place { province: ProvinceId::new(0).unwrap(), region: RegionId::new(0).unwrap() };
-        let here = LegacyAddress::new(Depot::new(0).unwrap(), DistrictId::new(0));
-        let leg = Legacy::new(vec![place]).leg(&Geo::new(1, &[]).unwrap(), here, here); // LOCAL
+        let here = LegacyAddress::new(
+            Depot { id: DepotId::new(0).unwrap(), legacy: place, current: place },
+            DistrictId::new(0),
+        );
         let terms = rulebook.terms(date!(2025 - 06 - 30)).unwrap();
-        let shipment = Shipment::new(leg, ChargeableGrams(Grams(1)));
+        let geo = Geo::new(1, &[]).unwrap();
+        let shipment = Shipment { leg: Leg::new(&geo, here, here), chargeable: ChargeableGrams(Grams(1)) }; // LOCAL
         assert_eq!(price(&terms, rulebook.fees(), shipment).err(), Some(NotPriced::MoneyOverflow(MoneyOverflowError))); // rounding up passes `u64::MAX`, however light the parcel
+    }
+
+    #[test]
+    fn a_weight_and_all_three_dimensions_or_none() {
+        let p = |x| Field::Positive(n(x));
+        assert!(matches!(Parcel::new(p(1), [Field::Absent; 3]), Ok(Parcel::WeightOnly(_))));
+        assert!(matches!(Parcel::new(p(1), [p(1), p(2), p(3)]), Ok(Parcel::Measured { .. })));
+        assert_eq!(Parcel::new(p(1), [p(1), Field::Absent, Field::Absent]).err(), Some(Rejection::BadDimensions));
+        assert_eq!(Parcel::new(p(1), [p(1), p(2), Field::Invalid]).err(), Some(Rejection::BadDimensions));
+        assert_eq!(Parcel::new(Field::Invalid, [p(1), Field::Absent, Field::Absent]).err(), Some(Rejection::BadWeight)); // the weight first
+        assert_eq!(Parcel::new(Field::Absent, [Field::Absent; 3]).err(), Some(Rejection::BadWeight));
     }
 
     #[test]

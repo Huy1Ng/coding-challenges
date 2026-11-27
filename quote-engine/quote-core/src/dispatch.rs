@@ -1,6 +1,6 @@
 //! Spec 2.3: whose room an order takes, whether the parcel fits it, and the first day it has room.
 //!
-//! There is no hub type. The spec defines a motorbike hub as a province and a truck hub as a region (2.1), so an order takes the room of its origin's province, or of its region, in the edition in force on the day.
+//! There is no hub type. The spec defines a motorbike hub as a province and a truck hub as a region (2.1), so an order takes the room of its origin's province, or of its region: the depot's legacy place before the merger, its current place from it on.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -9,8 +9,7 @@ use std::hash::Hash;
 use time::Date;
 
 use super::calendar::{self, OutOfCalendarError, Schedule};
-use super::edition::{Edition, Grouping, Place, ProvinceId, RegionId};
-use super::geo::Depot;
+use super::geo::{Addressing, Depot, Place, ProvinceId, RegionId};
 use super::leg::Lane;
 use super::pricing::{ChargeableGrams, Distance, Price, Priced};
 use super::{Days, Grams, Rejection, Vehicle};
@@ -75,16 +74,20 @@ impl fmt::Display for NoCapacityError {
 
 impl std::error::Error for NoCapacityError {}
 
-/// A span in which neither the edition nor the board changes.
+/// A span in which neither the board nor the side of the merger changes.
 #[derive(Debug)]
 struct Period {
-    edition: Edition,
+    addressing: Addressing,
     board: CapacityBoard,
 }
 
 impl Period {
+    fn place(&self, origin: Depot) -> Place {
+        self.addressing.place(origin)
+    }
+
     fn key<K: RoomKey>(&self, origin: Depot) -> K {
-        K::of(self.edition.place(origin))
+        K::of(self.place(origin))
     }
 
     /// The room `origin` takes from, if it is on the board.
@@ -105,27 +108,31 @@ impl Period {
     }
 }
 
-/// Where each depot sits and how much room it has, by period: the editions and the capacity boards, merged once. So no lookup asks for an edition the boards were not checked against.
+/// How much room each province and region has, by period: the capacity boards and the merger, merged once. So no lookup asks for a place the boards were not checked against.
 pub struct Capacity {
     periods: Schedule<Period>, // from its last start on, nothing changes: every room is constant
 }
 
 impl Capacity {
-    /** One period per day a board or an edition changes. Then checks the one promise `book` relies on: a depot with room keeps it, on every later day and by both vehicles, whatever province or region a redraw moves it to.
+    /** One period per day a board changes, and one from the merger. Then checks the one promise `book` relies on: each of `depots` with room keeps it, on every later day and by both vehicles, whatever province or region the merger moves it to.
 
     So an order with room on its order day (checked by `fit`) has room on every day `book` scans.
     */
-    pub fn new(boards: Schedule<CapacityBoard>, editions: &Schedule<Edition>) -> Result<Self, NoCapacityError> {
-        let days: BTreeSet<Date> = boards.starts().chain(editions.starts()).collect();
-        let period = |day| Period { edition: editions.on(day).clone(), board: boards.on(day).clone() };
+    pub fn new(
+        boards: Schedule<CapacityBoard>,
+        addressing: &Schedule<Addressing>,
+        depots: &[Depot],
+    ) -> Result<Self, NoCapacityError> {
+        let days: BTreeSet<Date> = boards.starts().chain(addressing.starts()).collect();
+        let period = |day| Period { addressing: *addressing.on(day), board: boards.on(day).clone() };
         let later = days.iter().filter(|&&day| day != Date::MIN).map(|&day| (day, period(day))).collect();
         let periods = Schedule::new(period(Date::MIN), later); // `starts` begins at `Date::MIN`: the first period
         for (&before, &day) in days.iter().zip(days.iter().skip(1)) {
             let (was, now) = (periods.on(before), periods.on(day));
-            for depot in now.edition.depots() {
+            for &depot in depots {
                 for vehicle in [Vehicle::Motorbike, Vehicle::Truck] {
                     if was.has(vehicle, depot) && !now.has(vehicle, depot) {
-                        return Err(NoCapacityError { depot, place: now.edition.place(depot), vehicle, day });
+                        return Err(NoCapacityError { depot, place: now.place(depot), vehicle, day });
                     }
                 }
             }
@@ -141,7 +148,7 @@ impl Capacity {
         };
         ceiling.ok_or_else(|| NoCapacityError {
             depot: origin,
-            place: self.periods.on(day).edition.place(origin),
+            place: self.periods.on(day).place(origin),
             vehicle,
             day,
         })
@@ -267,7 +274,7 @@ mod tests {
     use time::macros::date;
 
     use super::*;
-    use crate::edition::{Legacy, Place, Wards2025};
+    use crate::geo::DepotId;
     use crate::pricing::Parcel;
     use crate::{Days, Dong};
 
@@ -279,15 +286,15 @@ mod tests {
         RegionId::new(0).unwrap()
     }
 
-    /// The one depot, its own province, alone in its region. The redraw is far off, so it never moves the depot to another province.
-    fn alone() -> Schedule<Edition> {
-        let places = || vec![Place { province: province(), region: region() }];
-        let wards = Edition::Wards2025(Wards2025::new(places()));
-        Schedule::new(Edition::Legacy(Legacy::new(places())), BTreeMap::from([(date!(2030 - 01 - 01), wards)]))
+    /// The merger is far off; it would not move the depot anyway.
+    fn merger() -> Schedule<Addressing> {
+        Schedule::new(Addressing::Legacy, BTreeMap::from([(date!(2030 - 01 - 01), Addressing::Current)]))
     }
 
+    /// The one depot, its own province, alone in its region, before and after the merger.
     fn depot() -> Depot {
-        Depot::new(0).unwrap()
+        let place = Place { province: province(), region: region() };
+        Depot { id: DepotId::new(0).unwrap(), legacy: place, current: place }
     }
 
     /// A board with the province's room (none: not on it) and the region's, in grams.
@@ -300,7 +307,7 @@ mod tests {
     fn shrinking() -> Capacity {
         let (wide, narrow) = (board(Some(60_000), 0), board(Some(10_000), 0));
         let boards = Schedule::new(wide, BTreeMap::from([(date!(2025 - 06 - 28), narrow)])); // the first board also covers the days before it
-        Capacity::new(boards, &alone()).unwrap()
+        Capacity::new(boards, &merger(), &[depot()]).unwrap()
     }
 
     fn priced(kg: u64, day: Date) -> Priced {
@@ -346,7 +353,7 @@ mod tests {
     #[test]
     fn an_order_from_a_province_not_on_the_board_is_fatal_not_too_heavy() {
         let only_trucks = Schedule::new(board(None, 500_000), BTreeMap::new());
-        let capacity = Capacity::new(only_trucks, &alone()).unwrap(); // never on the board, so never leaves it
+        let capacity = Capacity::new(only_trucks, &merger(), &[depot()]).unwrap(); // never on the board, so never leaves it
         let day = date!(2025 - 06 - 26);
         let place = Place { province: province(), region: region() };
         let none = NoCapacityError { depot: depot(), place, vehicle: Vehicle::Motorbike, day };
@@ -363,7 +370,7 @@ mod tests {
     #[test]
     fn a_sum_past_u64_does_not_fit_even_a_room_of_u64_max() {
         let endless = Schedule::new(board(Some(u64::MAX), 0), BTreeMap::new());
-        let capacity = Capacity::new(endless, &alone()).unwrap();
+        let capacity = Capacity::new(endless, &merger(), &[depot()]).unwrap();
         let mut ledger = Ledger::default();
         let day = date!(2025 - 06 - 26);
         let pickup = |ledger: &mut Ledger| book(ledger, &capacity, fitted(u64::MAX - 1, day)).unwrap().pickup;
@@ -379,6 +386,6 @@ mod tests {
         );
         let place = Place { province: province(), region: region() };
         let leaves = NoCapacityError { depot: depot(), place, vehicle: Vehicle::Motorbike, day: date!(2025 - 06 - 28) };
-        assert_eq!(Capacity::new(boards, &alone()).err(), Some(leaves));
+        assert_eq!(Capacity::new(boards, &merger(), &[depot()]).err(), Some(leaves));
     }
 }

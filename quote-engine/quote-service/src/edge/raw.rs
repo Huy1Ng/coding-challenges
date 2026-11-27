@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::num::NonZeroU64;
 
+use quote_core::pricing::Field;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
@@ -19,7 +20,7 @@ pub struct RawOrder<'a> {
     pub from: RawAddress<'a>,
     #[serde(borrow)]
     pub to: RawAddress<'a>,
-    // Nothing is promised about these: the input checks decide. JSON null → None.
+    // Nothing is promised about these: the core's checks decide. JSON null → None.
     #[serde(default)]
     pub weight_g: Option<Value>,
     #[serde(default)]
@@ -63,9 +64,14 @@ impl fmt::Display for NumberTooLargeError {
 
 impl std::error::Error for NumberTooLargeError {}
 
-/// A positive whole number (spec 2.7), or `None`. `1500` and `1500.0` pass. `1.5`, `"1500"`, `true`, `null`, `0`, negatives and a missing key do not. A whole number past `u64::MAX` fails.
-pub fn positive_whole(v: Option<&Value>) -> Result<Option<NonZeroU64>, NumberTooLargeError> {
-    let Some(Value::Number(n)) = v else { return Ok(None) };
+/// A number field (spec 2.7): absent (a missing key or `null`), a positive whole number, or invalid. `1500` and `1500.0` are positive. `1.5`, `"1500"`, `true`, `0` and negatives are invalid. A whole number past `u64::MAX` fails.
+pub fn field(v: Option<&Value>) -> Result<Field, NumberTooLargeError> {
+    let Some(v) = v else { return Ok(Field::Absent) };
+    Ok(positive_whole(v)?.map_or(Field::Invalid, Field::Positive))
+}
+
+fn positive_whole(v: &Value) -> Result<Option<NonZeroU64>, NumberTooLargeError> {
+    let Value::Number(n) = v else { return Ok(None) };
     if let Some(u) = n.as_u64() {
         return Ok(NonZeroU64::new(u));
     }
@@ -87,7 +93,10 @@ mod tests {
     use super::*;
 
     fn parse(json: &str) -> Result<Option<u64>, NumberTooLargeError> {
-        positive_whole(serde_json::from_str::<Option<Value>>(json).unwrap().as_ref()).map(|n| n.map(NonZeroU64::get))
+        match field(serde_json::from_str::<Option<Value>>(json).unwrap().as_ref())? {
+            Field::Positive(n) => Ok(Some(n.get())),
+            Field::Absent | Field::Invalid => Ok(None),
+        }
     }
 
     #[test]
@@ -102,5 +111,7 @@ mod tests {
         for bad in ["1.5", "\"1500\"", "true", "null", "0", "-5", "0.0"] {
             assert_eq!(parse(bad), Ok(None), "{bad}");
         }
+        assert_eq!(field(serde_json::from_str::<Option<Value>>("null").unwrap().as_ref()), Ok(Field::Absent));
+        assert_eq!(field(serde_json::from_str::<Option<Value>>("0").unwrap().as_ref()), Ok(Field::Invalid));
     }
 }

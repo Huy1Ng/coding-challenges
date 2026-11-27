@@ -14,12 +14,11 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::edge::name::normalise;
-use crate::edge::places::{Named, Places};
+use crate::edge::places::{Named, Places, Ward};
 use crate::edge::text::Ymd;
 use quote_core::calendar::Schedule;
 use quote_core::dispatch::{Capacity, CapacityBoard, NoCapacityError};
-use quote_core::edition::{Edition, Legacy, Place, ProvinceId, RegionId, WardId, Wards2025, Wards2025Address};
-use quote_core::geo::{Depot, Geo};
+use quote_core::geo::{Addressing, Depot, DepotId, Geo, Place, ProvinceId, RegionId, WardId};
 use quote_core::leg::Lane;
 use quote_core::rules::{
     Blocks, DistanceRule, Fees, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Posted, Routing, Rulebook, Service,
@@ -48,7 +47,6 @@ fn fail<T>(msg: impl Into<String>) -> Result<T> {
 /// Everything in the data folder, compiled: one part per core concern, plus the edge's names. The core never sees this bundle, only its parts.
 pub struct DataFolder {
     pub rulebook: Rulebook,
-    pub editions: Schedule<Edition>,
     pub geo: Geo,
     pub capacity: Capacity,
     pub places: Places,
@@ -79,34 +77,36 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let roads = roads(json(dir, "roads.json")?, &province)?;
 
     let Mapping { merger, merge_into, old_wards, new_wards } = mapping;
-    // Every edition places every depot, so the core never meets a province without a region.
+    // Every depot has a place on both sides of the merger, so the core never meets a province without a region.
     let place = |province: ProvinceId| -> Result<Place> {
         let Some(&region) = region_of.get(province.index()) else {
             return fail(format!("regions.json: no region for province {}", province.index()));
         };
         Ok(Place { province, region })
     };
-    let legacy = rows.iter().map(|n| place(n.province())).collect::<Result<_>>()?; // every depot is its own province
-    let wards = rows
+    let depots: Vec<Depot> = rows
         .iter()
-        .map(|n| place(merge_into.get(&n.depot()).copied().unwrap_or(n.province()))) // kept by the merger: itself
+        .map(|n| {
+            let legacy = place(n.province())?; // every depot is its own province
+            let current = place(merge_into.get(&n.depot()).copied().unwrap_or(n.province()))?; // kept by the merger: itself
+            Ok(Depot { id: n.depot(), legacy, current })
+        })
         .collect::<Result<_>>()?;
-    let editions = Schedule::new(
-        Edition::Legacy(Legacy::new(legacy)), // from the beginning of time
-        BTreeMap::from([(merger, Edition::Wards2025(Wards2025::new(wards)))]),
-    );
+    let addressing = Schedule::new(Addressing::Legacy, BTreeMap::from([(merger, Addressing::Current)]));
     let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(roads.from, Routing::ByRoad(roads.rule))]));
+    let rulebook = Rulebook::new(fees, fuel, addressing, routing);
     let geo = Geo::new(names.len(), &roads.edges).map_err(|e| LoadError(format!("roads.json: {e}")))?;
-    let places = Places { provinces, old_wards, new_wards, province_names: names, region_names };
-    let capacity = Capacity::new(capacity, &editions).map_err(|e @ NoCapacityError { depot, day, .. }| {
+    let capacity = Capacity::new(capacity, rulebook.addressing(), &depots);
+    let places = Places { provinces, depots, old_wards, new_wards, province_names: names, region_names };
+    let capacity = capacity.map_err(|e @ NoCapacityError { depot, day, .. }| {
         LoadError(format!(
             "capacity.json: from {}, {} has no capacity: {} is not on the board (spec 2.1: each board is complete)",
             Ymd(day),
-            places.depot_name(depot),
+            places.depot_name(depot.id),
             places.room_name(&e)
         ))
     })?;
-    Ok(DataFolder { rulebook: Rulebook::new(fees, fuel, routing), capacity, editions, geo, places })
+    Ok(DataFolder { rulebook, capacity, geo, places })
 }
 
 fn read(dir: &Path, file: &str) -> Result<String> {
@@ -285,14 +285,14 @@ fn capacity(
 
 struct Mapping {
     merger: Date,
-    merge_into: HashMap<Depot, ProvinceId>, // depot → its `Wards2025` province; only depots with rows
-    old_wards: HashMap<Depot, HashMap<String, HashMap<String, Wards2025Address>>>,
-    new_wards: HashMap<ProvinceId, HashMap<String, Wards2025Address>>,
+    merge_into: HashMap<DepotId, ProvinceId>, // depot → its current province; only depots with rows
+    old_wards: HashMap<DepotId, HashMap<String, HashMap<String, Ward>>>,
+    new_wards: HashMap<ProvinceId, HashMap<String, Ward>>,
 }
 
-/** mapping.csv: the `Wards2025` edition. The spec promises one new province per old province and one old province per new ward: the mapping is a function. Taken at its word: the first row for each key wins, nothing is checked.
+/** mapping.csv: the current provinces and wards. The spec promises one new province per old province and one old province per new ward: the mapping is a function. Taken at its word: the first row for each key wins, nothing is checked.
 
-A second `effective_from` would be a second redraw, and every edition is named in code (`edition::Edition`), so it stops the load rather than being dropped.
+A second `effective_from` would be a second redraw, and a depot has only two places (`geo::Depot`), so it stops the load rather than being dropped.
 */
 fn mapping(csv: &str, province: &impl Fn(&str) -> Result<Named>) -> Result<Mapping> {
     let mut lines = csv.lines().filter(|l| !l.trim().is_empty());
@@ -310,9 +310,9 @@ fn mapping(csv: &str, province: &impl Fn(&str) -> Result<Named>) -> Result<Mappi
     ];
 
     let mut merger = None;
-    let mut merge_into: HashMap<Depot, ProvinceId> = HashMap::new();
-    let mut new_wards: HashMap<ProvinceId, HashMap<String, Wards2025Address>> = HashMap::new();
-    let mut old_wards: HashMap<Depot, HashMap<String, HashMap<String, Wards2025Address>>> = HashMap::new();
+    let mut merge_into: HashMap<DepotId, ProvinceId> = HashMap::new();
+    let mut new_wards: HashMap<ProvinceId, HashMap<String, Ward>> = HashMap::new();
+    let mut old_wards: HashMap<DepotId, HashMap<String, HashMap<String, Ward>>> = HashMap::new();
     let mut ward_count = 0;
 
     for line in lines {
@@ -325,7 +325,7 @@ fn mapping(csv: &str, province: &impl Fn(&str) -> Result<Named>) -> Result<Mappi
         let (old_p, new_p, date) = (province(op)?.depot(), province(np)?.province(), day(eff)?);
         if *merger.get_or_insert(date) != date {
             return fail(format!(
-                "mapping.csv: a second effective_from {eff}: a new edition needs code (edition::Edition)"
+                "mapping.csv: a second effective_from {eff}: a second redraw needs code (geo::Depot)"
             ));
         }
         merge_into.entry(old_p).or_insert(new_p);
@@ -335,7 +335,7 @@ fn mapping(csv: &str, province: &impl Fn(&str) -> Result<Named>) -> Result<Mappi
                 let id = WardId::new(ward_count)
                     .map_err(|e| LoadError(format!("mapping.csv: more than {ward_count} wards: {e}")))?;
                 ward_count += 1;
-                *e.insert(Wards2025Address::new(old_p, id))
+                *e.insert(Ward { depot: old_p, id })
             }
         };
         old_wards.entry(old_p).or_default().entry(normalise(od)).or_default().insert(normalise(ow), ward);
@@ -366,7 +366,7 @@ struct RoadFile {
 struct Roads {
     from: Date,
     rule: DistanceRule,
-    edges: Vec<(Depot, Depot, Km)>,
+    edges: Vec<(DepotId, DepotId, Km)>,
 }
 
 /// The spec promises no two roads join the same pair; nothing depends on it, since the shortest path takes the shorter of two.

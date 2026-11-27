@@ -1,4 +1,4 @@
-//! Substrate, time: dates and spans, and `Schedule`, the effective periods of a dated fact (spec 2.1). No text: the wire format lives in `edge::text`. What is in force on a day is `rules` and `edition`.
+//! Substrate, time: dates and spans, and `Schedule`, the effective periods of a dated fact (spec 2.1). No text: the wire format lives in `edge::text`. What is in force on a day is `rules`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -33,7 +33,7 @@ pub fn next(day: Date) -> Result<Date, OutOfCalendarError> {
     day.next_day().ok_or(OutOfCalendarError)
 }
 
-/// The values of a dated fact (fuel boards, capacity boards, routing, editions): one in force from the beginning of time, then one per change, by the day it takes effect. Never empty, sorted, and one change per day, all by its type.
+/// The values of a dated fact (fuel boards, capacity boards, routing): one in force from the beginning of time, then one per change, by the day it takes effect. Never empty, sorted, and one change per day, all by its type.
 #[derive(Debug)]
 pub struct Schedule<T> {
     first: T,
