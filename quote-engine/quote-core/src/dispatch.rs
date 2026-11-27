@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::hash::Hash;
 
 use time::Date;
 
@@ -25,32 +24,30 @@ impl CapacityBoard {
     pub fn new(motorbike: HashMap<ProvinceId, Grams>, truck: HashMap<RegionId, Grams>) -> Self {
         CapacityBoard { motorbike, truck }
     }
+
+    /// The daily room of `of`; `None` when it is not on this board.
+    fn get(&self, of: CapacityOf) -> Option<Grams> {
+        match of {
+            CapacityOf::Province(p) => self.motorbike.get(&p),
+            CapacityOf::Region(r) => self.truck.get(&r),
+        }
+        .copied()
+    }
+
+    /// Indexes the board: only for one `Capacity::new` keeps on it. A miss is a bug, and panics.
+    fn room(&self, of: CapacityOf) -> Grams {
+        match of {
+            CapacityOf::Province(p) => self.motorbike[&p],
+            CapacityOf::Region(r) => self.truck[&r],
+        }
+    }
 }
 
-/// An id a board keeps room under: a province for motorbikes, a region for trucks.
-trait RoomKey: Copy + Eq + Hash {
-    /// The one a depot at `place` takes room from.
-    fn of(place: Place) -> Self;
-    /// The board's column for it.
-    fn rooms(board: &CapacityBoard) -> &HashMap<Self, Grams>;
-}
-
-impl RoomKey for ProvinceId {
-    fn of(place: Place) -> Self {
-        place.province
-    }
-    fn rooms(board: &CapacityBoard) -> &HashMap<Self, Grams> {
-        &board.motorbike
-    }
-}
-
-impl RoomKey for RegionId {
-    fn of(place: Place) -> Self {
-        place.region
-    }
-    fn rooms(board: &CapacityBoard) -> &HashMap<Self, Grams> {
-        &board.truck
-    }
+/// Whose capacity an order takes: its origin's province (motorbike) or region (truck). The same value on both sides of the merger, so the ledger runs straight across it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CapacityOf {
+    Province(ProvinceId),
+    Region(RegionId),
 }
 
 /** On `day`, the board in force has no room for the province (motorbike) or region (truck) that `depot` takes room from: the one `place` names. Not a rejection: the data folder breaks a promise of spec 2.1, so no answer would be right.
@@ -86,25 +83,20 @@ impl Period {
         self.addressing.place(origin)
     }
 
-    fn key<K: RoomKey>(&self, origin: Depot) -> K {
-        K::of(self.place(origin))
+    /// Whose capacity `vehicle` takes from `origin` in this period, and its daily room (`None`: not on the board).
+    fn on(&self, vehicle: Vehicle, origin: Depot) -> (CapacityOf, Option<Grams>) {
+        let place = self.place(origin);
+        let of = match vehicle {
+            Vehicle::Motorbike => CapacityOf::Province(place.province),
+            Vehicle::Truck => CapacityOf::Region(place.region),
+        };
+        (of, self.board.get(of))
     }
 
-    /// The room `origin` takes from, if it is on the board.
-    fn get<K: RoomKey>(&self, origin: Depot) -> Option<Grams> {
-        K::rooms(&self.board).get(&self.key::<K>(origin)).copied()
-    }
-
-    /// Indexes the board: only for an origin `Capacity::new` keeps on it. A miss is a bug, and panics.
-    fn room<K: RoomKey>(&self, origin: Depot) -> Grams {
-        K::rooms(&self.board)[&self.key::<K>(origin)]
-    }
-
-    fn has(&self, vehicle: Vehicle, origin: Depot) -> bool {
-        match vehicle {
-            Vehicle::Motorbike => self.get::<ProvinceId>(origin).is_some(),
-            Vehicle::Truck => self.get::<RegionId>(origin).is_some(),
-        }
+    /// Like `on`, for an origin `Capacity::new` keeps on the board. A miss is a bug, and panics.
+    fn room(&self, vehicle: Vehicle, origin: Depot) -> (CapacityOf, Grams) {
+        let (of, _) = self.on(vehicle, origin);
+        (of, self.board.room(of))
     }
 }
 
@@ -131,7 +123,7 @@ impl Capacity {
             let (was, now) = (periods.on(before), periods.on(day));
             for &depot in depots {
                 for vehicle in [Vehicle::Motorbike, Vehicle::Truck] {
-                    if was.has(vehicle, depot) && !now.has(vehicle, depot) {
+                    if was.on(vehicle, depot).1.is_some() && now.on(vehicle, depot).1.is_none() {
                         return Err(NoCapacityError { depot, place: now.place(depot), vehicle, day });
                     }
                 }
@@ -140,24 +132,27 @@ impl Capacity {
         Ok(Capacity { periods })
     }
 
+    /// On `day`: whose capacity `vehicle` takes from `origin`, and its daily room (`None`: not on the board). The one question `fit` and `book` ask; the merger is only a period boundary to it.
+    fn on(&self, vehicle: Vehicle, origin: Depot, day: Date) -> (CapacityOf, Option<Grams>) {
+        self.periods.on(day).on(vehicle, origin)
+    }
+
+    /// Like `on`, for an origin `new` keeps on the board from `day` on: one with room on an earlier day. A miss is a bug, and panics.
+    fn room(&self, vehicle: Vehicle, origin: Depot, day: Date) -> (CapacityOf, Grams) {
+        self.periods.on(day).room(vehicle, origin)
+    }
+
     /// The heaviest parcel `vehicle` can carry from `origin` on `day`: its room that day, or the room it settles at if smaller. Fails when it has no room on the board that day.
     fn ceiling(&self, vehicle: Vehicle, origin: Depot, day: Date) -> Result<Grams, NoCapacityError> {
-        let ceiling = match vehicle {
-            Vehicle::Motorbike => self.ceiling_of::<ProvinceId>(origin, day),
-            Vehicle::Truck => self.ceiling_of::<RegionId>(origin, day),
-        };
-        ceiling.ok_or_else(|| NoCapacityError {
+        let (_, room) = self.on(vehicle, origin, day);
+        let room = room.ok_or_else(|| NoCapacityError {
             depot: origin,
             place: self.periods.on(day).place(origin),
             vehicle,
             day,
-        })
-    }
-
-    fn ceiling_of<K: RoomKey>(&self, origin: Depot, day: Date) -> Option<Grams> {
-        let room = self.periods.on(day).get::<K>(origin)?;
-        let settled = self.periods.on(self.periods.last_start()); // the last period: in force from its start on, so on `day` too if that is later
-        Some(room.min(settled.room::<K>(origin)))
+        })?;
+        let (_, settled) = self.room(vehicle, origin, self.periods.last_start()); // the last period: in force from its start on, so on `day` too if that is later; `new` keeps room the origin has on `day`
+        Ok(room.min(settled))
     }
 }
 
@@ -198,26 +193,16 @@ pub struct Fitted {
     extra_days: Days,
 }
 
-/// Room taken per province and day (motorbike) and per region and day (truck). Naive first-fit scan for now; the segment tree of DESIGN §9 replaces it behind the same `book`.
+/// Capacity taken so far in this run, by province or region and day: the only state that depends on arrival order. Naive first-fit scan for now; the segment tree of DESIGN §9 replaces it behind the same `book`.
 #[derive(Default)]
-pub struct Ledger {
-    motorbike: Taken<ProvinceId>,
-    truck: Taken<RegionId>,
-}
+pub struct Ledger(HashMap<(CapacityOf, Date), Grams>);
 
-struct Taken<K>(HashMap<(K, Date), Grams>);
-
-impl<K> Default for Taken<K> {
-    fn default() -> Self {
-        Taken(HashMap::new())
-    }
-}
-
-impl<K: RoomKey> Taken<K> {
-    /// Takes `g` on the first day from `from` on whose room has it left, once `promise` has given that day's promised day: a failure takes nothing. Returns the pickup and the promised day.
+impl Ledger {
+    /// Walks the days from `from` on and takes `g` on the first whose room has it left, once `promise` has given that day's promised day: a failure takes nothing. Returns the pickup and the promised day.
     fn take(
         &mut self,
         capacity: &Capacity,
+        vehicle: Vehicle,
         origin: Depot,
         Grams(g): Grams,
         from: Date,
@@ -225,10 +210,9 @@ impl<K: RoomKey> Taken<K> {
     ) -> Result<(Date, Date), OutOfCalendarError> {
         let mut day = from;
         loop {
-            let period = capacity.periods.on(day);
-            let at = (period.key::<K>(origin), day);
+            let (of, Grams(room)) = capacity.room(vehicle, origin, day); // `fit` saw room on the order day, and `Capacity::new` keeps it on every later day
+            let at = (of, day);
             let Grams(taken) = self.0.get(&at).copied().unwrap_or_default(); // nothing taken yet: 0
-            let Grams(room) = period.room::<K>(origin);
             // A sum past `u64::MAX` is past every room: that day has no room for it, exactly.
             if let Some(after) = taken.checked_add(g).filter(|&after| after <= room) {
                 let promised = promise(day)?;
@@ -240,7 +224,7 @@ impl<K: RoomKey> Taken<K> {
     }
 }
 
-/** Stage `Fitted → Booking`: takes room on the first day the origin's province (motorbike) or region (truck) has it, in arrival order. Rejects nothing. Finds room for sure: the parcel fits the room it settles at (`fit`), and from the last period on there are endless days with that room.
+/** Stage `Fitted → Booking`: takes room on the first day the origin's province (motorbike) or region (truck) has it, in arrival order. One walk over the days: across the merger the origin's province or region may change, and `Capacity` says which it is on each day. Rejects nothing. Finds room for sure: the parcel fits the room it settles at (`fit`), and from the last period on there are endless days with that room.
 
 Fails only with `OutOfCalendarError`, a machine error, not a rejection: the pickup or promised day lies past year 9999. Both days are worked out before capacity is taken, so a failure leaves the ledger as it was.
 */
@@ -248,10 +232,7 @@ pub fn book(ledger: &mut Ledger, capacity: &Capacity, fitted: Fitted) -> Result<
     let Fitted { lane, distance, vehicle, origin, day, chargeable, price, transit, extra_days } = fitted;
     let promise = |pickup| extra_days.after(transit.after(pickup)?);
     let g = chargeable.into();
-    let (pickup, promised) = match vehicle {
-        Vehicle::Motorbike => ledger.motorbike.take(capacity, origin, g, day, promise)?,
-        Vehicle::Truck => ledger.truck.take(capacity, origin, g, day, promise)?,
-    };
+    let (pickup, promised) = ledger.take(capacity, vehicle, origin, g, day, promise)?;
     Ok(Booking { lane, chargeable, price, distance, pickup, promised })
 }
 

@@ -8,7 +8,7 @@ use std::num::NonZeroU64;
 
 use time::Date;
 
-use super::geo::{Addressing, Depot, DistrictId, End, Geo, LegacyAddress, Ward};
+use super::geo::{Address, Addressing, Depot, DistrictId, End, Geo, LegacyAddress, Ward};
 use super::leg::{Lane, Leg};
 use super::rules::{Blocks, Fees, FuelRule, Routing, Service, SurchargeRule, Terms};
 use super::{Days, Dong, Grams, Km, Rejection, Vehicle};
@@ -159,7 +159,10 @@ impl Shipment {
                 let Some((from_district, to_district)) = districts else {
                     return Err(Rejection::MissingDistrict.into());
                 };
-                Ends::Legacy(LegacyAddress::new(from_depot, from_district), LegacyAddress::new(to_depot, to_district))
+                Ends::Legacy(
+                    Address { depot: from_depot, locality: from_district },
+                    Address { depot: to_depot, locality: to_district },
+                )
             }
             Addressing::Current => Ends::Current(from.ward, to.ward),
         };
@@ -415,10 +418,8 @@ mod tests {
             Schedule::new(Routing::ByLane, BTreeMap::new()),
         );
         let place = Place { province: ProvinceId::new(0).unwrap(), region: RegionId::new(0).unwrap() };
-        let here = LegacyAddress::new(
-            Depot { id: DepotId::new(0).unwrap(), legacy: place, current: place },
-            DistrictId::new(0),
-        );
+        let depot = Depot { id: DepotId::new(0).unwrap(), legacy: place, current: place };
+        let here = Address { depot, locality: DistrictId::new(0) };
         let terms = rulebook.terms(date!(2025 - 06 - 30)).unwrap();
         let geo = Geo::new(1, &[]).unwrap();
         let shipment = Shipment { leg: Leg::new(&geo, here, here), chargeable: ChargeableGrams(Grams(1)) }; // LOCAL

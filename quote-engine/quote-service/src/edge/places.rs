@@ -59,7 +59,7 @@ impl Places {
     }
 
     fn address(&self, w: &Ward) -> CurrentAddress {
-        CurrentAddress::new(self.depot(w.depot), w.id)
+        CurrentAddress { depot: self.depot(w.depot), locality: w.id }
     }
 
     /// The province (motorbike) or region (truck) with no capacity: the one the error's place names.

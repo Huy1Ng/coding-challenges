@@ -74,7 +74,7 @@ pub struct Depot {
     pub current: Place,
 }
 
-/// A side of the merger (spec 2.4): which of a depot's two places applies. As a value it is dated (`Rulebook` keeps it by day, for the order day and every pickup day); as a constant it is the side an address type belongs to (`Scheme::ADDRESSING`).
+/// A side of the merger (spec 2.4): which of a depot's two places applies on a day. `Rulebook` keeps it by day: the order day picks the checks (`Shipment::new`), each pickup day the room (`Capacity`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Addressing {
     Legacy,
@@ -93,14 +93,34 @@ impl Addressing {
 
 // ---- Addresses: legacy ones before the merger, current ones from it on. One order uses one kind for both ends; its date picks it.
 
-/// Both kinds store the depot an address is in: where road distance starts and ends, and the origin whose province or region gives the room.
-pub trait Scheme: Copy + Debug {
-    /// The side of the merger this kind of address belongs to: whose places its lane compares.
-    const ADDRESSING: Addressing;
-    /// What LOCAL compares: a district in a legacy address, a ward in a current one.
-    type Locality: Eq + Copy;
-    fn depot(&self) -> Depot;
-    fn locality(&self) -> Self::Locality;
+/** An address: the depot it is in, and what LOCAL compares there. The depot is where road distance starts and ends, and the origin whose province or region gives the room.
+
+Before the merger the locality is a district (`LegacyAddress`), from it on a ward (`CurrentAddress`): the ward of the mapping, with the depot its old address came from (spec 2.5), so both input formats resolve to the same address and a mixed order prices like an unmixed one. Two types, so one order cannot mix them.
+*/
+#[derive(Clone, Copy, Debug)]
+pub struct Address<L> {
+    pub depot: Depot,
+    pub locality: L,
+}
+
+pub type LegacyAddress = Address<DistrictId>;
+pub type CurrentAddress = Address<WardId>;
+
+/// What an address's locality is: a district before the merger, a ward from it on. It picks the depot's place a lane compares.
+pub trait Locality: Copy + Eq {
+    fn place(d: Depot) -> Place;
+}
+
+impl Locality for DistrictId {
+    fn place(d: Depot) -> Place {
+        d.legacy
+    }
+}
+
+impl Locality for WardId {
+    fn place(d: Depot) -> Place {
+        d.current
+    }
 }
 
 /// A district, meaningful only inside one order: the edge numbers the two districts of `from` and `to` so that equal names get equal ids. Districts are not in the data (only presence is checked before the merger), so there is no global table to intern them in.
@@ -121,54 +141,6 @@ impl WardId {
     /// Fails past the last id a `u32` holds: the loader stops there.
     pub fn new(i: usize) -> Result<Self, TryFromIntError> {
         u32::try_from(i).map(WardId)
-    }
-}
-
-/// An address before the merger: depot and district. No ward field, so legacy code cannot read one.
-#[derive(Clone, Copy, Debug)]
-pub struct LegacyAddress {
-    depot: Depot,
-    district: DistrictId,
-}
-
-/// An address from the merger on: a ward, and the depot its wards came from (spec 2.5). Both input formats resolve to it, so a mixed order prices like an unmixed one.
-#[derive(Clone, Copy, Debug)]
-pub struct CurrentAddress {
-    depot: Depot,
-    ward: WardId,
-}
-
-impl LegacyAddress {
-    pub fn new(depot: Depot, district: DistrictId) -> Self {
-        LegacyAddress { depot, district }
-    }
-}
-
-impl CurrentAddress {
-    pub fn new(depot: Depot, ward: WardId) -> Self {
-        CurrentAddress { depot, ward }
-    }
-}
-
-impl Scheme for LegacyAddress {
-    const ADDRESSING: Addressing = Addressing::Legacy;
-    type Locality = DistrictId;
-    fn depot(&self) -> Depot {
-        self.depot
-    }
-    fn locality(&self) -> DistrictId {
-        self.district
-    }
-}
-
-impl Scheme for CurrentAddress {
-    const ADDRESSING: Addressing = Addressing::Current;
-    type Locality = WardId;
-    fn depot(&self) -> Depot {
-        self.depot
-    }
-    fn locality(&self) -> WardId {
-        self.ward
     }
 }
 
