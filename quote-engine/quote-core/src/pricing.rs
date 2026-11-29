@@ -6,8 +6,7 @@ The edge parses a line into a `Request` and judges nothing. `Shipment::new` rais
 use std::fmt;
 use std::num::NonZeroU64;
 
-use time::Date;
-
+use super::calendar::OrderDate;
 use super::geo::{Address, Addressing, Depot, DistrictId, End, Geo, LegacyAddress, Ward};
 use super::leg::{Lane, Leg};
 use super::rules::{Blocks, Fees, FuelRule, Routing, Service, SurchargeRule, Terms};
@@ -45,13 +44,20 @@ pub enum Field {
     Positive(NonZeroU64),
 }
 
-/// The weight the spec charges. The field is private and only `Parcel::chargeable` makes one, so code that takes a `ChargeableGrams` cannot be handed a raw weight. It converts into `Grams`, never the other way.
+/// The weight the spec charges: at least 1 g, since the weight is positive. The field is private and only `Parcel::chargeable` makes one, so code that takes a `ChargeableGrams` cannot be handed a raw weight. It converts into `Grams`, never the other way.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct ChargeableGrams(Grams);
+pub struct ChargeableGrams(NonZeroU64);
+
+impl ChargeableGrams {
+    /// The grams, positive: what `TakeCapacity::take` searches a day's room for.
+    pub(crate) fn positive(self) -> NonZeroU64 {
+        self.0
+    }
+}
 
 impl From<ChargeableGrams> for Grams {
     fn from(g: ChargeableGrams) -> Grams {
-        g.0
+        Grams(g.0.get())
     }
 }
 
@@ -85,10 +91,12 @@ impl Parcel {
     /// The larger of actual and volume weight (l × w × h / 5, rounded up).
     pub fn chargeable(&self) -> Result<ChargeableGrams, WeightOverflowError> {
         let grams = match *self {
-            Parcel::WeightOnly(weight) => weight.get(),
-            Parcel::Measured { weight, dims } => weight.get().max(dims.volume_weight()?),
+            Parcel::WeightOnly(weight) => weight,
+            Parcel::Measured { weight, dims } => {
+                NonZeroU64::new(dims.volume_weight()?).map_or(weight, |v| weight.max(v))
+            } // three positive sides: never 0
         };
-        Ok(ChargeableGrams(Grams(grams)))
+        Ok(ChargeableGrams(grams))
     }
 }
 
@@ -110,7 +118,7 @@ impl Dims {
 /// One input line, parsed and looked up by the edge. Plain data: nothing trusts it until `Shipment::new` accepts it.
 #[derive(Clone, Copy, Debug)]
 pub struct Request {
-    pub day: Date,
+    pub day: OrderDate,
     pub from: End,
     pub to: End,
     /// Both ends' districts, numbered against each other (equal names, equal ids); `None` when either end has none. An id means nothing without the other end's, so there is none for one end alone.
@@ -286,7 +294,7 @@ pub struct Priced {
     pub(super) distance: Distance,
     pub(super) vehicle: Vehicle,
     pub(super) origin: Depot, // its province or region gives the room
-    pub(super) day: Date,
+    pub(super) day: OrderDate,
     pub(super) chargeable: ChargeableGrams,
     pub(super) price: Price,
     pub(super) transit: Days,    // the lane's
@@ -350,7 +358,7 @@ mod tests {
     }
 
     fn grams(g: u64) -> Result<ChargeableGrams, WeightOverflowError> {
-        Ok(ChargeableGrams(Grams(g)))
+        Ok(ChargeableGrams(n(g)))
     }
 
     fn rate(first: u64, extra: u64) -> Service {
@@ -375,7 +383,7 @@ mod tests {
     fn base_fee_counts_started_blocks() {
         let blocks = Blocks::new(Grams(1000), n(500));
         let f = rate(30_000, 5_000);
-        let fee = |f: &Service, g| base_fee(f, &blocks, ChargeableGrams(Grams(g)));
+        let fee = |f: &Service, g| base_fee(f, &blocks, ChargeableGrams(n(g)));
         assert_eq!(fee(&f, 800), Ok(Dong(30_000)));
         assert_eq!(fee(&f, 1000), Ok(Dong(30_000)));
         assert_eq!(fee(&f, 1001), Ok(Dong(35_000)));
@@ -420,9 +428,9 @@ mod tests {
         let place = Place { province: ProvinceId::new(0).unwrap(), region: RegionId::new(0).unwrap() };
         let depot = Depot { id: DepotId::new(0).unwrap(), legacy: place, current: place };
         let here = Address { depot, locality: DistrictId::new(0) };
-        let terms = rulebook.terms(date!(2025 - 06 - 30)).unwrap();
+        let terms = rulebook.terms(OrderDate(date!(2025 - 06 - 30))).unwrap();
         let geo = Geo::new(1, &[]).unwrap();
-        let shipment = Shipment { leg: Leg::new(&geo, here, here), chargeable: ChargeableGrams(Grams(1)) }; // LOCAL
+        let shipment = Shipment { leg: Leg::new(&geo, here, here), chargeable: ChargeableGrams(n(1)) }; // LOCAL
         assert_eq!(price(&terms, rulebook.fees(), shipment).err(), Some(NotPriced::MoneyOverflow(MoneyOverflowError))); // rounding up passes `u64::MAX`, however light the parcel
     }
 

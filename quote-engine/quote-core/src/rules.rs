@@ -7,7 +7,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use time::Date;
 
-use super::calendar::Schedule;
+use super::calendar::{OrderDate, Schedule};
 use super::geo::Addressing;
 use super::leg::Lane;
 use super::{Days, Dong, Grams, Km, Percent, Rejection, Vehicle};
@@ -137,7 +137,8 @@ impl DistanceRule {
     }
 
     /// One day per full `extra_day_km`.
-    pub fn extra_days(&self, Km(km): Km) -> Days {
+    pub fn extra_days(&self, distance: Km) -> Days {
+        let Km(km) = distance;
         Days(km / self.extra_day) // by a non-zero: cannot fail
     }
 }
@@ -178,25 +179,26 @@ impl Rulebook {
     }
 
     /// The only way to obtain `Terms`. NO_PRICE_BOARD when no fuel board is in force yet.
-    pub fn terms(&self, day: Date) -> Result<Terms, Rejection> {
-        let Posted::Board(fuel) = *self.fuel.on(day) else {
+    pub fn terms(&self, day: OrderDate) -> Result<Terms, Rejection> {
+        let on = Date::from(day);
+        let Posted::Board(fuel) = *self.fuel.on(on) else {
             return Err(Rejection::NoPriceBoard);
         };
-        Ok(Terms { day, fuel, addressing: *self.addressing.on(day), routing: *self.routing.on(day) })
+        Ok(Terms { day, fuel, addressing: *self.addressing.on(on), routing: *self.routing.on(on) })
     }
 }
 
 /// The rules in force on one order day. The fields are private and only `Rulebook::terms` builds one.
 #[derive(Clone, Copy)]
 pub struct Terms {
-    day: Date,
+    day: OrderDate,
     fuel: FuelBoard,
     addressing: Addressing,
     routing: Routing,
 }
 
 impl Terms {
-    pub fn day(&self) -> Date {
+    pub fn day(&self) -> OrderDate {
         self.day
     }
 

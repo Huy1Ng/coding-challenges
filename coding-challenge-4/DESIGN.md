@@ -229,14 +229,14 @@ The merger is one event in the data: a date and a mapping file, the start of the
 
 ```rust
 impl Rulebook {
-    pub fn terms(&self, day: Date) -> Result<Terms, Rejection>;   // NO_PRICE_BOARD
+    pub fn terms(&self, day: OrderDate) -> Result<Terms, Rejection>;   // NO_PRICE_BOARD
 }
 impl<T> Schedule<T> {
     pub fn on(&self, day: Date) -> &T;                                   // the latest change on or before `day`, else `first`
 }
 
 pub struct Terms {               // private fields: only `terms` builds one
-    day:     Date,
+    day:     OrderDate,
     fuel:    FuelBoard,          // board for `day`, copied (two u64)
     routing: Routing,            // routing.on(day): ByLane, or ByRoad(rule) once the distance rule starts, copied
 }
@@ -400,7 +400,7 @@ pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, Rejectio
 pub fn fit(capacity: &Capacity, priced: Priced) -> Result<Fitted, NotFitted>;  // TOO_HEAVY: room on the order day, and in the last period; NoCapacityError: no capacity in the file
 pub struct Fitted { .. }               // opaque: private fields, no methods, not Clone; only fit() makes one
 /// Finds room for sure: the parcel fits the room in the last period, and from then on every day has that room.
-/// Works out pickup and promised before taking capacity, so `OutOfCalendarError` leaves the ledger as it was.
+/// `take` turns the order date into the pickup; `PickupDate::promise` the pickup into the promised day. `OutOfCalendarError` stops the run, so one after capacity is taken leaves nothing anyone reads.
 /// Takes the fitted order apart, every field, and moves what the answer needs into the Booking.
 pub fn book(ledger: &mut Ledger, capacity: &Capacity, fitted: Fitted) -> Result<Booking, OutOfCalendarError>;
 
@@ -410,13 +410,13 @@ pub use dispatch::{fit, book};
 pub fn process(..) -> Result<Booking, NotBooked>;   // price → fit → book
 pub struct Booking {                   // plain data, Copy: what the output prints
     pub lane: Lane, pub chargeable: ChargeableGrams, pub price: Price, pub distance: Distance,
-    pub pickup: Date, pub promised: Date,
+    pub pickup: PickupDate, pub promised: PromisedDeliveryDate,
 }
 ```
 
 Each step consumes its input whole, so one shipment books at most once: `Shipment → Priced → Fitted → Booking` (`price` destructures the shipment, `fit` the priced, `book` the fitted), every field moved on or dropped on purpose. No getters on a type that guards a step: it is opaque (`Fitted`); a type that is only data has public fields (`Booking`). `Price` keeps private fields with read-only getters, because `Price::new` checks the rounded total fits. A second booking for the same order can only come from building a second shipment, which the service's `order_id` dedupe prevents.
 
-Derived values are methods, so they cannot disagree with their parts: `Price::new(base, surcharge)` gives `total()` (half up to 1,000, a `RoundedTotal` only `Price::total` makes). `promised` is worked out once, in `book`, from the fitted order's transit.
+Derived values are methods, so they cannot disagree with their parts: `Price::new(base, surcharge)` gives `total()` (half up to 1,000, a `RoundedTotal` only `Price::total` makes). `promised` is worked out once, in `book`, by `PickupDate::promise` from the fitted order's transit and extra days.
 
 `Booking` has public fields on purpose. A hand-built `Booking` takes no capacity, so it cannot corrupt the ledger; the guarantees sit on the inputs to booking (`Fitted`, `Ledger`). `#[non_exhaustive]` was rejected: it says "more fields may come", not "only `book` makes this", and it does nothing inside the crate.
 
@@ -801,7 +801,8 @@ Measurements: section 13, performance log. Current default (SQLite temp file): 2
 - Types that prove a step ran keep their field private and convert **one way** with `From`: `ChargeableGrams` → `Grams` (only `Parcel::chargeable` makes one), `RoundedTotal` → `Dong` (only `Price::total` makes one, so an unrounded total cannot be printed). Also private: ids, `Fitted`, `Terms`, `Route`.
 - The volumetric divisor `5`, the fuel step `1,000` and the total step `1,000` are named constants: the spec fixes them and the data files do not hold them.
 - Dates are `time::Date` directly (4 bytes, `Copy`), built with `default-features = false`: no `std`, so no `now()` to call, and the spec's "nothing reads the system clock" holds by construction. Hand-rolled calendar math was dropped: the engine needs only parse, format, next and add, and a well-used crate is cheaper to trust than our own algorithm. `jiff` was rejected because its day arithmetic goes through spans; `time` gives Julian day numbers (`to_julian_day`), which the segment tree can use as indexes. Known leniency: `time` accepts `+2025-06-30`; harmless, since the spec promises real `YYYY-MM-DD` dates.
-- **Out of calendar [decided].** `Date` ends at year 9999, so stepping a day (`calendar::next`) and adding a span (`Days::after`) are checked and return `Result<Date, OutOfCalendarError>`. An earlier `Day(i64)` wrapper saturated instead, so the core could not fail and the error appeared only when printing; it was dropped as a hand-rolled type that hid where things actually go wrong. `OutOfCalendarError` is not a rejection (the spec has no such reason, and no real order gets there): `book` returns it (checking pickup and promised before it takes capacity), the service turns it into an `io::Error`, and the run stops with "date past the end of the calendar". `Option` is right at the source (`checked_add`, one way to fail); `Result` is right where it becomes an error the caller must see.
+- **Out of calendar [decided].** `Date` ends at year 9999, so stepping a day (`calendar::next`) and adding a span (`Days::after`) are checked and return `Result<Date, OutOfCalendarError>`. An earlier `Day(i64)` wrapper saturated instead, so the core could not fail and the error appeared only when printing; it was dropped as a hand-rolled type that hid where things actually go wrong. `OutOfCalendarError` is not a rejection (the spec has no such reason, and no real order gets there): `book` returns it (the run stops on it, so a promise that fails after capacity is taken leaves nothing anyone reads), the service turns it into an `io::Error`, and the run stops with "date past the end of the calendar". `Option` is right at the source (`checked_add`, one way to fail); `Result` is right where it becomes an error the caller must see.
+- **Three dates, three types [decided].** The spec reads one order against three days (README 2.3): the order date (`created_at`) picks the terms, the price, the address edition and the TOO_HEAVY room; the pickup day is the first day from it on with room; the promised date is the pickup plus transit and extra days. Each is its own type, so none passes for another: `OrderDate` (public field: any parsed date is one) from the edge through `Fitted`; `PickupDate`, made only by `TakeCapacity::take`, the one place the meaning changes; `PromisedDeliveryDate`, made only by `PickupDate::promise`. The last two read as a `Date` (`From`), never the other way.
 - No reference-data bundle in the core (section 4). Files follow the data layers and the spec's sections: `calendar.rs` (time), `geo.rs` (space), `edition.rs` (containers, one per drawing of the map), `rules.rs` (dated facts), `leg.rs`, `pricing.rs`, `dispatch.rs`.
 - **Modules own stages, `lib.rs` chains them [decided].** Each module holds a stage's vocabulary and its stage function: `pricing::price` (`Shipment → Priced`), `dispatch::fit` (`Priced → Fitted`), `dispatch::book` (`Fitted → Booking`), all free functions of the same shape, `stage(inputs, previous) -> Result<Next, Err>`. `lib.rs` re-exports them and chains them in `process`. An earlier cut put `price` in `lib.rs`; it moved back so each stage sits with the private fields it builds and unpacks, and can be tested alone.
 - Core modules form a chain, no cycles, each layer on the ones before: `lib.rs` (the story and shared vocabulary) ← `calendar`, `geo` (substrate) ← `edition` (containers) ← `leg`, `rules` ← `pricing` ← `dispatch`. Dated facts (`FuelBoard`, `DistanceRule`) live in `rules`; what pricing works on (`Parcel`, `Shipment`, `Route`) lives in `pricing`; `geo` is places and roads only; the address forms live in `edition`, and `Leg` in `leg`, with the lane it is made of.

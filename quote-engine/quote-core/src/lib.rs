@@ -1,12 +1,13 @@
-/*! The functional core: no IO and no names. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`book(&mut Ledger, ..)`); reaching outside the arguments is not.
+/*! The functional core: no IO and no names. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`book(&mut Capacity, ..)`); reaching outside the arguments is not.
 
-The data comes in three layers, each built on the ones before. Substrate never changes: depots, the places they sit in before and after the merger, and roads (`geo`), days (`calendar`). Containers group it in time: effective periods (`calendar::Schedule`). Facts live inside the containers: fees per lane and dated rules (`rules::Rulebook`), capacity per province or region and period (`dispatch`).
+The data comes in three layers, each built on the ones before. Substrate never changes: depots, the places they sit in before and after the merger, and roads (`geo`), days (`calendar`). Containers group it in time: effective periods (`calendar::Schedule`). Facts live inside the containers: fees per lane and dated rules (`rules::Rulebook`), capacity per province or region and day, and what this run has used of it (`capacity`).
 
 Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`Shipment::new`: `Request → Shipment`; `pricing::price`: `Shipment → Priced`; `dispatch::fit`: `Priced → Fitted`; `dispatch::book`: `Fitted → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
 */
 #![forbid(unsafe_code)]
 
 pub mod calendar;
+pub mod capacity;
 pub mod dispatch;
 pub mod geo;
 pub mod leg;
@@ -17,7 +18,8 @@ pub use dispatch::{book, fit};
 pub use pricing::price;
 
 use calendar::OutOfCalendarError;
-use dispatch::{Booking, Capacity, Ledger, NoCapacityError, NotFitted};
+use capacity::NoCapacityError;
+use dispatch::{Booking, CheckCapacity, NotFitted, TakeCapacity};
 use geo::Geo;
 use pricing::{MoneyOverflowError, NotPriced, NotShippable, Request, Shipment, WeightOverflowError};
 use rules::Rulebook;
@@ -107,19 +109,18 @@ impl From<OutOfCalendarError> for NotBooked {
     }
 }
 
-/// The whole flow for one order, in one process; each step raises its own reasons, in spec order. Across machines, call the steps instead: `terms`, `Shipment::new`, `price` and `fit` anywhere, `book` where the ledger lives.
+/// The whole flow for one order, in one process; each step raises its own reasons, in spec order. Across machines, call the steps instead: `terms`, `Shipment::new`, `price` and `fit` anywhere (`fit` needs only `CheckCapacity`: the boards), `book` where what is used lives (`TakeCapacity`).
 pub fn process(
-    ledger: &mut Ledger,
     rulebook: &Rulebook,
     geo: &Geo,
-    capacity: &Capacity,
+    capacity: &mut (impl CheckCapacity + TakeCapacity),
     request: Request,
 ) -> Result<Booking, NotBooked> {
     let terms = rulebook.terms(request.day).map_err(NotBooked::Rejected)?; // NO_PRICE_BOARD
     let shipment = Shipment::new(&terms, geo, request)?; // UNKNOWN_PROVINCE … UNKNOWN_NEW_ADDRESS
     let priced = price(&terms, rulebook.fees(), shipment)?; // NO_ROUTE
     let fitted = fit(capacity, priced)?; // TOO_HEAVY
-    Ok(book(ledger, capacity, fitted)?)
+    Ok(book(capacity, fitted)?)
 }
 
 #[cfg(test)]
@@ -127,11 +128,12 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
     use std::num::{NonZeroU32, NonZeroU64};
 
+    use time::Date;
     use time::macros::date;
 
     use super::*;
-    use calendar::Schedule;
-    use dispatch::CapacityBoard;
+    use calendar::{OrderDate, Schedule};
+    use capacity::{Capacity, CapacityBoard};
     use geo::{Addressing, Depot, DepotId, DistrictId, End, Place, ProvinceId, RegionId, Ward};
     use pricing::Field;
     use rules::{
@@ -183,12 +185,12 @@ mod tests {
         let motorbike = HashMap::from([(binh_duong, Grams(60_000)), (ho_chi_minh, Grams(60_000))]);
         let board = CapacityBoard::new(motorbike, HashMap::from([(south, Grams(500_000))]));
         let boards = Schedule::new(board, BTreeMap::new()); // one board, so it covers every day
-        let capacity = Capacity::new(boards, rulebook.addressing(), &[bd, hcm]).unwrap();
+        let mut capacity = Capacity::new(boards, rulebook.addressing(), &[bd, hcm]).unwrap();
 
         // The order, as the edge builds it from JSON: every lookup made, nothing judged. This world has no mapping rows, so both ward lookups miss; before the merger no check reads them.
         let end = |depot| End { province: Some(depot), ward: Ward::OldFormat(None) };
         let request = Request {
-            day: date!(2025 - 06 - 30),
+            day: OrderDate(date!(2025 - 06 - 30)),
             from: end(bd),                                             // Bình Dương
             to: end(hcm),                                              // Hồ Chí Minh
             districts: Some((DistrictId::new(0), DistrictId::new(1))), // Thủ Dầu Một, Quận 1: different
@@ -196,10 +198,13 @@ mod tests {
             dims: [Field::Absent; 3],
         };
 
-        let booking = process(&mut Ledger::default(), &rulebook, &geo, &capacity, request).unwrap();
+        let booking = process(&rulebook, &geo, &mut capacity, request).unwrap();
         assert_eq!(booking.lane, leg::Lane::SameRegion); // two provinces, one region
         assert_eq!(booking.price, pricing::Price::new(Dong(35_000), Dong(1_050)).unwrap()); // 30,000 + one extra block; diesel 19,707: one step of 3%
         assert_eq!(Dong::from(booking.price.total()), Dong(36_000));
-        assert_eq!((booking.pickup, booking.promised), (date!(2025 - 06 - 30), date!(2025 - 07 - 02))); // SAME_REGION: 2 days
+        assert_eq!(
+            (Date::from(booking.pickup), Date::from(booking.promised)),
+            (date!(2025 - 06 - 30), date!(2025 - 07 - 02))
+        ); // SAME_REGION: 2 days
     }
 }

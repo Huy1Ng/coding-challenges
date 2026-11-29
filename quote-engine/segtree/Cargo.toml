@@ -1,0 +1,11 @@
+# A max segment tree over `u64`, growing at the end. No dependencies; knows nothing of orders or days.
+[package]
+name = "segtree"
+version.workspace = true
+edition.workspace = true
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

@@ -1,4 +1,4 @@
-//! Spec 2.4: from the merger one order may mix the two address formats, and the old and the new address of a place give the same quote. Each order runs from an empty ledger (the spec's "two runs from the same state"), so no order takes room from another.
+//! Spec 2.4: from the merger one order may mix the two address formats, and the old and the new address of a place give the same quote. Each order runs from capacity with nothing used (the spec's "two runs from the same state"), so no order takes room from another.
 // The helpers below are test code too; in a workspace clippy's `allow-unwrap-in-tests` covers only `#[test]` fns here.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Bound::{Excluded, Unbounded};
 
 use time::{Date, Duration};
 
@@ -25,6 +26,45 @@ impl Days {
     /// `day` plus this span.
     pub fn after(self, day: Date) -> Result<Date, OutOfCalendarError> {
         day.checked_add(Duration::days(i64::from(self.0))).ok_or(OutOfCalendarError)
+    }
+}
+
+/// The day an order was placed (`created_at`): it picks the terms, the price and the address edition, and TOO_HEAVY reads the room on it. Any date is one, so the field is public, like `Grams`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct OrderDate(pub Date);
+
+/// The day an order is picked up: the first day from its order date on with room (`TakeCapacity::take`, the only maker). Outside the core it reads as a `Date` (`From`), never the other way.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PickupDate(pub(crate) Date);
+
+/// The day a parcel is promised to arrive: its pickup, plus transit, plus any extra days for distance. Only `PickupDate::promise` makes one; it reads as a `Date` (`From`), never the other way.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PromisedDeliveryDate(Date);
+
+impl PickupDate {
+    pub fn promise(self, transit: Days, extra_days: Days) -> Result<PromisedDeliveryDate, OutOfCalendarError> {
+        Ok(PromisedDeliveryDate(extra_days.after(transit.after(self.0)?)?))
+    }
+}
+
+impl From<OrderDate> for Date {
+    fn from(order: OrderDate) -> Date {
+        let OrderDate(day) = order;
+        day
+    }
+}
+
+impl From<PickupDate> for Date {
+    fn from(pickup: PickupDate) -> Date {
+        let PickupDate(day) = pickup;
+        day
+    }
+}
+
+impl From<PromisedDeliveryDate> for Date {
+    fn from(promised: PromisedDeliveryDate) -> Date {
+        let PromisedDeliveryDate(day) = promised;
+        day
     }
 }
 
@@ -55,6 +95,11 @@ impl<T> Schedule<T> {
         std::iter::once(Date::MIN).chain(self.later.keys().copied())
     }
 
+    /// The first change after `day`; `None`: the value in force on `day` never changes again.
+    pub fn change_after(&self, day: Date) -> Option<Date> {
+        self.later.range((Excluded(day), Unbounded)).next().map(|(&change, _)| change)
+    }
+
     /// The day of the last change: from it on, the value in force never changes. `Date::MIN` when nothing changes.
     pub fn last_start(&self) -> Date {
         self.later.last_key_value().map_or(Date::MIN, |(&day, _)| day)
@@ -65,6 +110,14 @@ impl<T> Schedule<T> {
 mod tests {
     use super::*;
     use time::macros::date;
+
+    #[test]
+    fn the_next_change_is_strictly_after_the_day() {
+        let s = Schedule::new('a', BTreeMap::from([(date!(2025 - 07 - 01), 'b'), (date!(2025 - 09 - 01), 'c')]));
+        assert_eq!(s.change_after(date!(2025 - 06 - 30)), Some(date!(2025 - 07 - 01)));
+        assert_eq!(s.change_after(date!(2025 - 07 - 01)), Some(date!(2025 - 09 - 01))); // on a change day: the next one
+        assert_eq!(s.change_after(date!(2025 - 09 - 01)), None);
+    }
 
     #[test]
     fn a_schedule_gives_the_latest_value_in_force() {

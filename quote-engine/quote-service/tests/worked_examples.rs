@@ -1,4 +1,4 @@
-//! `cargo test -p quote-service --test worked_examples`: every block of `tests/spec/worked-examples.json`, each from an empty ledger, compared line by line.
+//! `cargo test -p quote-service --test worked_examples`: every block of `tests/spec/worked-examples.json`, each from capacity with nothing used, compared line by line.
 //!
 //! The examples and the data folder they are worked against are vendored in `tests/spec/`, copied from the challenge (`coding-challenge-4/examples`, `coding-challenge-4/data`), so the crate's tests read nothing outside it. Refresh both together if the spec changes.
 

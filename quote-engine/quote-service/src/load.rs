@@ -17,7 +17,7 @@ use crate::edge::name::normalise;
 use crate::edge::places::{Named, Places, Ward};
 use crate::edge::text::Ymd;
 use quote_core::calendar::Schedule;
-use quote_core::dispatch::{Capacity, CapacityBoard, NoCapacityError};
+use quote_core::capacity::{Capacity, CapacityBoard, NoCapacityError};
 use quote_core::geo::{Addressing, Depot, DepotId, Geo, Place, ProvinceId, RegionId, WardId};
 use quote_core::leg::Lane;
 use quote_core::rules::{
@@ -44,15 +44,15 @@ fn fail<T>(msg: impl Into<String>) -> Result<T> {
     Err(LoadError(msg.into()))
 }
 
-/// Everything in the data folder, compiled: one part per core concern, plus the edge's names. The core never sees this bundle, only its parts.
+/// Everything in the data folder that a run only reads, compiled: one part per core concern, plus the edge's names. The core never sees this bundle, only its parts.
 pub struct DataFolder {
     pub rulebook: Rulebook,
     pub geo: Geo,
-    pub capacity: Capacity,
     pub places: Places,
 }
 
-pub fn load(dir: &Path) -> Result<DataFolder> {
+/// The data folder, and the capacity it gives a run, with nothing used yet. Apart, since a run changes the capacity and only reads the rest.
+pub fn load(dir: &Path) -> Result<(DataFolder, Capacity)> {
     let names: Vec<String> = json(dir, "provinces.json")?;
     let mut provinces = HashMap::new();
     let mut rows = Vec::with_capacity(names.len());
@@ -106,7 +106,7 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
             places.room_name(&e)
         ))
     })?;
-    Ok(DataFolder { rulebook, capacity, geo, places })
+    Ok((DataFolder { rulebook, geo, places }, capacity))
 }
 
 fn read(dir: &Path, file: &str) -> Result<String> {

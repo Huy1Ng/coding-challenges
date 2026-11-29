@@ -32,8 +32,8 @@ pub fn write(out: &mut Vec<u8>, id: &str, outcome: Result<Booking, Rejection>, d
                 surcharge,
                 total,
                 OrNull(km),
-                Ymd(pickup),
-                Ymd(promised),
+                Ymd(pickup.into()),
+                Ymd(promised.into()),
             )
         }
         Err(r) => writeln!(

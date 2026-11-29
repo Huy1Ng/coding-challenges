@@ -3,6 +3,7 @@
 use super::name::Scratch;
 use super::places::Places;
 use super::raw::{NumberTooLargeError, RawAddress, RawOrder, field};
+use quote_core::calendar::OrderDate;
 use quote_core::geo::DistrictId;
 use quote_core::geo::{End, Ward};
 use quote_core::pricing::Request;
@@ -11,7 +12,7 @@ use quote_core::pricing::Request;
 pub fn request(places: &Places, names: &mut Scratch, raw: &RawOrder) -> Result<Request, NumberTooLargeError> {
     let [weight, l, w, h] = [&raw.weight_g, &raw.length_cm, &raw.width_cm, &raw.height_cm].map(|v| field(v.as_ref()));
     Ok(Request {
-        day: raw.created_at,
+        day: OrderDate(raw.created_at),
         from: end(places, names, &raw.from),
         to: end(places, names, &raw.to),
         districts: districts(names, raw.from.district(), raw.to.district()),

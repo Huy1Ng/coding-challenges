@@ -5,7 +5,7 @@ use std::num::TryFromIntError;
 
 use super::name::Scratch;
 use quote_core::Vehicle;
-use quote_core::dispatch::NoCapacityError;
+use quote_core::capacity::NoCapacityError;
 use quote_core::geo::{CurrentAddress, Depot, DepotId, ProvinceId, WardId};
 
 /// A name of provinces.json: row `i`. The file names the depots, and the provinces before and after the merger are among those names, so a name is either the depot of that name or the province of that name. Which one is the caller's to say.
