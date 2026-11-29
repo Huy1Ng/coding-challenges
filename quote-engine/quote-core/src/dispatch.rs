@@ -9,7 +9,7 @@ use super::capacity::NoCapacityError;
 use super::geo::Depot;
 use super::leg::Lane;
 use super::pricing::{ChargeableGrams, Distance, Price, Priced};
-use super::{Days, Grams, Rejection, Vehicle};
+use super::{Grams, Rejection, Vehicle};
 
 /** What `fit` asks of capacity: the room on the boards, never what is used, so a fit depends on no booking and can be worked out anywhere. Another construct (a copy of the boards on another machine) can answer it.
  */
@@ -44,37 +44,27 @@ pub enum NotFitted {
 In this order, so a fatal error is never hidden behind a rejection: the origin must have capacity on the board (else the run stops); a parcel heavier than its daily room on the order day or than the room it settles at, is TOO_HEAVY. The settled bound is what lets `book` end for any data. From the last period on, the room is constant forever, so a parcel that fits it finds an empty day. The spec promises room never gets smaller (2.1), so on real data the settled room is never the smaller one and the answer is the spec's; on data that breaks the promise it is still an answer, not a hang.
 */
 pub fn fit(capacity: &impl CheckCapacity, priced: Priced) -> Result<Fitted, NotFitted> {
-    let Priced { lane, distance, vehicle, origin, day, chargeable, price, transit, extra_days } = priced;
-    let ceiling = capacity.ceiling(vehicle, origin, day).map_err(NotFitted::NoCapacity)?;
-    if Grams::from(chargeable) > ceiling {
+    let ceiling = capacity.ceiling(priced.vehicle, priced.origin, priced.day).map_err(NotFitted::NoCapacity)?;
+    if Grams::from(priced.chargeable) > ceiling {
         return Err(NotFitted::Rejected(Rejection::TooHeavy));
     }
-    Ok(Fitted { lane, distance, vehicle, origin, day, chargeable, price, transit, extra_days })
+    Ok(Fitted(priced))
 }
 
 /** A priced order that fits its room on the order day: valid, priced, and ready to send on the earliest day with room. Only `fit` makes one, and it depends on no booking, so fits can be worked out in parallel and never go stale.
 
-Opaque: private fields, no methods. It goes into `book` and comes out as a `Booking`, so nothing can change the weight `book` takes capacity by. Not `Clone`: `book` consumes it, so one fitted order books at most once.
+Opaque: the `Priced` it was made from, private, and no methods. It goes into `book` and comes out as a `Booking`, so nothing can change the weight `book` takes capacity by. Not `Clone`: `book` consumes it, so one fitted order books at most once.
 */
 #[derive(Debug)]
-pub struct Fitted {
-    lane: Lane,
-    distance: Distance,
-    vehicle: Vehicle,
-    origin: Depot,
-    day: OrderDate,
-    chargeable: ChargeableGrams,
-    price: Price,
-    transit: Days,
-    extra_days: Days,
-}
+pub struct Fitted(Priced);
 
 /** Stage `Fitted → Booking`: takes room on the first day the origin's province (motorbike) or region (truck) has it, in arrival order. Across the merger the origin's province or region may change; capacity says which it is on each day. Rejects nothing. Finds room for sure: the parcel fits the room it settles at (`fit`), and from the last period on there are endless days with that room.
 
 Fails only with `OutOfCalendarError`, a machine error, not a rejection: the pickup or promised day lies past year 9999. The run stops on it, so a promise that fails after capacity is taken leaves nothing anyone reads.
 */
 pub fn book(capacity: &mut impl TakeCapacity, fitted: Fitted) -> Result<Booking, OutOfCalendarError> {
-    let Fitted { lane, distance, vehicle, origin, day, chargeable, price, transit, extra_days } = fitted;
+    let Fitted(priced) = fitted;
+    let Priced { lane, distance, vehicle, origin, day, chargeable, price, transit, extra_days } = priced;
     let pickup = capacity.take(vehicle, origin, chargeable.positive(), day)?;
     let promised = pickup.promise(transit, extra_days)?;
     Ok(Booking { lane, chargeable, price, distance, pickup, promised })
@@ -137,9 +127,9 @@ mod tests {
         Capacity::new(boards, &merger(), &[depot()]).unwrap()
     }
 
-    fn priced(kg: u64, day: Date) -> Priced {
+    fn priced(grams: u64, day: Date) -> Priced {
         let (lane, distance, vehicle, origin, chargeable, price) =
-            (Lane::Local, Distance::ByLane, Vehicle::Motorbike, depot(), charged(kg * 1000), free());
+            (Lane::Local, Distance::ByLane, Vehicle::Motorbike, depot(), charged(grams), free());
         Priced {
             lane,
             distance,
@@ -162,10 +152,7 @@ mod tests {
     }
 
     fn fitted(grams: u64, day: Date) -> Fitted {
-        let (lane, distance, vehicle, origin, price) =
-            (Lane::Local, Distance::ByLane, Vehicle::Motorbike, depot(), free());
-        let (chargeable, transit, extra_days) = (charged(grams), Days(1), Days(0));
-        Fitted { lane, distance, vehicle, origin, day: OrderDate(day), chargeable, price, transit, extra_days }
+        Fitted(priced(grams, day))
     }
 
     #[test]
@@ -194,14 +181,14 @@ mod tests {
         let day = date!(2025 - 06 - 26);
         let place = Place { province: province(), region: region() };
         let none = NoCapacityError { depot: depot(), place, vehicle: Vehicle::Motorbike, day };
-        assert_eq!(fit(&capacity, priced(1, day)).err(), Some(NotFitted::NoCapacity(none)));
+        assert_eq!(fit(&capacity, priced(1_000, day)).err(), Some(NotFitted::NoCapacity(none)));
     }
 
     #[test]
     fn a_parcel_heavier_than_the_room_it_settles_at_is_too_heavy() {
         let (capacity, day) = (shrinking(), date!(2025 - 06 - 26));
-        assert_eq!(fit(&capacity, priced(11, day)).err(), Some(NotFitted::Rejected(Rejection::TooHeavy))); // 60 kg that day, but it settles at 10
-        assert!(fit(&capacity, priced(10, day)).is_ok());
+        assert_eq!(fit(&capacity, priced(11_000, day)).err(), Some(NotFitted::Rejected(Rejection::TooHeavy))); // 60 kg that day, but it settles at 10
+        assert!(fit(&capacity, priced(10_000, day)).is_ok());
     }
 
     #[test]
