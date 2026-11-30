@@ -29,7 +29,7 @@ impl Days {
     }
 }
 
-/// The day an order was placed (`created_at`): it picks the terms, the price and the address edition, and TOO_HEAVY reads the room on it. Any date is one, so the field is public, like `Grams`.
+/// The day an order was placed (`created_at`): it picks the fuel board, the routing and the address edition, and TOO_HEAVY reads the room on it. Any date is one, so the field is public, like `Grams`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct OrderDate(pub Date);
 

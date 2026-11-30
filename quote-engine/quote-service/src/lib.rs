@@ -71,9 +71,9 @@ fn evaluate(
     names: &mut Scratch,
     raw: &RawOrder,
 ) -> io::Result<Result<Booking, Rejection>> {
-    let DataFolder { rulebook, geo, places } = data;
+    let DataFolder { fees, fuel, addressing, routing, geo, places } = data;
     let request = build::request(places, names, raw).map_err(|e| io::Error::other(format!("{}: {e}", raw.order_id)))?;
-    match quote_core::process(rulebook, geo, capacity, request) {
+    match quote_core::process(fees, fuel, addressing, routing, geo, capacity, request) {
         Ok(booking) => Ok(Ok(booking)),
         Err(NotBooked::Rejected(r)) => Ok(Err(r)), // NO_PRICE_BOARD … TOO_HEAVY
         Err(NotBooked::OutOfCalendar(e)) => Err(io::Error::other(e)),

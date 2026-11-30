@@ -1,6 +1,6 @@
 /*! The functional core: no IO and no names. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`book(&mut Capacity, ..)`); reaching outside the arguments is not.
 
-The data comes in three layers, each built on the ones before. Substrate never changes: depots, the places they sit in before and after the merger, and roads (`geo`), days (`calendar`). Containers group it in time: effective periods (`calendar::Schedule`). Facts live inside the containers: fees per lane and dated rules (`rules::Rulebook`), capacity per province or region and day, and what this run has used of it (`capacity`).
+The data comes in three layers, each built on the ones before. Substrate never changes: depots, the places they sit in before and after the merger, and roads (`geo`), days (`calendar`). Containers group it in time: effective periods (`calendar::Schedule`). Facts live inside the containers: fees per lane and dated rules (`rules`), capacity per province or region and day, and what this run has used of it (`capacity`).
 
 Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`Shipment::new`: `Request → Shipment`; `pricing::price`: `Shipment → Priced`; `dispatch::fit`: `Priced → Fitted`; `dispatch::book`: `Fitted → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
 */
@@ -17,12 +17,12 @@ pub mod rules;
 pub use dispatch::{book, fit};
 pub use pricing::price;
 
-use calendar::OutOfCalendarError;
+use calendar::{OutOfCalendarError, Schedule};
 use capacity::NoCapacityError;
 use dispatch::{Booking, CheckCapacity, NotFitted, TakeCapacity};
-use geo::Geo;
+use geo::{Addressing, Geo};
 use pricing::{MoneyOverflowError, NotPriced, NotShippable, Request, Shipment, WeightOverflowError};
-use rules::Rulebook;
+use rules::{Fees, Posted, Routing, fuel_board};
 
 /* The shared vocabulary. Each unit is its own type, so a signature that takes `Grams` rejects `Dong`. The field is public: any number is a valid amount, and a body that mixes units unpacks them on purpose (`let Grams(g) = ..`).
 Arithmetic stays on the unpacked numbers, and the types add no operators. Where input or data can push a value past its type, the step checks it and says what that means (a rejection or an error), or saturates where the bound is the spec's own answer (a floor of zero, a cap); elsewhere plain operators, which panic on overflow in every build (`overflow-checks`), so only a bug reaches one.
@@ -109,16 +109,20 @@ impl From<OutOfCalendarError> for NotBooked {
     }
 }
 
-/// The whole flow for one order, in one process; each step raises its own reasons, in spec order. Across machines, call the steps instead: `terms`, `Shipment::new`, `price` and `fit` anywhere (`fit` needs only `CheckCapacity`: the boards), `book` where what is used lives (`TakeCapacity`).
+/// The whole flow for one order, in one process; each step raises its own reasons, in spec order. Each step takes the value in force on `request.day`, looked up here, side by side. Across machines, call the steps instead: `fuel_board`, `Shipment::new`, `price` and `fit` anywhere (`fit` needs only `CheckCapacity`: the boards), `book` where what is used lives (`TakeCapacity`).
 pub fn process(
-    rulebook: &Rulebook,
+    fees: &Fees,
+    fuel: &Schedule<Posted>,
+    addressing: &Schedule<Addressing>,
+    routing: &Schedule<Routing>,
     geo: &Geo,
     capacity: &mut (impl CheckCapacity + TakeCapacity),
     request: Request,
 ) -> Result<Booking, NotBooked> {
-    let terms = rulebook.terms(request.day).map_err(NotBooked::Rejected)?; // NO_PRICE_BOARD
-    let shipment = Shipment::new(&terms, geo, request)?; // UNKNOWN_PROVINCE … UNKNOWN_NEW_ADDRESS
-    let priced = price(&terms, rulebook.fees(), shipment)?; // NO_ROUTE
+    let day = request.day;
+    let board = fuel_board(fuel, day).map_err(NotBooked::Rejected)?; // NO_PRICE_BOARD
+    let shipment = Shipment::new(*addressing.on(day.into()), geo, request)?; // UNKNOWN_PROVINCE … UNKNOWN_NEW_ADDRESS
+    let priced = price(fees, board, *routing.on(day.into()), shipment)?; // NO_ROUTE
     let fitted = fit(capacity, priced)?; // TOO_HEAVY
     Ok(book(capacity, fitted)?)
 }
@@ -132,14 +136,11 @@ mod tests {
     use time::macros::date;
 
     use super::*;
-    use calendar::{OrderDate, Schedule};
+    use calendar::OrderDate;
     use capacity::{Capacity, CapacityBoard};
-    use geo::{Addressing, Depot, DepotId, DistrictId, End, Place, ProvinceId, RegionId, Ward};
+    use geo::{Depot, DepotId, DistrictId, End, Place, ProvinceId, RegionId, Ward};
     use pricing::Field;
-    use rules::{
-        Blocks, DistanceRule, Fees, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Posted, Routing, Service,
-        SurchargeRule,
-    };
+    use rules::{Blocks, DistanceRule, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Service, SurchargeRule};
 
     /** The whole flow on order-0001 of the worked examples: 1,500 g from Bình Dương to Hồ Chí Minh on 2025-06-30. A tutorial: it builds every input from public constructors, the way `load` and the edge do.
 
@@ -181,11 +182,10 @@ mod tests {
             },
             surcharge: SurchargeRule { per_step: 3, cap: 15 },
         };
-        let rulebook = Rulebook::new(fees, fuel, addressing, routing);
         let motorbike = HashMap::from([(binh_duong, Grams(60_000)), (ho_chi_minh, Grams(60_000))]);
         let board = CapacityBoard::new(motorbike, HashMap::from([(south, Grams(500_000))]));
         let boards = Schedule::new(board, BTreeMap::new()); // one board, so it covers every day
-        let mut capacity = Capacity::new(boards, rulebook.addressing(), &[bd, hcm]).unwrap();
+        let mut capacity = Capacity::new(boards, &addressing, &[bd, hcm]).unwrap();
 
         // The order, as the edge builds it from JSON: every lookup made, nothing judged. This world has no mapping rows, so both ward lookups miss; before the merger no check reads them.
         let end = |depot| End { province: Some(depot), ward: Ward::OldFormat(None) };
@@ -198,7 +198,7 @@ mod tests {
             dims: [Field::Absent; 3],
         };
 
-        let booking = process(&rulebook, &geo, &mut capacity, request).unwrap();
+        let booking = process(&fees, &fuel, &addressing, &routing, &geo, &mut capacity, request).unwrap();
         assert_eq!(booking.lane, leg::Lane::SameRegion); // two provinces, one region
         assert_eq!(booking.price, pricing::Price::new(Dong(35_000), Dong(1_050)).unwrap()); // 30,000 + one extra block; diesel 19,707: one step of 3%
         assert_eq!(Dong::from(booking.price.total()), Dong(36_000));

@@ -74,7 +74,7 @@ pub struct Depot {
     pub current: Place,
 }
 
-/// A side of the merger (spec 2.4): which of a depot's two places applies on a day. `Rulebook` keeps it by day: the order day picks the checks (`Shipment::new`), each pickup day the room (`Capacity`).
+/// A side of the merger (spec 2.4): which of a depot's two places applies on a day. A `Schedule<Addressing>` keeps it by day: the order day picks the checks (`Shipment::new`), each pickup day the room (`Capacity`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Addressing {
     Legacy,

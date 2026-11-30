@@ -1,6 +1,6 @@
 /*! Spec 2.2: the input checks, lane, chargeable weight, base fee, surcharge and total, each its own step.
 
-The edge parses a line into a `Request` and judges nothing. `Shipment::new` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the side of the merger from `Terms`, a ward from `Ward`, the parcel from `Parcel::new`. Only the first failing check is printed, so the order is part of the answer.
+The edge parses a line into a `Request` and judges nothing. `Shipment::new` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the side of the merger from `Addressing`, a ward from `Ward`, the parcel from `Parcel::new`. Only the first failing check is printed, so the order is part of the answer.
 */
 
 use std::fmt;
@@ -9,7 +9,7 @@ use std::num::NonZeroU64;
 use super::calendar::OrderDate;
 use super::geo::{Address, Addressing, Depot, DistrictId, End, Geo, LegacyAddress, Ward};
 use super::leg::{Lane, Leg};
-use super::rules::{Blocks, Fees, FuelRule, Routing, Service, SurchargeRule, Terms};
+use super::rules::{Blocks, Fees, FuelBoard, FuelRule, Routing, Service, SurchargeRule};
 use super::{Days, Dong, Grams, Km, Rejection, Vehicle};
 
 // Every value is exact, or the step says why it is not. The few saturating steps are exact too: each bound is the spec's own answer (nothing over the first block, no step below the reference, the cap). A volume weight past `u64::MAX` grams is `WeightOverflowError`, and a price past `u64::MAX` dong is `MoneyOverflowError`: both fatal, and both raised where they arise.
@@ -127,8 +127,9 @@ pub struct Request {
     pub dims: [Field; 3], // length, width, height
 }
 
-/// What is sent and how far: the leg and the weight it is charged by. Only `Shipment::new` makes one, so a shipment passed every input check for its date. Not `Clone`: `price` consumes it.
+/// What is sent, when and how far: the order date, the leg and the weight it is charged by. Only `Shipment::new` makes one, so a shipment passed every input check for its date. Not `Clone`: `price` consumes it.
 pub struct Shipment {
+    day: OrderDate,
     leg: Leg,
     chargeable: ChargeableGrams,
 }
@@ -153,16 +154,16 @@ enum Ends {
 }
 
 impl Shipment {
-    /** In spec order: UNKNOWN_PROVINCE; MISSING_DISTRICT (legacy only); BAD_WEIGHT; BAD_DIMENSIONS; UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS (current only, `from` first). Each check looks at both ends before the next starts. NO_PRICE_BOARD comes before all of them, from `Rulebook::terms`.
+    /** In spec order: UNKNOWN_PROVINCE; MISSING_DISTRICT (legacy only); BAD_WEIGHT; BAD_DIMENSIONS; UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS (current only, `from` first). Each check looks at both ends before the next starts. NO_PRICE_BOARD comes before all of them, from `rules::fuel_board`.
 
-    `terms` are those of `request.day`: they say which side of the merger it is on, so a missing district matters before the merger and an unknown ward from it on.
+    `addressing` is the side of the merger on `request.day`, so a missing district matters before the merger and an unknown ward from it on.
     */
-    pub fn new(terms: &Terms, geo: &Geo, request: Request) -> Result<Self, NotShippable> {
-        let Request { day: _, from, to, districts, weight, dims } = request;
+    pub fn new(addressing: Addressing, geo: &Geo, request: Request) -> Result<Self, NotShippable> {
+        let Request { day, from, to, districts, weight, dims } = request;
         let (Some(from_depot), Some(to_depot)) = (from.province, to.province) else {
             return Err(Rejection::UnknownProvince.into());
         };
-        let ends = match terms.addressing() {
+        let ends = match addressing {
             Addressing::Legacy => {
                 let Some((from_district, to_district)) = districts else {
                     return Err(Rejection::MissingDistrict.into());
@@ -179,7 +180,7 @@ impl Shipment {
             Ends::Legacy(from, to) => Leg::new(geo, from, to),
             Ends::Current(from, to) => Leg::new(geo, from.address()?, to.address()?),
         };
-        Ok(Shipment { leg, chargeable })
+        Ok(Shipment { day, leg, chargeable })
     }
 }
 
@@ -200,8 +201,8 @@ struct Route {
 }
 
 /// Before the distance rule starts, by lane: the lane's vehicle, no extra days. From then, by road distance between the two depots (NO_ROUTE if none).
-fn route(terms: &Terms, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection> {
-    match terms.routing() {
+fn route(routing: Routing, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection> {
+    match routing {
         Routing::ByLane => Ok(Route { distance: Distance::ByLane, vehicle: by_lane, extra_days: Days(0) }),
         Routing::ByRoad(rule) => {
             let km = leg.km().ok_or(Rejection::NoRoute)?;
@@ -308,19 +309,19 @@ pub enum NotPriced {
     MoneyOverflow(MoneyOverflowError),
 }
 
-/// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. Rejects with NO_ROUTE; a price past `u64::MAX` stops the run.
-pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, NotPriced> {
-    let Shipment { leg, chargeable } = s;
+/// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. `fuel` and `routing` are those in force on the shipment's date. Rejects with NO_ROUTE; a price past `u64::MAX` stops the run.
+pub fn price(fees: &Fees, fuel: FuelBoard, routing: Routing, s: Shipment) -> Result<Priced, NotPriced> {
+    let Shipment { day, leg, chargeable } = s;
     let lane = leg.lane();
     let service = fees.lanes.get(lane);
-    let Route { distance, vehicle, extra_days } = route(terms, &leg, service.vehicle).map_err(NotPriced::Rejected)?;
-    let price = cost(terms, fees, service, vehicle, chargeable).map_err(NotPriced::MoneyOverflow)?;
+    let Route { distance, vehicle, extra_days } = route(routing, &leg, service.vehicle).map_err(NotPriced::Rejected)?;
+    let price = cost(fees, fuel, service, vehicle, chargeable).map_err(NotPriced::MoneyOverflow)?;
     Ok(Priced {
         lane,
         distance,
         vehicle,
         origin: leg.origin(),
-        day: terms.day(),
+        day,
         chargeable,
         price,
         transit: service.transit_days,
@@ -330,28 +331,25 @@ pub fn price(terms: &Terms, fees: &Fees, s: Shipment) -> Result<Priced, NotPrice
 
 /// Base fee, then surcharge on it (spec 2.2 steps 3 and 4).
 fn cost(
-    terms: &Terms,
     fees: &Fees,
+    board: FuelBoard,
     service: &Service,
     vehicle: Vehicle,
     g: ChargeableGrams,
 ) -> Result<Price, MoneyOverflowError> {
     let base = base_fee(service, &fees.blocks, g)?;
-    let fuel = fees.fuel.get(vehicle);
-    let surcharge = surcharge(base, terms.fuel().price(fuel.fuel), fuel, &fees.surcharge)?;
+    let rule = fees.fuel.get(vehicle);
+    let surcharge = surcharge(base, board.price(rule.fuel), rule, &fees.surcharge)?;
     Price::new(base, surcharge)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use time::macros::date;
 
     use super::*;
-    use crate::calendar::Schedule;
     use crate::geo::{DepotId, DistrictId, Place, ProvinceId, RegionId};
-    use crate::rules::{Fuel, FuelBoard, FuelRules, Lanes, Posted, Rulebook};
+    use crate::rules::{Fuel, FuelRules, Lanes};
 
     fn n(x: u64) -> NonZeroU64 {
         NonZeroU64::new(x).unwrap()
@@ -418,20 +416,17 @@ mod tests {
         let fuel = FuelRules { motorbike: petrol(), truck: petrol() };
         let surcharge = SurchargeRule { per_step: 0, cap: 0 };
         let fees = Fees { blocks: Blocks::new(Grams(1000), n(500)), lanes, fuel, surcharge };
-        let board = Posted::Board(FuelBoard { petrol: Dong(0), diesel: Dong(0) });
-        let rulebook = Rulebook::new(
-            fees,
-            Schedule::new(board, BTreeMap::new()),
-            Schedule::new(Addressing::Legacy, BTreeMap::new()),
-            Schedule::new(Routing::ByLane, BTreeMap::new()),
-        );
+        let board = FuelBoard { petrol: Dong(0), diesel: Dong(0) };
         let place = Place { province: ProvinceId::new(0).unwrap(), region: RegionId::new(0).unwrap() };
         let depot = Depot { id: DepotId::new(0).unwrap(), legacy: place, current: place };
         let here = Address { depot, locality: DistrictId::new(0) };
-        let terms = rulebook.terms(OrderDate(date!(2025 - 06 - 30))).unwrap();
+        let day = OrderDate(date!(2025 - 06 - 30));
         let geo = Geo::new(1, &[]).unwrap();
-        let shipment = Shipment { leg: Leg::new(&geo, here, here), chargeable: ChargeableGrams(n(1)) }; // LOCAL
-        assert_eq!(price(&terms, rulebook.fees(), shipment).err(), Some(NotPriced::MoneyOverflow(MoneyOverflowError))); // rounding up passes `u64::MAX`, however light the parcel
+        let shipment = Shipment { day, leg: Leg::new(&geo, here, here), chargeable: ChargeableGrams(n(1)) }; // LOCAL
+        assert_eq!(
+            price(&fees, board, Routing::ByLane, shipment).err(),
+            Some(NotPriced::MoneyOverflow(MoneyOverflowError))
+        ); // rounding up passes `u64::MAX`, however light the parcel
     }
 
     #[test]

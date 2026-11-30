@@ -21,8 +21,7 @@ use quote_core::capacity::{Capacity, CapacityBoard, NoCapacityError};
 use quote_core::geo::{Addressing, Depot, DepotId, Geo, Place, ProvinceId, RegionId, WardId};
 use quote_core::leg::Lane;
 use quote_core::rules::{
-    Blocks, DistanceRule, Fees, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Posted, Routing, Rulebook, Service,
-    SurchargeRule,
+    Blocks, DistanceRule, Fees, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Posted, Routing, Service, SurchargeRule,
 };
 use quote_core::{Days, Dong, Grams, Km, Vehicle};
 use time::Date;
@@ -46,7 +45,10 @@ fn fail<T>(msg: impl Into<String>) -> Result<T> {
 
 /// Everything in the data folder that a run only reads, compiled: one part per core concern, plus the edge's names. The core never sees this bundle, only its parts.
 pub struct DataFolder {
-    pub rulebook: Rulebook,
+    pub fees: Fees,
+    pub fuel: Schedule<Posted>,
+    pub addressing: Schedule<Addressing>,
+    pub routing: Schedule<Routing>,
     pub geo: Geo,
     pub places: Places,
 }
@@ -94,9 +96,8 @@ pub fn load(dir: &Path) -> Result<(DataFolder, Capacity)> {
         .collect::<Result<_>>()?;
     let addressing = Schedule::new(Addressing::Legacy, BTreeMap::from([(merger, Addressing::Current)]));
     let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(roads.from, Routing::ByRoad(roads.rule))]));
-    let rulebook = Rulebook::new(fees, fuel, addressing, routing);
     let geo = Geo::new(names.len(), &roads.edges).map_err(|e| LoadError(format!("roads.json: {e}")))?;
-    let capacity = Capacity::new(capacity, rulebook.addressing(), &depots);
+    let capacity = Capacity::new(capacity, &addressing, &depots);
     let places = Places { provinces, depots, old_wards, new_wards, province_names: names, region_names };
     let capacity = capacity.map_err(|e @ NoCapacityError { depot, day, .. }| {
         LoadError(format!(
@@ -106,7 +107,7 @@ pub fn load(dir: &Path) -> Result<(DataFolder, Capacity)> {
             places.room_name(&e)
         ))
     })?;
-    Ok((DataFolder { rulebook, geo, places }, capacity))
+    Ok((DataFolder { fees, fuel, addressing, routing, geo, places }, capacity))
 }
 
 fn read(dir: &Path, file: &str) -> Result<String> {
@@ -362,7 +363,7 @@ struct RoadFile {
     km: u32,
 }
 
-/// roads.json splits in two: the date and the distance rule go to `Rulebook`, the roads between depots to `Geo`.
+/// roads.json splits in two: the date and the distance rule go to the routing `Schedule`, the roads between depots to `Geo`.
 struct Roads {
     from: Date,
     rule: DistanceRule,
