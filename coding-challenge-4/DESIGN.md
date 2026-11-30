@@ -93,6 +93,8 @@ Crate layout: a Cargo workspace of four crates, dependencies in one direction, `
 quote-engine/              (repo root: ../quote-engine)
   Cargo.toml       workspace: members, shared dependencies, lints, release profile
   run.sh           builds and runs the `quote-engine` binary
+  scripts/         test_stress.sh (times the engine on stress inputs), build_pgo.sh (a profile-guided build)
+  tests/           the `quote-stress` generator of stress inputs; not a default member, so `run.sh` skips it
   quote-core/      the domain. Ids, units and days only; no names, no IO
     src/lib.rs     the entry point: re-exports the stages, chains them in process, NotBooked;
                    shared vocabulary: Grams, Dong, Km, Days (units), Percent, Vehicle, Rejection (all nine)

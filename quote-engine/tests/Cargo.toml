@@ -1,0 +1,17 @@
+# Stress inputs for the engine: seeded JSONL order files, one shape per weak spot. See `scripts/test_stress.sh` for the timing harness. Not a default member: `cargo build` and `run.sh` skip it; build it with `-p tests`.
+[package]
+name = "tests"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+# The command keeps its name: `quote-stress <case> <count>`.
+[[bin]]
+name = "quote-stress"
+path = "src/main.rs"
+
+[dependencies]
+time.workspace = true
+
+[lints]
+workspace = true

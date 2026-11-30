@@ -101,7 +101,7 @@ impl CheckCapacity for Capacity {
 }
 
 impl TakeCapacity for Capacity {
-    /// Span by span, from one change of the boards or the merger to the next (`Boards::change_after`): each searches its province's or region's capacity left over its days. The last span never ends; its capacity left grows until the search succeeds, which it does, since from the last span on every day has the room the parcel fits (`fit`).
+    /// Span by span, from one change of the boards or the merger to the next (`Boards::change_after`): each searches its province's or region's capacity left over its days. The last span runs to the end of the calendar; its capacity left grows, doubling but never past that end, until the search succeeds, which it does unless every day to year 9999 is full, since from the last span on every day has the room the parcel fits (`fit`). Then `OutOfCalendarError`.
     fn take(
         &mut self,
         vehicle: Vehicle,
@@ -127,7 +127,11 @@ impl TakeCapacity for Capacity {
                     if let Some(i) = capacity_left.by_day.first_at_least(capacity_left.index(first), g) {
                         return capacity_left.take(i, g);
                     }
-                    let more = (2 * capacity_left.by_day.len()).max(capacity_left.index(first) + 1);
+                    let calendar = capacity_left.index(Date::MAX) + 1; // its days up to the end of the calendar
+                    if capacity_left.by_day.len() == calendar {
+                        return Err(OutOfCalendarError); // every day to the end of the calendar searched: no room on any
+                    }
+                    let more = (2 * capacity_left.by_day.len()).max(capacity_left.index(first) + 1).min(calendar);
                     capacity_left.fill(boards, of, more)?;
                 },
             }
@@ -348,6 +352,29 @@ mod tests {
             }
             day = day.next_day().unwrap();
         }
+    }
+
+    /// Whole-room motorbike parcels from Hồ Chí Minh, each ordered on `from`, one per day: the pickup of each, in arrival order.
+    fn whole_days(from: Date, orders: usize) -> Vec<Result<Date, OutOfCalendarError>> {
+        let (mut capacity, [_, hcm]) = merging();
+        let room = NonZeroU64::new(25_000).unwrap(); // Hồ Chí Minh's room from the merger on
+        (0..orders).map(|_| capacity.take(Vehicle::Motorbike, hcm, room, OrderDate(from)).map(Date::from)).collect()
+    }
+
+    /// The last 12 days of the calendar each take a parcel, though the tree, doubling, would pass the calendar's end after the 8th.
+    #[test]
+    fn the_last_days_of_the_calendar_take_bookings() {
+        let from = date!(9999 - 12 - 20);
+        let days: Vec<Date> = (0..12).map(|i| from + time::Duration::days(i)).collect();
+        assert_eq!(whole_days(from, 12), days.into_iter().map(Ok).collect::<Vec<_>>());
+    }
+
+    /// With every day to the end of the calendar full, the next parcel has no pickup: `OutOfCalendarError`.
+    #[test]
+    fn a_parcel_with_no_room_before_the_calendar_ends_is_out_of_calendar() {
+        let pickups = whole_days(date!(9999 - 12 - 20), 13);
+        assert_eq!(pickups[11], Ok(date!(9999 - 12 - 31)));
+        assert_eq!(pickups[12], Err(OutOfCalendarError));
     }
 
     proptest::proptest! {
