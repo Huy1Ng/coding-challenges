@@ -1,6 +1,6 @@
 /*! Substrate, space: depots, the provinces and regions they sit in, their addresses, and the roads between them. All fixed at load.
 
-Every depot sits in two places: its `legacy` one before the merger and its `current` one from it on (spec 2.4). Code that knows which applies reads that one; nothing here knows the merger date. The order date picks the addresses and the lane (`Shipment::legacy` or `Shipment::current`), the pickup day the room (`dispatch`). So an order dated before the merger that slips past it is priced by its legacy places and picked up by its current ones (spec 2.4 rule 6).
+Every depot sits in two places: its `legacy` one before the merger and its `current` one from it on (spec 2.4). Code that knows which applies reads that one; nothing here knows the merger date. The order date picks the checks and the lane (`Shipment::new`, `Leg::legacy` or `Leg::current`), the pickup day the room (`dispatch`). So an order dated before the merger that slips past it is priced by its legacy places and picked up by its current ones (spec 2.4 rule 6).
 */
 
 use std::cmp::Reverse;
@@ -8,7 +8,7 @@ use std::collections::BinaryHeap;
 use std::fmt::{self, Debug};
 use std::num::TryFromIntError;
 
-use super::{Km, Rejection};
+use super::Km;
 
 // ---- Depots: the invariant place across the merger, and where each sits
 
@@ -94,38 +94,6 @@ impl Addressing {
     }
 }
 
-// ---- Addresses: legacy ones before the merger, current ones from it on. One order uses one kind for both ends; its date picks it.
-
-/** An address: the depot it is in, and what LOCAL compares there. The depot is where road distance starts and ends, and the origin whose province or region gives the room.
-
-Before the merger the locality is a district (`LegacyAddress`), from it on a ward (`CurrentAddress`): the ward of the mapping, with the depot its old address came from (spec 2.5), so both input formats resolve to the same address and a mixed order prices like an unmixed one. Two types, so one order cannot mix them.
-*/
-#[derive(Clone, Copy, Debug)]
-pub struct Address<L> {
-    pub depot: Depot,
-    pub locality: L,
-}
-
-pub type LegacyAddress = Address<DistrictId>;
-pub type CurrentAddress = Address<WardId>;
-
-/// What an address's locality is: a district before the merger, a ward from it on. It picks the depot's place a lane compares.
-pub trait Locality: Copy + Eq {
-    fn place(d: Depot) -> Place;
-}
-
-impl Locality for DistrictId {
-    fn place(d: Depot) -> Place {
-        d.legacy
-    }
-}
-
-impl Locality for WardId {
-    fn place(d: Depot) -> Place {
-        d.current
-    }
-}
-
 /// A district, meaningful only inside one order: the edge numbers the two districts of `from` and `to` so that equal names get equal ids. Districts are not in the data (only presence is checked before the merger), so there is no global table to intern them in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DistrictId(u8);
@@ -147,32 +115,16 @@ impl WardId {
     }
 }
 
-// ---- Addresses as the edge looked them up: every lookup made, a miss kept as `None`. Which miss is a rejection is `Shipment::new`'s.
+// ---- Addresses as the edge looked them up: every lookup made, each outcome its own variant. Which one is a rejection, and on which side of the merger, is `Shipment::new`'s.
 
-/// One end of a request.
+/// One end of a request (spec 2.4, 2.5): with a district, in the old format, its province is its depot; without, in the new format, its depot is the one its mapping row came from.
 #[derive(Clone, Copy, Debug)]
-pub struct End {
-    /// The depot of the province name; `None` when provinces.json has no such name.
-    pub province: Option<Depot>,
-    /// The mapping row of the ward, in the format the address came in.
-    pub ward: Ward,
-}
-
-/// An address's ward in mapping.csv. With a district the address is in the old format and names a mapping row; without, in the new format and names a new address. The address found, or `None`.
-#[derive(Clone, Copy, Debug)]
-pub enum Ward {
-    OldFormat(Option<CurrentAddress>),
-    NewFormat(Option<CurrentAddress>),
-}
-
-impl Ward {
-    /// UNKNOWN_WARD for an old-format address that is no mapping row, UNKNOWN_NEW_ADDRESS for a new-format one that is no new address.
-    pub(crate) fn address(self) -> Result<CurrentAddress, Rejection> {
-        match self {
-            Ward::OldFormat(a) => a.ok_or(Rejection::UnknownWard),
-            Ward::NewFormat(a) => a.ok_or(Rejection::UnknownNewAddress),
-        }
-    }
+pub enum Address {
+    UnknownProvince,
+    OldFormat { depot: Depot, district: DistrictId, ward: WardId },
+    UnknownWard { depot: Depot, district: DistrictId },
+    NewFormat { depot: Depot, ward: WardId },
+    UnknownNewAddress,
 }
 
 // ---- Roads

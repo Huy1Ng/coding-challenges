@@ -1,13 +1,13 @@
 /*! Spec 2.2: the input checks, lane, chargeable weight, base fee, surcharge and total, each its own step.
 
-The edge parses a line into a `Request` and judges nothing. `Shipment::new` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the side of the merger from `Addressing`, a ward from `Ward`, the parcel from `Parcel::new`. Only the first failing check is printed, so the order is part of the answer.
+The edge parses a line into a `Request` and judges nothing. `Shipment::new` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the side of the merger from `Addressing`, a province or ward from `Address`, the parcel from `Parcel::new`. Only the first failing check is printed, so the order is part of the answer.
 */
 
 use std::fmt;
 use std::num::NonZeroU64;
 
 use super::calendar::OrderDate;
-use super::geo::{Address, Addressing, Depot, DistrictId, End, Geo, LegacyAddress, Ward};
+use super::geo::{Address, Addressing, Depot, DistrictId, Geo, WardId};
 use super::leg::{Lane, Leg};
 use super::rules::{Blocks, Fees, FuelBoard, FuelRule, Routing, Service, SurchargeRule};
 use super::{Days, Dong, Grams, Km, Rejection, Vehicle};
@@ -122,10 +122,8 @@ impl Dims {
 #[derive(Clone, Copy, Debug)]
 pub struct Request {
     pub day: OrderDate,
-    pub from: End,
-    pub to: End,
-    /// Both ends' districts, numbered against each other (equal names, equal ids); `None` when either end has none. An id means nothing without the other end's, so there is none for one end alone.
-    pub districts: Option<(DistrictId, DistrictId)>,
+    pub from: Address,
+    pub to: Address,
     pub weight: Field,
     pub dims: [Field; 3], // length, width, height
 }
@@ -150,10 +148,10 @@ impl From<Rejection> for NotShippable {
     }
 }
 
-/// The two ends, once the side of the merger is known. Legacy addresses are complete here; current ones are looked up last.
-enum Ends {
-    Legacy(LegacyAddress, LegacyAddress),
-    Current(Ward, Ward),
+/// The two ends, once the side of the merger is known: the legacy leg is complete here; current ends are checked last.
+enum Pending {
+    Legacy(Leg),
+    Current(Address, Address),
 }
 
 impl Shipment {
@@ -162,28 +160,49 @@ impl Shipment {
     `addressing` is the side of the merger on `request.day`, so a missing district matters before the merger and an unknown ward from it on.
     */
     pub fn new(addressing: Addressing, geo: &Geo, request: Request) -> Result<Self, NotShippable> {
-        let Request { day, from, to, districts, weight, dims } = request;
-        let (Some(from_depot), Some(to_depot)) = (from.province, to.province) else {
-            return Err(Rejection::UnknownProvince.into());
-        };
-        let ends = match addressing {
-            Addressing::Legacy => {
-                let Some((from_district, to_district)) = districts else {
-                    return Err(Rejection::MissingDistrict.into());
-                };
-                Ends::Legacy(
-                    Address { depot: from_depot, locality: from_district },
-                    Address { depot: to_depot, locality: to_district },
-                )
-            }
-            Addressing::Current => Ends::Current(from.ward, to.ward),
+        let Request { day, from, to, weight, dims } = request;
+        known(from)?;
+        known(to)?;
+        let pending = match addressing {
+            Addressing::Legacy => Pending::Legacy(Leg::legacy(geo, legacy(from)?, legacy(to)?)),
+            Addressing::Current => Pending::Current(from, to),
         };
         let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(NotShippable::WeightOverflow)?;
-        let leg = match ends {
-            Ends::Legacy(from, to) => Leg::new(geo, from, to),
-            Ends::Current(from, to) => Leg::new(geo, from.address()?, to.address()?),
+        let leg = match pending {
+            Pending::Legacy(leg) => leg,
+            Pending::Current(from, to) => Leg::current(geo, current(from)?, current(to)?),
         };
         Ok(Shipment { day, leg, chargeable })
+    }
+}
+
+/// UNKNOWN_PROVINCE when provinces.json has no such name.
+fn known(address: Address) -> Result<(), Rejection> {
+    match address {
+        Address::UnknownProvince => Err(Rejection::UnknownProvince),
+        Address::OldFormat { .. }
+        | Address::UnknownWard { .. }
+        | Address::NewFormat { .. }
+        | Address::UnknownNewAddress => Ok(()),
+    }
+}
+
+/// Before the merger: the depot and district. MISSING_DISTRICT for a new-format address.
+fn legacy(address: Address) -> Result<(Depot, DistrictId), Rejection> {
+    match address {
+        Address::OldFormat { depot, district, .. } | Address::UnknownWard { depot, district } => Ok((depot, district)),
+        Address::NewFormat { .. } | Address::UnknownNewAddress => Err(Rejection::MissingDistrict),
+        Address::UnknownProvince => Err(Rejection::UnknownProvince),
+    }
+}
+
+/// From the merger on: the depot and the ward of the mapping. UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS when the mapping has none.
+fn current(address: Address) -> Result<(Depot, WardId), Rejection> {
+    match address {
+        Address::OldFormat { depot, ward, .. } | Address::NewFormat { depot, ward } => Ok((depot, ward)),
+        Address::UnknownWard { .. } => Err(Rejection::UnknownWard),
+        Address::UnknownNewAddress => Err(Rejection::UnknownNewAddress),
+        Address::UnknownProvince => Err(Rejection::UnknownProvince),
     }
 }
 
@@ -421,10 +440,10 @@ mod tests {
         let board = FuelBoard { petrol: Dong(0), diesel: Dong(0) };
         let place = Place { province: ProvinceId::new(0).unwrap(), region: RegionId::new(0).unwrap() };
         let depot = Depot { id: DepotId::new(0).unwrap(), legacy: place, current: place };
-        let here = Address { depot, locality: DistrictId::new(0) };
+        let here = (depot, DistrictId::new(0));
         let day = OrderDate(date!(2025 - 06 - 30));
         let geo = Geo::new(1, &[]).unwrap();
-        let shipment = Shipment { day, leg: Leg::new(&geo, here, here), chargeable: ChargeableGrams(n(1)) }; // LOCAL
+        let shipment = Shipment { day, leg: Leg::legacy(&geo, here, here), chargeable: ChargeableGrams(n(1)) }; // LOCAL
         assert_eq!(
             price(&fees, board, Routing::ByLane, shipment).err(),
             Some(NotPriced::MoneyOverflow(MoneyOverflowError))

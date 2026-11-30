@@ -6,7 +6,7 @@ use std::num::TryFromIntError;
 use super::name::Scratch;
 use quote_core::Vehicle;
 use quote_core::capacity::NoCapacityError;
-use quote_core::geo::{CurrentAddress, Depot, DepotId, ProvinceId, WardId};
+use quote_core::geo::{Depot, DepotId, ProvinceId, WardId};
 
 /// A name of provinces.json: row `i`. The file names the depots, and the provinces before and after the merger are among those names, so a name is either the depot of that name or the province of that name. Which one is the caller's to say.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,7 +28,7 @@ impl Named {
     }
 }
 
-/// A ward of mapping.csv and the depot its row came from. Becomes a `CurrentAddress` once the depot table is built.
+/// A ward of mapping.csv and the depot its row came from.
 #[derive(Clone, Copy, Debug)]
 pub struct Ward {
     pub depot: DepotId,
@@ -58,10 +58,6 @@ impl Places {
         &self.province_names[id.index()]
     }
 
-    fn address(&self, w: &Ward) -> CurrentAddress {
-        CurrentAddress { depot: self.depot(w.depot), locality: w.id }
-    }
-
     /// The province (motorbike) or region (truck) with no capacity: the one the error's place names.
     pub fn room_name(&self, e: &NoCapacityError) -> &str {
         match e.vehicle {
@@ -74,19 +70,13 @@ impl Places {
         self.provinces.get(names.one(name)).copied()
     }
 
-    /// An old-format address that is a row of the mapping.
-    pub fn old_address(
-        &self,
-        depot: DepotId,
-        district: &str,
-        ward: &str,
-        names: &mut Scratch,
-    ) -> Option<CurrentAddress> {
-        self.old_wards.get(&depot)?.get(names.one(district))?.get(names.one(ward)).map(|a| self.address(a))
+    /// The ward of an old-format address that is a row of the mapping.
+    pub fn old_ward(&self, depot: DepotId, district: &str, ward: &str, names: &mut Scratch) -> Option<WardId> {
+        self.old_wards.get(&depot)?.get(names.one(district))?.get(names.one(ward)).map(|w| w.id)
     }
 
-    /// A new-format address that is a new address of the mapping.
-    pub fn new_address(&self, province: ProvinceId, ward: &str, names: &mut Scratch) -> Option<CurrentAddress> {
-        self.new_wards.get(&province)?.get(names.one(ward)).map(|a| self.address(a))
+    /// A new-format address that is a new address of the mapping: its ward and the depot its row came from.
+    pub fn new_address(&self, province: ProvinceId, ward: &str, names: &mut Scratch) -> Option<Ward> {
+        self.new_wards.get(&province)?.get(names.one(ward)).copied()
     }
 }

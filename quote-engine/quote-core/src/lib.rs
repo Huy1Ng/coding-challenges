@@ -138,7 +138,7 @@ mod tests {
     use super::*;
     use calendar::OrderDate;
     use capacity::{Capacity, CapacityBoard};
-    use geo::{Depot, DepotId, DistrictId, End, Place, ProvinceId, RegionId, Ward};
+    use geo::{Address, Depot, DepotId, DistrictId, Place, ProvinceId, RegionId};
     use pricing::Field;
     use rules::{Blocks, DistanceRule, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Service, SurchargeRule};
 
@@ -187,13 +187,11 @@ mod tests {
         let boards = Schedule::new(board, BTreeMap::new()); // one board, so it covers every day
         let mut capacity = Capacity::new(boards, &addressing, &[bd, hcm]).unwrap();
 
-        // The order, as the edge builds it from JSON: every lookup made, nothing judged. This world has no mapping rows, so both ward lookups miss; before the merger no check reads them.
-        let end = |depot| End { province: Some(depot), ward: Ward::OldFormat(None) };
+        // The order, as the edge builds it from JSON: every lookup made, nothing judged. This world has no mapping rows, so both wards are unknown; before the merger no check reads them.
         let request = Request {
             day: OrderDate(date!(2025 - 06 - 30)),
-            from: end(bd),                                             // Bình Dương
-            to: end(hcm),                                              // Hồ Chí Minh
-            districts: Some((DistrictId::new(0), DistrictId::new(1))), // Thủ Dầu Một, Quận 1: different
+            from: Address::UnknownWard { depot: bd, district: DistrictId::new(0) }, // Bình Dương, Thủ Dầu Một
+            to: Address::UnknownWard { depot: hcm, district: DistrictId::new(1) }, // Hồ Chí Minh, Quận 1: another district
             weight: Field::Positive(NonZeroU64::new(1500).unwrap()),
             dims: [Field::Absent; 3],
         };
