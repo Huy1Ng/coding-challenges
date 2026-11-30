@@ -1,0 +1,8 @@
+# Pure helpers both layers share: the core builds its indexes with them, the edge prepares input with them. No dependencies; knows nothing of orders.
+[package]
+name = "quote-utils"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

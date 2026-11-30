@@ -1,6 +1,6 @@
 /*! Merger Day quote engine: everything around `quote-core`. See DESIGN.md.
 
-- `edge`: input JSON and names → requests of ids; the output line.
+- `edge`: input JSON → requests of normalised names; the output line.
 - `load`: the shell that reads the data folder once.
 - `Engine` (this file) and `store`: the application layer (spec 2.8, "Running as a Service"), between the edge and the core. It owns the run's state, the capacity and the store, and keeps their invariant:
 
@@ -16,7 +16,7 @@ use std::io;
 use std::path::Path;
 
 use crate::edge::text::Ymd;
-use crate::edge::{build, name::Scratch, output, raw::RawOrder};
+use crate::edge::{build, output, raw::RawOrder};
 use crate::load::{DataFolder, LoadError};
 use quote_core::capacity::Capacity;
 use quote_core::dispatch::Booking;
@@ -27,14 +27,13 @@ pub struct Engine {
     data: DataFolder,
     capacity: Capacity,
     store: Store,
-    names: Scratch,
 }
 
 impl Engine {
     /// Loads the data folder once. `store` must be empty: a run starts from nothing.
     pub fn load(dir: &Path, store: Store) -> Result<Self, LoadError> {
         let (data, capacity) = load::load(dir)?;
-        Ok(Engine { data, capacity, store, names: Scratch::default() })
+        Ok(Engine { data, capacity, store })
     }
 
     /** One input line in, one output line appended to `out`.
@@ -48,7 +47,7 @@ impl Engine {
         if let Some(first) = self.store.result(&raw.order_id).map_err(io::Error::other)? {
             return output::replay(out, &first);
         }
-        let outcome = evaluate(&self.data, &mut self.capacity, &mut self.names, &raw)?;
+        let outcome = evaluate(&self.data, &mut self.capacity, &raw)?;
         let start = out.len();
         output::write(out, &raw.order_id, outcome, false)?;
         let written = out
@@ -64,15 +63,10 @@ impl Engine {
     }
 }
 
-/// The edge parses and looks up, then the core checks, prices and books. A rejection is an output line. A number past `u64`, a volume weight past `u64` grams, running out of calendar, an order whose province or region has no capacity in capacity.json, or a price past `u64::MAX` dong is an `io::Error`, which stops the run: no output line would be right.
-fn evaluate(
-    data: &DataFolder,
-    capacity: &mut Capacity,
-    names: &mut Scratch,
-    raw: &RawOrder,
-) -> io::Result<Result<Booking, Rejection>> {
-    let DataFolder { fees, fuel, addressing, routing, geo, places } = data;
-    let request = build::request(places, names, raw).map_err(|e| io::Error::other(format!("{}: {e}", raw.order_id)))?;
+/// The edge parses and normalises, then the core looks up, checks, prices and books. A rejection is an output line. A number past `u64`, a volume weight past `u64` grams, running out of calendar, an order whose province or region has no capacity in capacity.json, or a price past `u64::MAX` dong is an `io::Error`, which stops the run: no output line would be right.
+fn evaluate(data: &DataFolder, capacity: &mut Capacity, raw: &RawOrder) -> io::Result<Result<Booking, Rejection>> {
+    let DataFolder { fees, fuel, addressing, routing, geo } = data;
+    let request = build::request(raw).map_err(|e| io::Error::other(format!("{}: {e}", raw.order_id)))?;
     match quote_core::process(fees, fuel, addressing, routing, geo, capacity, request) {
         Ok(booking) => Ok(Ok(booking)),
         Err(NotBooked::Rejected(r)) => Ok(Err(r)), // NO_PRICE_BOARD … TOO_HEAVY
@@ -82,7 +76,7 @@ fn evaluate(
         Err(NotBooked::NoCapacity(e)) => Err(io::Error::other(format!(
             "{}: {} has no capacity in capacity.json on {} (spec 2.1: orders only use provinces and regions that are in the file)",
             raw.order_id,
-            places.room_name(&e),
+            load::room_name(geo, &e),
             Ymd(e.day)
         ))),
     }

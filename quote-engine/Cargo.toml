@@ -1,8 +1,8 @@
-# Three crates, one direction of dependency: cli → service → core, and `segtree`, a data structure the core's ledger uses. See DESIGN.md §3. `tests` stands apart: it writes stress inputs for `scripts/test_stress.sh`.
+# Three crates, one direction of dependency: cli → service → core; `segtree`, a data structure the core's ledger uses; `quote-utils`, pure helpers both the core and the service use. See DESIGN.md §3. `tests` stands apart: it writes stress inputs for `scripts/test_stress.sh`.
 [workspace]
-members = ["quote-core", "quote-service", "quote-cli", "segtree", "tests"]
+members = ["quote-core", "quote-service", "quote-cli", "quote-utils", "segtree", "tests"]
 # What `cargo build` and `cargo test` take without `-p` or `--workspace`: the product, not the stress generator.
-default-members = ["quote-core", "quote-service", "quote-cli", "segtree"]
+default-members = ["quote-core", "quote-service", "quote-cli", "quote-utils", "segtree"]
 resolver = "3"
 
 [workspace.package]
@@ -12,6 +12,7 @@ edition = "2024"
 [workspace.dependencies]
 quote-core = { path = "quote-core" }
 quote-service = { path = "quote-service" }
+quote-utils = { path = "quote-utils" }
 segtree = { path = "segtree" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

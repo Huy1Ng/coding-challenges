@@ -33,14 +33,14 @@ The spec asks for correct quotes, the listed tests, under 60 s for 1M orders, an
 | Deterministic speed | shown and explained, not tested: bounded work per order (O(log D) booking, O(1) distance), timed on the 1M file |
 | Deterministic memory | shown and explained, not tested: preallocated budget, no allocation per order in steady state, peak RSS on the 1M file |
 | Types without the usual trade-off | readable, fast and not verbose at the same time; see section 2.1 |
-| Zero-copy input | borrowed JSON fields and iterator normalisation (section 12) |
+| Zero-copy input | borrowed JSON fields; names are copied once, into the owned names a `Request` holds (section 12) |
 | Auditability | the `orders` table, write-only per run: replaying it in `rowid` order rebuilds and checks capacity use (section 11) |
 
 ## 2. Principles
 
 1. **Parse, don't validate.** Every check is a constructor that returns a more precise type or a `Reason`. Nothing downstream checks again.
 2. **Make invalid states unrepresentable.** Enums instead of flag and `Option` combinations. Private fields with smart constructors.
-3. **Functional core, edge at the boundary.** "Functional" means no IO, not no `mut`: a core function depends only on its arguments, so it needs no external component to complete. The core works only on resolved domain values: ids, grams, days. Names, JSON and numbers from input are handled at the edge.
+3. **Functional core, edge at the boundary.** "Functional" means no IO, not no `mut`: a core function depends only on its arguments, so it needs no external component to complete. The core works on domain values (ids, grams, days) and owns the data's tables, kept as the files spell them; it looks names up itself, by `NormalizedName`, borrowing, never copying. JSON and numbers from input are handled at the edge, which also normalises input names. The rule for "same name" (spec 2.2) is shared, in `quote-utils`.
 4. **Everything dated comes from data.** Fuel boards, capacity boards, the merger date and the distance rule's start all come from files.
 5. **Integers only.** Grams, dong and km are whole numbers, each in its own unit type (section 18). Rounding happens only in the three places the spec names.
 6. **One owner of state.** Dedupe (the store) and what capacity is left are the only mutable state, and both are owned by the service `Engine`.
@@ -56,7 +56,7 @@ Section 8 maps each principle to the types that uphold it, and lists the gaps.
 
 A common belief is that strong typing costs verbosity, and that fast code costs readability. This design claims that in Rust, with a careful domain model, neither trade-off is large:
 
-- **No runtime cost.** Newtypes (`DepotId`, `ProvinceId`, `Grams`, `ChargeableGrams`, `RoundedTotal`), enums (`Lane`, `Address`, `Parcel`, `Distance`) and generics compile away. Types often make the code faster: dense integer ids instead of strings, small `Copy` values, and no repeated validation downstream.
+- **No runtime cost.** Newtypes (`Province`, `Region`, `Ward`, `Grams`, `ChargeableGrams`, `RoundedTotal`), enums (`Lane`, `Address`, `Parcel`, `Distance`) and generics compile away. Types often make the code faster: dense integer ids instead of strings, small `Copy` values, and no repeated validation downstream.
 - **Readable.** Types are spec words (`Lane`, `Address`, `Leg`, `Parcel`, `Shipment`, `Booking`), and `price` reads like spec section 2.2, one line per step.
 - **Not verbose.** Verbosity is the real cost of this style: newtype constructors and accessors, trait bounds, wrapper structs. Principle 8 keeps it in check. For example, the input checks have no typestate struct per check; they are one function, `Shipment::new`, whose order is covered by tests.
 
@@ -72,7 +72,7 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
            └─ new id: evaluate
                 ┌────────── EDGE (quote-service/edge) ───────────┐   ┌────────────── CORE (quote-core) ───────────────┐
                 │ RawOrder<'a>   serde, borrowed                  │   │ process(fees, fuel, addressing, routing,        │
-                │ build::request every name looked up, every      │──▶│         geo, capacity, request)                 │
+                │ build::request every name normalised, every     │──▶│         geo, capacity, request)                 │
                 │                number parsed; judges nothing    │   │   fuel_board     NO_PRICE_BOARD                 │
                 │                NumberTooLargeError: the run stops│   │   Shipment::new  UNKNOWN_PROVINCE … UNKNOWN_NEW_ADDRESS │
                 └─────────────────────────────────────────────────┘   │   price          NO_ROUTE                       │
@@ -85,9 +85,9 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
          any other NotBooked: io::Error, the run stops
 ```
 
-All nine rejections come from the core, in spec order. The edge parses the line and looks every name up, but judges nothing: a miss is kept as a value (`Address::UnknownWard`, `Field::Invalid`), and which miss is a rejection, and in which order, is the core's (`Shipment::new`). The edge only spells the reasons (`edge/reason.rs`). `book` is the only stateful step, and it rejects nothing.
+All nine rejections come from the core, in spec order. The edge parses the line and turns every name into a `NormalizedName`, but looks nothing up and judges nothing: an invalid number is kept as a value (`Field::Invalid`), and each name is looked up by the core when its check comes (`Shipment::new`, through `Geo`). The edge only spells the reasons (`edge/reason.rs`). `book` is the only stateful step, and it rejects nothing.
 
-Crate layout: a Cargo workspace of four crates, dependencies in one direction, `quote-cli` → `quote-service` → `quote-core` → `segtree`. The core is its own crate so that "no IO" is enforced by its `Cargo.toml` (its only dependencies are `time`, which is pure, and `segtree`) and `pub` means public: the service sees only the steps (`fuel_board`, `Shipment::new`, `price`, `fit`, `book`, `process`) and the types and constructors it needs. Lints, the release profile and dependency versions live once in the workspace `Cargo.toml`; `clippy.toml` and `rustfmt.toml` at the workspace root apply to all four.
+Crate layout: a Cargo workspace of five crates, dependencies in one direction, `quote-cli` → `quote-service` → `quote-core` → `segtree`, and `quote-utils` (pure helpers: the name rule) under both the service and the core. The core is its own crate so that "no IO" is enforced by its `Cargo.toml` (its only dependencies are `time`, which is pure, `segtree` and `quote-utils`) and `pub` means public: the service sees only the steps (`fuel_board`, `Shipment::new`, `price`, `fit`, `book`, `process`) and the types and constructors it needs. Lints, the release profile and dependency versions live once in the workspace `Cargo.toml`; `clippy.toml` and `rustfmt.toml` at the workspace root apply to all of them.
 
 ```
 quote-engine/              (repo root: ../quote-engine)
@@ -95,14 +95,20 @@ quote-engine/              (repo root: ../quote-engine)
   run.sh           builds and runs the `quote-engine` binary
   scripts/         test_stress.sh (times the engine on stress inputs), build_pgo.sh (a profile-guided build)
   tests/           the `quote-stress` generator of stress inputs; not a default member, so `run.sh` skips it
-  quote-core/      the domain. Ids, units and days only; no names, no IO
+  quote-core/      the domain. Ids, units, days and the data's tables, as the files spell them; no IO
     src/lib.rs     the entry point: re-exports the stages, chains them in process, NotBooked;
                    shared vocabulary: Grams, Dong, Km, Days (units), Percent, Vehicle, Rejection (all nine)
-    calendar.rs    substrate, time: Days::after, next, OutOfCalendarError, OrderDate, PickupDate, PromisedDeliveryDate,
+    calendar.rs    substrate, time: Days::after, next, OutOfCalendarError, OrderDate,
                    Schedule<T> (the effective periods of a dated fact)
-    geo.rs         substrate, space: DepotId, ProvinceId, RegionId, WardId, DistrictId; Place { province, region };
-                   Depot { id, legacy, current }; Addressing { Legacy, Current } (a side of the merger);
-                   Address (one end of a request, as the edge looked it up); Geo (road km), shortest_km (Dijkstra)
+    geo.rs         substrate, space, what a run reads: the values Province (with its Region), Region, Ward, Depot { legacy,
+                   current }, each Copy with a private NonZero id; Addressing { Legacy, Current } (a side of the merger);
+                   Address (one end of a request, its names normalised); UnknownProvince, UnknownWard,
+                   UnknownNewAddress, UnknownRegion; Geo { provinces, regions, depots, wards, roads }: one part per kind of thing,
+                   each answering by name (query) or by a value it gave out
+      table.rs     TableBuilder (insert, finish only; OnTwice: Refuse or KeepFirst) → Table (get by key, Index by id);
+                   the Id trait; private to geo
+      build.rs     what the load does, once: ProvinceRow, MappingRow, Road (what Geo::build takes, as spelled),
+                   GeoError, Geo::build (mints ids, applies the mapping), road_km + shortest_km (Dijkstra)
     leg.rs         one order's two ends reduced: Lane, Leg (lane, origin, road km); Leg::legacy, Leg::current
     rules.rs       facts (spec 2.2, 2.5): Fees { Blocks, Lanes (a Service per lane), FuelRules, SurchargeRule },
                    Fuel, Posted, FuelBoard, fuel_board (NO_PRICE_BOARD), DistanceRule, Routing
@@ -110,19 +116,21 @@ quote-engine/              (repo root: ../quote-engine)
                    Distance, Route + route (private), base_fee, surcharge, Price + RoundedTotal, Priced; stage price()
     capacity.rs    spec 2.1, 2.3: CapacityBoard (room per province and per region, as capacity.json), CapacityOf,
                    Capacity { boards, left }: the boards and the merger merged into periods, and what this run has used
-    dispatch.rs    spec 2.3: CheckCapacity, TakeCapacity, Fitted, Booking; stages fit() (TOO_HEAVY) and book()
+    dispatch.rs    spec 2.3: CheckCapacity, TakeCapacity, Fitted, Booking, PickupDate (new: crate-visible, for take),
+                   PromisedDeliveryDate (made by PickupDate::promise);
+                   stages fit() (TOO_HEAVY) and book()
   segtree/         MaxTree: "the first index from i with a value at least x" in O(log n)
+  quote-utils/     pure helpers both layers use; no dependencies
+    src/name.rs    spec 2.2, "same name": NormalizedName (owned; From<&str>, the only maker, normalises)
   quote-service/   everything around the core (rusqlite, serde, serde_json)
-    src/lib.rs     Engine { data, capacity, store, names }: dedupe → evaluate → write → record (spec 2.8)
+    src/lib.rs     Engine { data, capacity, store }: dedupe → evaluate → write → record (spec 2.8)
     store.rs       SQLite: orders (order_id UNIQUE, ask, result as JSON text; rowid = arrival order)
     load.rs        the shell that reads the data folder once: DataFolder, Capacity
     edge/
       raw.rs       RawOrder<'a> (serde), number parsing (Field)
-      name.rs      the one normalise function, Scratch (reused buffers)
       text.rs      the date wire format: parse and print YYYY-MM-DD
-      places.rs    name → id tables, the two mapping indexes (old side by depot, new side by current province)
       reason.rs    the spelling of each Rejection
-      build.rs     RawOrder → Request: both Addresses, the parcel fields
+      build.rs     RawOrder → Request: both Addresses (names as Keys), the parcel fields
       output.rs    the output line: write, replay (duplicate: true)
     tests/         worked examples, duplicates, check order, mixed formats
       spec/        vendored from the challenge: data/ and worked-examples.json
@@ -140,17 +148,22 @@ The data comes in three layers, each built on the ones before:
 | containers: group the substrate in time | | effective periods: `Schedule<T>`, a value from its day until the next |
 | facts: live inside the containers | a service per lane (fees, vehicle, transit), room per province (motorbike) or region (truck) | fuel boards, the side of the merger, the routing rule, capacity boards, each for a period |
 
-The data folder compiles into parts, each owned by the core module that uses it. There is no bundle in the core: each step takes the concrete values it reads. The shell keeps them together in `load::DataFolder`, with the edge's `Places`, and builds the run's `Capacity` beside it.
+The data folder compiles into parts, each owned by the core module that uses it. There is no bundle in the core: each step takes the concrete values it reads. The shell keeps them together in `load::DataFolder` and builds the run's `Capacity` beside it.
 
 ```rust
-pub struct Geo { km: Vec<Vec<Option<Km>>> }      // geo.rs: roads.json, Dijkstra once per depot; nothing here changes with the date
-pub struct Place { pub province: ProvinceId, pub region: RegionId }   // never a province without a region
-pub struct Depot {                                // geo.rs: an old province, a road node, the invariant place across the merger
-    pub id: DepotId,
-    pub legacy: Place,                            //   before the merger: every depot is its own province (63)
-    pub current: Place,                           //   from it on: the 34 provinces of mapping.csv
+pub struct Geo {                                  // geo.rs: built once by Geo::build from provinces.json, regions.json, mapping.csv, roads.json
+    pub provinces: Provinces,                     //   Table<NormalizedName, ProvinceId, Named<Province>>: query(name), name(province)
+    pub regions: Regions,                         //   Table<String, RegionId, Named<Region>>: by its spelling, no normalising
+    pub depots: Depots,                           //   Vec<Depot> in the provinces' order: get(province), all()
+    pub wards: Wards,                             //   new wards by (province, name), with their depot: query; old wards: convert
+    pub roads: Roads,                             //   km(from, to): Dijkstra once per depot
+}                                                 //   no dates: the merger's is Schedule<Addressing>'s
+pub struct Province { id: ProvinceId, region: Region }   // Copy, 4 bytes; region(): never a province without one
+pub struct Depot {                                // geo.rs: Copy; an old province, a road node, the invariant place across the merger
+    pub legacy: Province,                         //   before the merger: its own row, so also its identity (63)
+    pub current: Province,                        //   from it on: the 34 provinces of mapping.csv
 }
-pub enum Addressing { Legacy, Current }           // geo.rs: a side of the merger; place(depot) → its Place on that side
+pub enum Addressing { Legacy, Current }           // geo.rs: a side of the merger; province(depot) → where it sits on that side
 pub struct Schedule<T> { first: T, later: BTreeMap<Date, T> }   // calendar.rs: a value from the beginning of time, then one per change;
                                                   //   new(first, later) cannot fail; on(day) → &T, starts, change_after, last_start
 pub struct Fees { pub blocks: Blocks, pub lanes: Lanes, pub fuel: FuelRules, pub surcharge: SurchargeRule }   // fees.json, not dated
@@ -165,8 +178,8 @@ pub struct FuelRule { pub fuel: Fuel, pub reference: Dong }            // what i
 pub enum Posted { NotYet, Board(FuelBoard) }      // rules.rs: NotYet before the first board: NO_PRICE_BOARD
 pub enum Routing { ByLane, ByRoad(DistanceRule) } // rules.rs: by lane until roads.json effective_from
 pub struct CapacityBoard {                        // capacity.rs: one capacity board, as capacity.json has it
-    motorbike: HashMap<ProvinceId, Grams>,        //   one not on it is not in the file that day
-    truck: HashMap<RegionId, Grams>,
+    motorbike: HashMap<Province, Grams>,        //   one not on it is not in the file that day
+    truck: HashMap<Region, Grams>,
 }
 pub struct Capacity {                             // capacity.rs: built at load with nothing used
     boards: Boards,                               //   Schedule<Period { addressing, board }>: one period per day either changes
@@ -179,7 +192,6 @@ pub struct DataFolder {                           // load.rs: what a run only re
     pub addressing: Schedule<Addressing>,         //   mapping.csv effective_from: Legacy first, Current from it
     pub routing: Schedule<Routing>,               //   roads.json effective_from: ByLane first, ByRoad(rule) from it
     pub geo: Geo,
-    pub places: Places,                           //   the edge's names
 }
 ```
 
@@ -194,18 +206,26 @@ pub struct DataFolder {                           // load.rs: what a run only re
 `process` does the three lookups side by side, on `request.day`, so the values a step gets are all in force on one day.
 
 Two data files split by use:
-- `mapping.csv`: the date becomes `Schedule<Addressing>`; each depot's new province becomes its `current` place; ward names go to the `Places`. A second `effective_from` stops the load: a second redraw needs a third place on `Depot`, which is code.
-- `roads.json`: the date and the distance rule become `Schedule<Routing>` (by lane first, by road from the date), the roads `Geo`.
+- `mapping.csv`: the date becomes `Schedule<Addressing>`; the rows, as the file spells them, go to `Geo::build`, which moves each depot to its new province (its `current` place) and numbers the new wards. A second `effective_from` stops the load: a second redraw needs a third place on `Depot`, which is code.
+- `roads.json`: the date and the distance rule become `Schedule<Routing>` (by lane first, by road from the date), the roads, as the file spells them, `Geo::build`.
 
 The routing rule, the fuel boards, the capacity boards and the side of the merger are all a `Schedule`, so the merger date and the distance rule's start (spec 3.2's "merger and roads dates") are looked up the same way, as spec 3.2 asks. Every schedule is a value in force from the beginning of time (`first`) and its dated changes (`later`, a `BTreeMap<Date, T>`): legacy addressing and by-lane routing have no date in the data, fuel starts as `Posted::NotYet` (NO_PRICE_BOARD), and the first capacity board also covers the days before it. So a schedule is never empty, sorted, and holds one change per day, all by its type: `new` cannot fail and `on(day)` returns `&T`. Two boards on one day are a data error, caught by the loader as it inserts (`boards` in `load.rs`). The rejected alternatives each kept a check in the core: a sorted `NonEmpty` (a `Result` for a same-day clash), a sorted `Vec` (a `None` for empty), an insertion-ordered map (`indexmap`: not sorted by date, so a sort and a hand-written search).
 
 **A side of the merger is read against two days.** The order date picks the side, and with it the input checks, the places the lane compares, and so the price. Each pickup day picks the `Capacity` period, and with it the place, and so the province or region, the origin takes room from. So an order dated before the merger that slips past it is priced by its legacy places and picked up by its current ones (spec 2.4 rule 6). Both come from the one `Schedule<Addressing>`: `load.rs` builds it once, hands it to `DataFolder` and to `Capacity::new`, which copies each side into the periods from the day it starts. That the two agree is the loader's to keep: values the edge builds once and hands to the core are trusted as given; types guard only what the core derives.
 
-**The merger is two places per depot [decided].** All a drawing of the map says about a depot is the province and region it sits in, so a depot holds both (`legacy`, `current`), and `Addressing::place` reads one. Nothing in the core knows the merger date. An earlier cut named each drawing in code (`Edition { Legacy, Wards2025 }`, each owning a `Vec<Place>`, a `Scheme` trait per address form): a redraw broke every `match` on `Edition`, but the core carried a concept for one fact per depot, and the two address forms needed a trait and a generic `Leg::new<L>`.
+**The merger is two places per depot [decided].** All a drawing of the map says about a depot is the province and region it sits in, so a depot holds both (`legacy`, `current`, each a `Province`, which carries its region), and `Addressing::province` reads one. Nothing in the core knows the merger date. An earlier cut named each drawing in code (`Edition { Legacy, Wards2025 }`, each owning a `Vec<Place>`, a `Scheme` trait per address form): a redraw broke every `match` on `Edition`, but the core carried a concept for one fact per depot, and the two address forms needed a trait and a generic `Leg::new<L>`.
 
-**No hub type [decided].** The spec defines a motorbike hub as a province and a truck hub as a region (2.1), and capacity.json keys its two columns that way. `CapacityOf { Province(ProvinceId), Region(RegionId) }` names whose room an order takes: its origin's province (motorbike) or region (truck) in the period in force. The value is the same on both sides of the merger when the province is, so its capacity left runs straight across it.
+**No hub type [decided].** The spec defines a motorbike hub as a province and a truck hub as a region (2.1), and capacity.json keys its two columns that way. `CapacityOf { Province(Province), Region(Region) }` names whose room an order takes: its origin's province (motorbike) or region (truck) in the period in force. The value is the same on both sides of the merger when the province is, so its capacity left runs straight across it.
 
-The edge keeps its own tables (`Places`: name → id, mapping indexes). The core never needs names.
+**The core owns the geography, names included [decided].** provinces.json, regions.json, the mapping's rows and the roads are facts, so `Geo::build` makes them one value that lives for the run: one table per kind of thing (province, region, depot, new ward), each answering by key and by id, plus the mapping's conversions, and the names that lead to them. The edge only reads files and normalises input names (`edge/name.rs`); the core looks a name up when its check comes, borrowing the table and the input's `NormalizedName`, never copying. `geo.rs` holds what a run reads (ids, places, `Geo` and its lookups); `geo/build.rs` what the load does once (the rows, `GeoError`, `Geo::build`, Dijkstra), so the rows read as construction input at every use (`geo::build::ProvinceRow`).
+
+**Data as spelled, normalised names only index it [decided].** `Geo::build` takes rows as the files spell them and keeps provinces, regions and new wards that way; normalised names (spec 2.2) are only the keys of its indexes. A lookup takes a `NormalizedName`, which only `From<&str>` makes, by normalising (`NormalizedName::from("Q.1")`), so a raw name cannot reach an index and input is always compared against the normalised form of a row, then resolves to the row itself. The indexes are keyed by `NormalizedName` too. It is a newtype with a private field: a trait the lookups took instead (`impl NormalizedName for String`) would let every raw `String` pass.
+
+**Every value owns what it holds [decided].** `NormalizedName` owns its `String`, so `Address` and `Request` have no lifetime and borrow nothing from the edge. An earlier cut normalised input into six buffers the `Engine` owned (`Scratch`) and had `Request<'a>` borrow them: no allocation per order, but a core value then lived on edge memory. Measured on the 1M-order load file, owning costs six small allocations per order, within the run-to-run noise (2.94–3.24 s against 2.86–3.27 s; peak memory 6.3 MiB either way). Regions are keyed by their spelling: no input names one, and data to data is an exact match. An earlier cut had the loader normalise the data and hand over both forms (`Name { spelled, key }`).
+
+**Ids are minted only by the table they index [decided].** Each of `Geo`'s tables is built by a `TableBuilder` and read as a `Table` (`geo/table.rs`). The builder only takes rows (`insert`, then `finish`): `insert` mints the id of the row it adds, under a key, and refuses a key twice (provinces) or keeps the first row (wards, regions: several old wards become one new ward); the finished table only answers, by key (`get`, the lookups that can miss) or by id (`Index`, cannot miss). Builders build, consumers consume: `Geo::build` runs in stages, each reading only tables an earlier stage finished (provinces and regions; the mapping; the depots; the roads), and nothing changes a finished table. So an id cannot exist without its row, a lookup by id cannot miss, and reading a table by another table's id does not compile. Rows carry their own id, so a lookup by name hands back a value, not an id to resolve: `wards.query` gives the end's `(Depot, Ward)` in one call. Composite keys take the input's names by value: `current()`, the last check, moves them into the key. The `Id` trait and `Table` are private to `geo`: nothing else, not even core tests, can mint an id; tests get ids from a small `Geo` they build. A table knows its name, so an insert past the id's width is `GeoError::TooMany("provinces")` by `?`. Ids never leave `geo`: they are private fields of the values `Geo` hands out (`Province`, `Region`, `Ward`; a `Depot` is identified by its legacy province). Callers hold values and pass them back: `geo.depots.get(province)`, `geo.roads.km(from, to)`, `geo.provinces.name(province)`; `Geo` reads the id inside. The values stay small and `Copy`, compare and hash cheaply for LOCAL and capacity, and mean the same in any copy of the data; a `&Province` instead would put a lifetime on every core value and make `Engine` (which owns both `Geo` and `Capacity`) self-referential. Ids are 1-based `NonZero`, so an `Option` of a value costs nothing. `Geo` is five parts, one per kind of thing (`provinces`, `regions`, `depots`, `wards`, `roads`), so a call says what it asks: `geo.provinces.query(name)`, `geo.wards.convert(depot, district, ward)`. An earlier cut handed out `ProvinceId`, `DepotId`, `RegionId` and `WardId` and a `Place { province, region }`: a caller looked a province up by name, converted its id to a `DepotId`, and came back for the `Depot`. `index_vec` and `typed-index-collections` were set aside: both make the id mintable from outside (a public `From<usize>` or constructor) and the `usize` → id conversion infallible, so a `u16` id would truncate or panic where `TooMany` names the overflow. Only lookups by name can miss, and those misses are the input's: UNKNOWN_PROVINCE, UNKNOWN_WARD, UNKNOWN_NEW_ADDRESS. One row of provinces.json is both a province and a depot (`geo.depots.get(province)`), so an old-format address's province is its depot. Districts are not things here: before the merger only their presence is checked and LOCAL compares two names, listed or not, so the old (district, ward) pairs are only the mapping's keys.
+
+An earlier cut kept the tables in the edge (`Places`) and had the core see only ids: every lookup ran up front, even ones no check reads (the ward of a pre-merger order), `Request` had to carry every miss as a type, a provinces.json row travelled as `Named { depot, province }`, a new ward as `Ward { depot, id }` and again as `NewAddress { depot, ward }`, and `Capacity::new` checked a depot list the loader passed beside the one `Geo` held.
 
 ### Data promises: built in, or checked where no answer would be right **[decided]**
 
@@ -238,30 +258,30 @@ impl<T> Schedule<T> { pub fn on(&self, day: Date) -> &T; }   // the latest chang
 
 An earlier cut bundled them: `Rulebook { fees, fuel, addressing, routing }` and `Terms { day, fuel, addressing, routing }`, the rules in force on one day. Each step read one or two of its four fields, and `Terms.day` was a second copy of `Request.day`, which a caller running the steps one by one could make disagree.
 
-### 5.2 An address, as the edge looked it up
+### 5.2 An address: names in, looked up when their check comes
 
 ```rust
-pub enum Address {
-    UnknownProvince,
-    OldFormat { depot: Depot, district: DistrictId, ward: WardId },
-    UnknownWard { depot: Depot, district: DistrictId },
-    NewFormat { depot: Depot, ward: WardId },
-    UnknownNewAddress,
+pub struct Address { pub province: NormalizedName, pub district: Option<NormalizedName>, pub ward: Option<NormalizedName> }   // normalised by the edge, owned
+pub struct Request<'a> { pub day: OrderDate, pub from: Address<'a>, pub to: Address<'a>, pub weight: Field, pub dims: [Field; 3] }
+
+impl Geo {   // shown flat; each lives on its part
+    // geo.provinces / geo.wards / geo.depots
+    pub fn query(&self, name: &NormalizedName) -> Result<Province, UnknownProvince>;                                       // Provinces
+    pub fn convert(&self, depot: Depot, district: NormalizedName, ward: Option<NormalizedName>) -> Result<Ward, UnknownWard>;   // Wards
+    pub fn query(&self, province: Province, ward: Option<NormalizedName>) -> Result<(Depot, Ward), UnknownNewAddress>;     // Wards
+    pub fn get(&self, province: Province) -> Depot;                                                                     // Depots
 }
-pub struct Request { pub day: OrderDate, pub from: Address, pub to: Address, pub weight: Field, pub dims: [Field; 3] }
 ```
 
-The edge decides, per end, three dependent facts: is the province in provinces.json, does the address have a district (the input format, spec 2.4 rule 1), and is the ward in mapping.csv. Each outcome is a variant, so no combination that cannot happen compiles (a found ward with an unknown province, a district on a new-format address), and no field is an `Option` that some sides of the merger may miss and others may not. A miss variant names a fact, not a rejection: what it means depends on the order date.
+An address is the input's three names, normalised, and nothing else: each lookup takes only the names at its own level (a province name; a depot, district and ward; a province and ward). The district's presence is the input format (spec 2.4 rule 1), and absent and empty are both `None`. Nothing is looked up yet. Each lookup returns its own named miss, and each miss is a fact, not a rejection: what it means depends on the order date, so `Shipment::new` decides.
 
-| `Address` | before the merger (`Legacy`) | from the merger on (`Current`) |
+| lookup | before the merger (`Legacy`) | from the merger on (`Current`) |
 | --- | --- | --- |
-| `UnknownProvince` | UNKNOWN_PROVINCE | UNKNOWN_PROVINCE |
-| `OldFormat { depot, district, ward }` | `(depot, district)` | `(depot, ward)` |
-| `UnknownWard { depot, district }` | `(depot, district)`: valid, nothing is converted | UNKNOWN_WARD |
-| `NewFormat { depot, ward }` | MISSING_DISTRICT | `(depot, ward)` |
-| `UnknownNewAddress` | MISSING_DISTRICT | UNKNOWN_NEW_ADDRESS |
+| `province`: `UnknownProvince` | UNKNOWN_PROVINCE | UNKNOWN_PROVINCE |
+| with a district | `(depot, district)`: the ward is not read | `wards.convert`: `(depot, ward)`, or UNKNOWN_WARD |
+| without a district | MISSING_DISTRICT | `wards.query`: the depot and the ward, or UNKNOWN_NEW_ADDRESS |
 
-The depot (spec 2.5 rule 1): for an old-format address it is simply the province; for a new-format one it is the old province of the wards that became its ward, from the mapping row. A `DistrictId` means something only next to the other end's: the edge numbers the two ends' districts against each other (equal names, equal ids).
+The depot (spec 2.5 rule 1): for an old-format address it is simply the province; for a new-format one it is the old province of the wards that became its ward, from the mapping row. Before the merger LOCAL compares the two districts' normalised names, so a district needs no id.
 
 ### 5.3 One leg, two constructors
 
@@ -269,14 +289,14 @@ The depot (spec 2.5 rule 1): for an old-format address it is simply the province
 pub struct Leg { lane: Lane, from: Depot, km: Option<Km> }   // room is taken by `from`'s province or region; km between the two depots
 
 impl Leg {
-    pub(crate) fn legacy(geo: &Geo, from: (Depot, DistrictId), to: (Depot, DistrictId)) -> Leg;   // compares depot.legacy, districts
-    pub(crate) fn current(geo: &Geo, from: (Depot, WardId), to: (Depot, WardId)) -> Leg;           // compares depot.current, wards
+    pub(crate) fn legacy(geo: &Geo, from: (Depot, &str), to: (Depot, &str)) -> Leg;               // compares depot.legacy, district names
+    pub(crate) fn current(geo: &Geo, from: (Depot, Ward), to: (Depot, Ward)) -> Leg;           // compares depot.current, wards
     pub fn km(&self) -> Option<Km>;                                                                // used only once the distance rule starts
 }
-fn lane(from: Place, to: Place, same_locality: bool) -> Lane;   // private
+fn lane(from: Province, to: Province, same_locality: bool) -> Lane;   // private
 ```
 
-The side of the merger is in the constructor's name, and each takes the one locality type it compares, so `Leg::current(geo, (depot, district), ..)` does not compile, and neither does reading districts against current places. `lane` needs only "same locality or not", worked out from two values of one type. Distance is looked up when the leg is built (one table read), so `price` needs no `Geo`. `None` is not an error until the routing says roads apply (section 5.6).
+The side of the merger is in the constructor's name, and each takes the one locality type it compares (a district name or a `Ward`), so `Leg::current(geo, (depot, district), ..)` does not compile, and neither does reading districts against current places. `lane` needs only "same locality or not", worked out from two values of one type. Distance is looked up when the leg is built (one table read), so `price` needs no `Geo`. `None` is not an error until the routing says roads apply (section 5.6).
 
 An earlier cut made the address generic, `Address<L> { depot, locality: L }` with a `Locality` trait implemented by `DistrictId` (legacy place) and `WardId` (current place), and one `Leg::new<L>`. The generic tied the place to the locality kind, but the only caller already held both in one `match` arm, and it took a type, a trait and two aliases to say what two constructors say.
 
@@ -327,19 +347,19 @@ pub enum NotShippable { Rejected(Rejection), WeightOverflow(WeightOverflowError)
 
 ```rust
 let Request { day, from, to, weight, dims } = request;
-known(from)?; known(to)?;                                                          // UNKNOWN_PROVINCE
+let (from, to) = ((geo.provinces.query(&from.province)?, from), (geo.provinces.query(&to.province)?, to));   // UNKNOWN_PROVINCE
 let pending = match addressing {
-    Addressing::Legacy => Pending::Legacy(Leg::legacy(geo, legacy(from)?, legacy(to)?)),   // MISSING_DISTRICT
-    Addressing::Current => Pending::Current(from, to),
+    Addressing::Legacy => Pending::Legacy(Leg::legacy(geo, legacy(geo, from)?, legacy(geo, to)?)),   // MISSING_DISTRICT
+    Addressing::Current => Pending::Current,
 };
 let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(NotShippable::WeightOverflow)?;   // BAD_WEIGHT, BAD_DIMENSIONS
 let leg = match pending {
     Pending::Legacy(leg) => leg,
-    Pending::Current(from, to) => Leg::current(geo, current(from)?, current(to)?),  // UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS, from first
+    Pending::Current => Leg::current(geo, current(geo, from)?, current(geo, to)?),  // UNKNOWN_WARD / UNKNOWN_NEW_ADDRESS, from first
 };
 ```
 
-`known`, `legacy` and `current` each match every `Address` variant: the table in 5.2, one function per column. `Pending` (private) holds the state across the parcel check, since the spec puts the mapping checks after the input checks. A volume weight past `u64::MAX` grams stops the run right after BAD_DIMENSIONS, so it never hides behind a reason. Every field of `Parcel` is a checked type, so any `Parcel` that compiles is valid; the two cases are named variants, not `Option<Dims>`.
+`legacy` and `current` are the two columns of the table in 5.2; each takes the `Province` beside the address, so neither can run for an unknown province. `Pending` (private) records the side across the parcel check, since the spec puts the mapping checks after the input checks: the mapping is looked up only then, and never for a pre-merger order. A volume weight past `u64::MAX` grams stops the run right after BAD_DIMENSIONS, so it never hides behind a reason. Every field of `Parcel` is a checked type, so any `Parcel` that compiles is valid; the two cases are named variants, not `Option<Dims>`.
 
 ### 5.6 Routing: only the routing decides
 
@@ -356,9 +376,9 @@ A public route type would let any code pick the vehicle by lane for an order dat
 
 ### 5.7 Lifetimes
 
-Core types have **no lifetime parameters**. Everything they hold is owned and small (`Copy` ids, numbers, `Depot`, `FuelBoard`, `DistanceRule`). The distance matrix, schedules and fee tables are passed as `&Geo` / `&Schedule<_>` / `&Fees` / `&Capacity` arguments, not stored in values. `Capacity` is the one that owns copies of the side of the merger, one per period, made once at load.
+Core types have **no lifetime parameters**. Everything they hold is owned: small `Copy` values (ids, numbers, `Depot`, `FuelBoard`, `DistanceRule`) and, in a `Request`, its normalised names. The distance matrix, schedules and fee tables are passed as `&Geo` / `&Schedule<_>` / `&Fees` / `&Capacity` arguments, not stored in values. `Capacity` is the one that owns copies of the side of the merger, one per period, made once at load.
 
-Only the edge borrows: `RawOrder<'a>` points into the current input line, so strings are not copied. It lives for one loop iteration and is gone before the core runs, because the core receives ids, not strings.
+Only the edge borrows: `RawOrder<'a>` points into the current input line, so strings are not copied. It lives for one loop iteration and is gone before the core runs: the `Request` the core receives owns its names.
 
 ## 6. Core
 
@@ -432,7 +452,7 @@ pub fn price(fees: &Fees, fuel: FuelBoard, routing: Routing, s: Shipment) -> Res
 pub trait CheckCapacity { fn ceiling(&self, vehicle: Vehicle, origin: Depot, day: OrderDate) -> Result<Grams, NoCapacityError>; }
 pub trait TakeCapacity { fn take(&mut self, vehicle: Vehicle, origin: Depot, g: NonZeroU64, from: OrderDate) -> Result<PickupDate, OutOfCalendarError>; }
 pub struct Fitted(Priced);             // opaque: the Priced it was made from, private; no methods, not Clone; only fit() makes one
-/// `take` turns the order date into the pickup; `PickupDate::promise` the pickup into the promised day.
+/// `take` returns the pickup itself; `PickupDate::promise` (private to the core) makes the promised day.
 pub fn book(capacity: &mut impl TakeCapacity, fitted: Fitted) -> Result<Booking, OutOfCalendarError>;
 pub struct Booking {                   // plain data, Copy: what the output prints
     pub lane: Lane, pub chargeable: ChargeableGrams, pub price: Price, pub distance: Distance,
@@ -473,7 +493,7 @@ Weights and money are exact or say why not, and each is raised where it arises, 
 2. The money arithmetic runs before TOO_HEAVY, on a weight up to `u64::MAX` grams, so it is checked: a price past `u64::MAX` dong stops the run in `price` (`NotPriced::MoneyOverflow`), whatever the parcel weighs. Only broken fees get there, a bug for a developer to fix, so it is not hidden behind TOO_HEAVY.
 3. `fit` checks the origin has capacity on the board (else fatal), then TOO_HEAVY (past the ceiling).
 
-The rest cannot overflow by construction: `Price::new` checks the rounded total fits, so `total` is plain arithmetic; transit and the extra days for distance are added to the date one after the other, each checked (`OutOfCalendarError`); `Geo::new` rejects roads that add up past `u32::MAX` km (`RoadsTooLongError`), so no shortest route passes `Km`; `fit` makes sure a parcel is no heavier than a day's room, so `take` finds a day with at least `g` left and subtracts it.
+The rest cannot overflow by construction: `Price::new` checks the rounded total fits, so `total` is plain arithmetic; transit and the extra days for distance are added to the date one after the other, each checked (`OutOfCalendarError`); `Geo::build` rejects roads that add up past `u32::MAX` km (`GeoError::RoadsTooLong`), so no shortest route passes `Km`; `fit` makes sure a parcel is no heavier than a day's room, so `take` finds a day with at least `g` left and subtracts it.
 
 Everything up to `Fitted` is pure. `book` rejects nothing: its only error is `OutOfCalendarError`, which stops the run rather than producing a rejected line.
 
@@ -500,14 +520,13 @@ What an order gets is `Result<Booking, Rejection>`, with no enum of our own: a r
 
 ## 7. Edge
 
-The edge turns a line into a `Request` and judges nothing (`edge/build.rs`): every number parsed into a `Field`, every name looked up, and each address into the `Address` variant its lookups give. Which outcome is a rejection, and in which order, is `Shipment::new`'s (section 5.5).
+The edge turns a line into a `Request`, looks nothing up and judges nothing (`edge/build.rs`): every number parsed into a `Field`, every name normalised into an owned `NormalizedName`. What a name means, which miss is a rejection, and in which order, is `Shipment::new`'s (section 5.5).
 
 | Step | Takes | Builds | Fails with |
 | --- | --- | --- | --- |
 | serde | the line | `RawOrder<'a>` | a malformed line stops the run (input JSON is valid by spec) |
 | `field` | a number field | `Field::{Absent, Invalid, Positive}` | `NumberTooLargeError`: a whole number past `u64`, the run stops |
-| `districts` | both ends' district names | a `DistrictId` per end, numbered against each other | never |
-| `address` | one `RawAddress` | an `Address` variant: province, then district (the format), then the mapping row | never: a miss is a variant |
+| `address` | one `RawAddress` | an `Address`: three normalised names, absent and empty as `None` | never |
 
 The spec fixes the order of the checks and prints only the first failure (README 2.2 step 5: "Run the checks in this order and return the first that fails"; 2.4 rule 5: "The mapping checks come after the input checks. Check `from` first, then `to`"). The order lives in one function, `Shipment::new`: each check looks at both ends before the next starts, and the mapping checks wait for the parcel in `Pending`. `tests/check_order.rs` pins it: one order per adjacent pair of reasons, each breaking two rules, expecting the first.
 
@@ -521,11 +540,11 @@ The pipeline short-circuits on the first failure. Collecting every error was rej
 
 ### Name normalisation **[decided]**
 
-Every name lookup goes through one function (`edge/name.rs`), the spec's steps: trim and collapse spaces, ignore case, drop one leading prefix.
+Every name lookup goes through one function (`quote_utils::name`), the spec's steps: trim and collapse spaces, ignore case, drop one leading prefix. The core uses it to key its indexes at load, the edge to normalise input names.
 
 - NFC is not computed: the spec promises data names are NFC and input names differ from them only by prefix, case and spacing, and lowercasing a precomposed Vietnamese letter gives a precomposed letter
 - a prefix counts only when `.`, a space, or `. ` follows it, which makes the list unambiguous (`Q` vs `Quận`, `X` vs `Xã`), so the first match wins
-- input names go through `Scratch`, two reused buffers owned by the `Engine`, so a lookup allocates nothing in steady state; the loader uses the allocating `normalise` to build the keys
+- every name becomes an owned `NormalizedName`: the edge's input names per order, `Geo::build`'s index keys once at load
 
 ## 8. How the two principles hold
 
@@ -536,8 +555,8 @@ Every name lookup goes through one function (`edge/name.rs`), the spec's steps: 
 | startup | `load::load` | every file parses into typed parts; the spec's data promises are built in, not checked (section 4) |
 | edge | serde → `RawOrder` | JSON shape |
 | edge | `field` → `Field` | each number absent, invalid or a positive whole number within `u64` |
-| edge | province lookup → `Named` (a provinces.json row: its depot or its province, as the caller says) | which row the name is |
-| edge | `address` → `Address` | each lookup made, its outcome a variant |
+| edge | `address` → `Address` | each name a `NormalizedName` (spec 2.2) |
+| core | `geo.provinces.query` → `Province` | the province is a provinces.json row; `geo.depots.get` reads the same row as a depot |
 | core | `fuel_board` → `FuelBoard` | a fuel board exists, and so a capacity board |
 | core | `Shipment::new` → `Shipment` | every input check passed for the order date: both ends on one side of the merger, lane and road ends worked out, the chargeable weight within `u64` grams |
 | core | `Parcel::new` → `Parcel` variant | positive weight, three dims or none |
@@ -553,12 +572,13 @@ Every name lookup goes through one function (`edge/name.rs`), the spec's steps: 
 | --- | --- |
 | one or two dimensions | `Parcel::{WeightOnly, Measured}`, `Dims` needs all three |
 | zero, negative or fractional weight | `Parcel` holds a `NonZeroU64` |
-| a found ward with an unknown province, a district on a new-format address | `Address`: one variant per lookup outcome |
+| a ward looked up for an unknown province | the ward lookups start from a `Province`, which only `geo.provinces.query` gives for a name |
+| an id without its row | ids are minted only by `Geo::build`, with the row they index |
 | `from` and `to` on different sides of the merger | `Leg::legacy` takes two district pairs, `Leg::current` two ward pairs |
 | districts compared against current places, wards against legacy ones | each constructor reads one side's place and takes that side's locality type |
-| comparing a district with a ward | `DistrictId` and `WardId` are distinct types; `lane` gets only "same or not" |
+| comparing a district with a ward | `Leg::legacy` takes district names, `Leg::current` `Ward`s; `lane` gets only "same or not" |
 | an order day that disagrees with the day its rules were looked up for | one source: `Request.day → Shipment.day → Priced.day` |
-| a depot passed where a province is meant | `Depot`, `DepotId` and `ProvinceId` are distinct types; the edge's `Named` says which |
+| a depot passed where a province is meant | `Depot` and `Province` are distinct types; `geo.depots.get(province)` is the one way across, and `depot.legacy` / `depot.current` the way back |
 | a `Dong` passed as `Grams` | unit newtypes `Grams`, `Dong`, `Km`, `Days` |
 | a raw weight priced as chargeable | `base_fee` takes `ChargeableGrams`, only from `Parcel::chargeable` |
 | total disagreeing with its parts | derived: `Price::total()`; `promised` worked out once, in `book` |
@@ -664,7 +684,7 @@ Audit by replay: an independent reader rebuilds capacity use from `orders` in `r
 
 ### Copies per line
 
-Goal: zero allocation in steady state, and no user-space copies of input bytes between the read buffer and the ids. The sample inputs contain no JSON escapes (Vietnamese is raw UTF-8), so borrowed strings work for every line.
+Goal: no user-space copies of input bytes beyond the ones listed, and allocation only where ownership needs it. The sample inputs contain no JSON escapes (Vietnamese is raw UTF-8), so borrowed strings work for every line.
 
 | Step | Copy | Status |
 | --- | --- | --- |
@@ -672,7 +692,7 @@ Goal: zero allocation in steady state, and no user-space copies of input bytes b
 | read buffer → `String` (`read_line`) | 1 | removable, see below |
 | JSON strings | none: `Cow<'a, str>` with `#[serde(borrow)]`, copies only if a string has escapes | zero-copy |
 | numbers | none: `&'a RawValue` | zero-copy |
-| name normalisation | none: char iterator; non-NFC input takes a rare copying fallback | zero-copy |
+| name normalisation | one owned `String` per name, six per order: the `Request` owns its names (section 4, "Every value owns what it holds") | by choice |
 | `order_id` → dedupe arena | about 12 B | required: the id must outlive the reused buffer |
 | quote → output buffer, output → kernel | 1 each | required: output bytes are produced |
 
@@ -683,7 +703,7 @@ Goal: zero allocation in steady state, and no user-space copies of input bytes b
 | Concern | Measure |
 | --- | --- |
 | Allocation in the hot path | none in steady state, apart from dedupe growth past budget |
-| Copies in the hot path | borrowed JSON fields and iterator normalisation; see "Copies per line" in section 12 |
+| Copies in the hot path | borrowed JSON fields, one owned copy per name; see "Copies per line" in section 12 |
 | Hashing | fixed-seed hasher, never `RandomState` |
 | Distances | precomputed matrix, O(1) per order |
 | Dispatch | O(log D) per order (segment tree per province and region) |
@@ -815,10 +835,10 @@ Measurements: section 13, performance log. What is left is a `segtree::MaxTree` 
 - The volumetric divisor `5`, the fuel step `1,000` and the total step `1,000` are named constants: the spec fixes them and the data files do not hold them.
 - Dates are `time::Date` directly (4 bytes, `Copy`), built with `default-features = false`: no `std`, so no `now()` to call, and the spec's "nothing reads the system clock" holds by construction. Hand-rolled calendar math was dropped: the engine needs only parse, format, next and add, and a well-used crate is cheaper to trust than our own algorithm. `jiff` was rejected because its day arithmetic goes through spans; `time` gives Julian day numbers (`to_julian_day`), which the segment tree can use as indexes. Known leniency: `time` accepts `+2025-06-30`; harmless, since the spec promises real `YYYY-MM-DD` dates.
 - **Out of calendar [decided].** `Date` ends at year 9999, so stepping a day (`calendar::next`) and adding a span (`Days::after`) are checked and return `Result<Date, OutOfCalendarError>`. An earlier `Day(i64)` wrapper saturated instead, so the core could not fail and the error appeared only when printing; it was dropped as a hand-rolled type that hid where things actually go wrong. `OutOfCalendarError` is not a rejection (the spec has no such reason, and no real order gets there): `book` returns it (the run stops on it, so a promise that fails after capacity is taken leaves nothing anyone reads), the service turns it into an `io::Error`, and the run stops with "date past the end of the calendar". `Option` is right at the source (`checked_add`, one way to fail); `Result` is right where it becomes an error the caller must see.
-- **Three dates, three types [decided].** The spec reads one order against three days (README 2.3): the order date (`created_at`) picks the fuel board, the routing, the side of the merger and the TOO_HEAVY room; the pickup day is the first day from it on with room; the promised date is the pickup plus transit and extra days. Each is its own type, so none passes for another: `OrderDate` (public field: any parsed date is one) from the edge through `Fitted`; `PickupDate`, made only by `TakeCapacity::take`, the one place the meaning changes; `PromisedDeliveryDate`, made only by `PickupDate::promise`. The last two read as a `Date` (`From`), never the other way.
+- **Three dates, three types [decided].** The spec reads one order against three days (README 2.3): the order date (`created_at`) picks the fuel board, the routing, the side of the merger and the TOO_HEAVY room; the pickup day is the first day from it on with room; the promised date is the pickup plus transit and extra days. Each is its own type, so none passes for another: `OrderDate` (public field: any parsed date is one) from the edge through `Fitted`; `PickupDate`, the return type of `TakeCapacity::take`, the one place the meaning changes; `PromisedDeliveryDate`, made only by `PickupDate::promise`. Each is the concrete return type of the step that finds it, so a step's signature says which day it gives. Both live in `dispatch`, next to `Booking`, which holds them. `take` is implemented in `capacity`, so `PickupDate` has one crate-visible constructor, `new`, named for that one caller; `PromisedDeliveryDate`'s stays private. The service only reads them. An earlier cut kept them in `lib.rs`, where the crate root's private fields reached every core module just the same, only less visibly, and put a date type among the units. The last two read as a `Date` (`From`), never the other way.
 - No reference-data bundle in the core (section 4). Files follow the data layers and the spec's sections: `calendar.rs` (time), `geo.rs` (space: depots and their two places, addresses, roads), `rules.rs` (facts), `leg.rs`, `pricing.rs`, `capacity.rs`, `dispatch.rs`.
 - **Modules own stages, `lib.rs` chains them [decided].** Each module holds a stage's vocabulary and its stage function: `pricing::price` (`Shipment → Priced`), `dispatch::fit` (`Priced → Fitted`), `dispatch::book` (`Fitted → Booking`), all free functions of the same shape, `stage(inputs, previous) -> Result<Next, Err>`. `lib.rs` re-exports them and chains them in `process`. An earlier cut put `price` in `lib.rs`; it moved back so each stage sits with the private fields it builds and unpacks, and can be tested alone.
-- Core modules form a chain, each layer on the ones before: `lib.rs` (the story and shared vocabulary) ← `calendar`, `geo` (substrate) ← `leg`, `rules` ← `pricing` ← `capacity`, `dispatch`. Dated facts (`Posted`, `FuelBoard`, `Routing`, `DistanceRule`) live in `rules`; what pricing works on (`Request`, `Parcel`, `Shipment`, `Route`) lives in `pricing`; `geo` holds depots, their places, `Address` and roads; `Leg` lives in `leg`, with the lane it is made of. `capacity` and `dispatch` refer to each other (`Capacity` implements dispatch's traits), the one pair that does.
+- Core modules form a chain, each layer on the ones before: `lib.rs` (the story and shared vocabulary) ← `calendar`, `geo` (substrate) ← `leg`, `rules` ← `pricing` ← `capacity`, `dispatch`. Dated facts (`Posted`, `FuelBoard`, `Routing`, `DistanceRule`) live in `rules`; what pricing works on (`Request`, `Parcel`, `Shipment`, `Route`) lives in `pricing`; `geo` holds depots, their places, their names and the mapping's wards, `Address` and roads; `Leg` lives in `leg`, with the lane it is made of. `capacity` and `dispatch` refer to each other (`Capacity` implements dispatch's traits), the one pair that does.
 - TOO_HEAVY is its own stage, `fit` → `Fitted`; `book` takes the `Fitted` and returns a `Booking`.
 - The core has no date text. `YYYY-MM-DD` is a wire format, so parsing and printing live in `edge::text` (used by the edge, the loader and the writer). The core only compares, steps (`next`) and adds `Days`. Core tests use `time::macros::date!`, which checks dates at compile time.
 
@@ -828,7 +848,7 @@ Measurements: section 13, performance log. What is left is a `segtree::MaxTree` 
 | --- | --- | --- |
 | `Vehicle::fuel()` | `FuelRule.fuel`, from `fees.json` | the data file holds the fuel type per vehicle (principle 4) |
 | `Routing::vehicle(lane, fees, rules)` | private `Route { distance, vehicle, extra_days }`, from one branch of `route` | callers cannot pass the wrong rules, and the three values cannot disagree |
-| `DistrictId` from a table | numbered per order by the edge (equal names → equal ids) | districts are not in the data; a global table would grow with the input |
+| `DistrictId` from a table | none: LOCAL before the merger compares the two districts' normalised names | districts are not in the data; a global table would grow with the input, and a per-order id was only a stand-in for the name once the core could read names |
 | TOO_HEAVY inside `price` | its own stage, `fit`, after `price` | `price` needs no capacity (section 6) |
 | overflowed price kept in `Priced`, raised by `quote` only for a parcel that fits | `price` fails with `NotPriced::MoneyOverflow` | the spec says nothing of overflow; a machine error must not hide behind TOO_HEAVY, and one broken fees file gave two answers (section 6) |
 | `Priced` private | `pub`, opaque (fields `pub(super)`), consumed whole by `fit` | `fit` wraps it whole (`Fitted(Priced)`), and `book` destructures it, so a new field must be used or dropped on purpose. `Shipment`, `Route`, `RoundedTotal`, `ChargeableGrams` stay fully private |
@@ -838,17 +858,17 @@ Measurements: section 13, performance log. What is left is a `segtree::MaxTree` 
 | `Outcome::{Quoted, Rejected}` | `Result<Booking, Reason>` | the rejection is already the `Err` value everywhere else |
 | `Fees { lanes: [LaneFee; 4], fuel: [FuelRule; 2] }` (order in a comment) | `Fees { blocks, lanes: Lanes, fuel: FuelRules, surcharge }`, `Lanes` holding one `Service { first_block_fee, per_extra_block_fee, vehicle, transit_days }` per lane | shaped like `fees.json`: one row per lane, named fields instead of array positions, looked up with an exhaustive `match`. An earlier cut split each row into two generic tables (`PerLane<Rate>`, `PerLane<Delivery>`) to keep money apart from delivery; the reader had to rebuild the table from three generic pieces, and only one four-arm `match` was shared |
 | `Parcel { weight, dims: Option<Dims> }` | `Parcel::{WeightOnly, Measured}` | named cases instead of an `Option` |
-| `PerProvince<T>`, `PerRegion<T>` (`PerId<K, T>` + an `Id` trait): one parallel column per fact | `Depot { legacy, current }`, each a `Place { province, region }`; `CapacityBoard { motorbike, truck }` keyed by `ProvinceId` and `RegionId`, read through `CapacityOf` | each depot holds where it sits, keyed by nothing; the board's column is picked by the `CapacityOf` variant |
+| `PerProvince<T>`, `PerRegion<T>` (`PerId<K, T>` + an `Id` trait): one parallel column per fact | `Depot { legacy, current }`, each a `Province` (which carries its `Region`); `CapacityBoard { motorbike, truck }` keyed by `Province` and `Region`, read through `CapacityOf` | each depot holds where it sits, keyed by nothing; the board's column is picked by the `CapacityOf` variant |
 | `Hub { Province, Region }`; `Hubs { boards, settled }` checked against editions and a depot list passed in, the editions passed again to `quote` and `book` | `Capacity { boards: Boards { periods: Schedule<Period { addressing, board }> }, left }`, behind `CheckCapacity` and `TakeCapacity` | the spec's hub is a province or a region, so `CapacityOf` names which; the merger the boards are checked against is the one every lookup uses (section 4) |
 | the edge's checks in one function, kept in order by care; later an `edge/checks.rs` typestate (`dated → located → measured → resolved`) | `Shipment::new` in the core, the order pinned by `tests/check_order.rs` | the reasons are made where the rules are; the edge only parses and looks up (section 7) |
 | type aliases for units | `Grams`, `Dong`, `Km` newtypes | signatures check the unit (above) |
 | `RefData::load` in core | `load.rs` shell | keeps file IO out of the core |
 | `Calendar { fuel, merger, roads, road_rules }`; `Geo { provinces, km }` | `calendar` (time), `Geo` (roads between depots), `Schedule<Addressing>`, `Schedule<Posted>`, `Schedule<Routing>`, `Fees` | one layer per part: substrate, containers, facts (section 4). The merger was held twice (`Calendar`, `Hubs`) and compared twice; now one schedule, built once |
-| `ProvinceId` for places and provinces; `Boundaries { merger, Vec<Province { region, merge_into }> }`, `AddressForm { Old, New }`; later `Edition { Legacy, Wards2025 }` with a `Scheme` trait | `DepotId` (place) and `ProvinceId` (container); `Depot { id, legacy, current }`; `Addressing { Legacy, Current }` | all a drawing of the map says about a depot is where it sits, so the depot holds both places; a second redraw is refused at load, since it needs a third place (section 4) |
+| `ProvinceId` for places and provinces; `Boundaries { merger, Vec<Province { region, merge_into }> }`, `AddressForm { Old, New }`; later `Edition { Legacy, Wards2025 }` with a `Scheme` trait | `Province` (with its `Region`) as a value; `Depot { legacy, current }`, identified by its legacy province; `Addressing { Legacy, Current }` | all a drawing of the map says about a depot is where it sits, so the depot holds both places; a second redraw is refused at load, since it needs a third place (section 4) |
 | `Timeline<T>` of `(Date, T)` tuples, `at`, `at_or_first`, `days`; `Rules`; `HubRoom`; `RoadRules` | `Schedule<T> { first, later: BTreeMap<Date, T> }`, `on`, `starts`, `change_after`, `last_start`; `CapacityBoard`; `DistanceRule` | named fields instead of `.0`/`.1`; the spec's "board" is the value, so the entry is not a board; the distance rule is one rule |
 | `Reason` in core (`outcome.rs`), then `Reason` (nine) at the edge with `Rejection` (three) in the core | `Rejection`, all nine, in the core; `edge/reason.rs` only spells them | every check runs in the core (section 7) |
 | `Rulebook { fees, fuel, addressing, routing }` → `Terms { day, fuel, addressing, routing }` | each step takes the concrete value it reads: `fuel_board`, `Shipment::new(Addressing, ..)`, `price(&Fees, FuelBoard, Routing, ..)` | each step read one or two of the four fields, and `Terms.day` was a second copy of the order day (section 5.1) |
-| `End { province: Option<Depot>, ward: Ward }` ×2 + `districts: Option<(DistrictId, DistrictId)>`; `Address<L> { depot, locality }` with `Locality`, `LegacyAddress`, `CurrentAddress`; `Leg::new<L>` | `Address` (five variants) per end; `Leg::legacy`, `Leg::current` | the three fields could hold combinations that cannot happen, `End.province` held a depot, and the generic tied together what one `match` arm already held (sections 5.2, 5.3) |
+| `End { province: Option<Depot>, ward: Ward }` ×2 + `districts: Option<(DistrictId, DistrictId)>`; `Address<L> { depot, locality }` with `Locality`, `LegacyAddress`, `CurrentAddress`; `Leg::new<L>` | `Address<'a>` (three normalised names) per end, looked up by `Geo` when each check comes; `Leg::legacy`, `Leg::current` | the three fields could hold combinations that cannot happen, `End.province` held a depot, and the generic tied together what one `match` arm already held (sections 5.2, 5.3) |
 | `Fitted` with its own copy of `Priced`'s nine fields | `Fitted(Priced)` | the same value, now known to fit; the field list is written once |
 | `Ledger`, a per-(province or region, day) `HashMap`, passed to `book` beside `Capacity` | `Capacity { boards, left }`: `left` a `segtree::MaxTree` per province and region; `CheckCapacity` / `TakeCapacity` | one owner for the boards and what is used; O(log D) search; `fit` reads only the boards (section 9) |
 

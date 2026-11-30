@@ -10,20 +10,20 @@ use std::num::NonZeroU64;
 use segtree::MaxTree;
 use time::Date;
 
-use crate::calendar::{OrderDate, OutOfCalendarError, PickupDate, Schedule};
-use crate::dispatch::{CheckCapacity, TakeCapacity};
-use crate::geo::{Addressing, Depot, Place, ProvinceId, RegionId};
+use crate::calendar::{OrderDate, OutOfCalendarError, Schedule};
+use crate::dispatch::{CheckCapacity, PickupDate, TakeCapacity};
+use crate::geo::{Addressing, Depot, Province, Region};
 use crate::{Grams, Vehicle};
 
 /// One capacity board, as capacity.json has it: the daily room of each province on it (motorbike) and of each region on it (truck). One not on it is not in the file on that day: retired by the merger, or a province with no motorbike capacity. No order may use it (spec 2.1).
 #[derive(Clone, Debug)]
 pub struct CapacityBoard {
-    motorbike: HashMap<ProvinceId, Grams>,
-    truck: HashMap<RegionId, Grams>,
+    motorbike: HashMap<Province, Grams>,
+    truck: HashMap<Region, Grams>,
 }
 
 impl CapacityBoard {
-    pub fn new(motorbike: HashMap<ProvinceId, Grams>, truck: HashMap<RegionId, Grams>) -> Self {
+    pub fn new(motorbike: HashMap<Province, Grams>, truck: HashMap<Region, Grams>) -> Self {
         CapacityBoard { motorbike, truck }
     }
 
@@ -48,26 +48,26 @@ impl CapacityBoard {
 /// Whose capacity an order takes: its origin's province (motorbike) or region (truck). The same value on both sides of the merger, so its capacity left runs straight across it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum CapacityOf {
-    Province(ProvinceId),
-    Region(RegionId),
+    Province(Province),
+    Region(Region),
 }
 
-/** On `day`, the board in force has no room for the province (motorbike) or region (truck) that `depot` takes room from: the one `place` names. Not a rejection: the data folder breaks a promise of spec 2.1, so no answer would be right.
+/** On `day`, the board in force has no room for the province (motorbike) or region (truck) that `depot` takes room from: the one `province` names, or its region. Not a rejection: the data folder breaks a promise of spec 2.1, so no answer would be right.
 
 At load (`Capacity::new`), the depot had room the period before, so the board is not complete. In a run (`fit`), an order comes from it, but orders only come from provinces and regions in the file.
 */
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NoCapacityError {
     pub depot: Depot,
-    pub place: Place,
+    pub province: Province,
     pub vehicle: Vehicle,
     pub day: Date,
 }
 
 impl fmt::Display for NoCapacityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { depot, place, vehicle, day } = self;
-        write!(f, "on {day}, {depot:?} has no {vehicle:?} room on the capacity board ({place:?}; spec 2.1)")
+        let Self { depot, province, vehicle, day } = self;
+        write!(f, "on {day}, {depot:?} has no {vehicle:?} room on the capacity board ({province:?}; spec 2.1)")
     }
 }
 
@@ -87,9 +87,10 @@ impl Capacity {
     pub fn new(
         boards: Schedule<CapacityBoard>,
         addressing: &Schedule<Addressing>,
-        depots: &[Depot],
+        depots: impl IntoIterator<Item = Depot>,
     ) -> Result<Self, NoCapacityError> {
-        Ok(Capacity { boards: Boards::new(boards, addressing, depots)?, left: HashMap::new() })
+        let depots: Vec<Depot> = depots.into_iter().collect();
+        Ok(Capacity { boards: Boards::new(boards, addressing, &depots)?, left: HashMap::new() })
     }
 }
 
@@ -149,16 +150,16 @@ struct Period {
 }
 
 impl Period {
-    fn place(&self, origin: Depot) -> Place {
-        self.addressing.place(origin)
+    fn province(&self, origin: Depot) -> Province {
+        self.addressing.province(origin)
     }
 
     /// Whose capacity `vehicle` takes from `origin` in this period, and its daily room (`None`: not on the board).
     fn on(&self, vehicle: Vehicle, origin: Depot) -> (CapacityOf, Option<Grams>) {
-        let place = self.place(origin);
+        let province = self.province(origin);
         let of = match vehicle {
-            Vehicle::Motorbike => CapacityOf::Province(place.province),
-            Vehicle::Truck => CapacityOf::Region(place.region),
+            Vehicle::Motorbike => CapacityOf::Province(province),
+            Vehicle::Truck => CapacityOf::Region(province.region()),
         };
         (of, self.board.get(of))
     }
@@ -170,7 +171,7 @@ impl Period {
     }
 }
 
-/// The capacity boards and the merger, merged once into periods. So no lookup asks for a place the boards were not checked against.
+/// The capacity boards and the merger, merged once into periods. So no lookup asks for a province the boards were not checked against.
 struct Boards {
     periods: Schedule<Period>, // from its last start on, nothing changes: every room is constant
 }
@@ -190,7 +191,7 @@ impl Boards {
             for &depot in depots {
                 for vehicle in [Vehicle::Motorbike, Vehicle::Truck] {
                     if was.on(vehicle, depot).1.is_some() && now.on(vehicle, depot).1.is_none() {
-                        return Err(NoCapacityError { depot, place: now.place(depot), vehicle, day });
+                        return Err(NoCapacityError { depot, province: now.province(depot), vehicle, day });
                     }
                 }
             }
@@ -222,7 +223,7 @@ impl Boards {
     fn ceiling(&self, vehicle: Vehicle, origin: Depot, day: Date) -> Result<Grams, NoCapacityError> {
         let period = self.periods.on(day);
         let (_, room) = period.on(vehicle, origin);
-        let room = room.ok_or(NoCapacityError { depot: origin, place: period.place(origin), vehicle, day })?;
+        let room = room.ok_or(NoCapacityError { depot: origin, province: period.province(origin), vehicle, day })?;
         let (_, settled) = self.room(vehicle, origin, self.periods.last_start()); // the last period: in force from its start on, so on `day` too if that is later; `new` keeps room the origin has on `day`
         Ok(room.min(settled))
     }
@@ -298,7 +299,7 @@ impl CapacityLeft {
     fn take(&mut self, i: usize, g: NonZeroU64) -> Result<PickupDate, OutOfCalendarError> {
         let day = self.day(i)?;
         self.by_day.set(i, self.by_day.get(i) - g.get()); // the search found at least `g`
-        Ok(PickupDate(day))
+        Ok(PickupDate::new(day))
     }
 }
 
@@ -309,28 +310,26 @@ mod tests {
     use time::macros::date;
 
     use super::*;
-    use crate::geo::DepotId;
+    use crate::geo::Geo;
+    use crate::geo::build::tests::{row, rows};
 
-    fn region() -> RegionId {
-        RegionId::new(0).unwrap()
-    }
-
-    /// Bình Dương (0) joins Hồ Chí Minh (1) on 07-01; one region. The merged province is larger, so every room keeps room (spec 2.1).
+    /// Bình Dương joins Hồ Chí Minh on 07-01; one region. The merged province is larger, so every room keeps room (spec 2.1).
     fn merging() -> (Capacity, [Depot; 2]) {
-        let (bd, hcm) = (ProvinceId::new(0).unwrap(), ProvinceId::new(1).unwrap());
-        let place = |province| Place { province, region: region() };
-        let depot = |i, legacy, current| Depot { id: DepotId::new(i).unwrap(), legacy, current };
-        let depots = [depot(0, place(bd), place(hcm)), depot(1, place(hcm), place(hcm))];
+        let mapping = [row(["Bình Dương", "Thủ Dầu Một", "Phú Cường"], ["Hồ Chí Minh", "Thủ Dầu Một"])];
+        let geo = Geo::build(&rows(&["Bình Dương", "Hồ Chí Minh"], "Nam"), &mapping, &[]).unwrap();
+        let province = |name| geo.provinces.query(&crate::normalized(name)).unwrap();
+        let (bd, hcm) = (province("Bình Dương"), province("Hồ Chí Minh"));
+        let depots = [geo.depots.get(bd), geo.depots.get(hcm)];
+        let region = bd.region();
         let before = CapacityBoard::new(
             HashMap::from([(bd, Grams(10_000)), (hcm, Grams(12_000))]),
-            HashMap::from([(region(), Grams(20_000))]),
+            HashMap::from([(region, Grams(20_000))]),
         );
-        let after =
-            CapacityBoard::new(HashMap::from([(hcm, Grams(25_000))]), HashMap::from([(region(), Grams(20_000))]));
+        let after = CapacityBoard::new(HashMap::from([(hcm, Grams(25_000))]), HashMap::from([(region, Grams(20_000))]));
         let merger = date!(2025 - 07 - 01);
         let boards = Schedule::new(before, BTreeMap::from([(merger, after)]));
         let addressing = Schedule::new(Addressing::Legacy, BTreeMap::from([(merger, Addressing::Current)]));
-        (Capacity::new(boards, &addressing, &depots).unwrap(), depots)
+        (Capacity::new(boards, &addressing, depots).unwrap(), depots)
     }
 
     /// Before the segment tree: walk the days, take on the first with room left. The reference `take` must agree with.
@@ -389,7 +388,7 @@ mod tests {
                 let (origin, day) = (depots[depot], date!(2025 - 06 - 19) + time::Duration::days(offset));
                 let vehicle = if by_truck { Vehicle::Truck } else { Vehicle::Motorbike };
                 let g = NonZeroU64::new(kg * 1000).unwrap();
-                let PickupDate(pickup) = capacity.take(vehicle, origin, g, OrderDate(day)).unwrap();
+                let pickup = Date::from(capacity.take(vehicle, origin, g, OrderDate(day)).unwrap());
                 proptest::prop_assert_eq!(pickup, naive(&capacity.boards, &mut taken, vehicle, origin, g.get(), day));
             }
         }

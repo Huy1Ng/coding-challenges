@@ -342,6 +342,7 @@ name = "quote-core"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "quote-utils",
  "segtree",
  "time",
 ]
@@ -351,12 +352,17 @@ name = "quote-service"
 version = "0.1.0"
 dependencies = [
  "quote-core",
+ "quote-utils",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "time",
 ]
+
+[[package]]
+name = "quote-utils"
+version = "0.1.0"
 
 [[package]]
 name = "r-efi"

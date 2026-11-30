@@ -1,16 +1,18 @@
 /*! Spec 2.3: whose room an order takes, whether the parcel fits it, and the first day it has room.
 
-An order takes the room of its origin's province (motorbike) or of its region (truck), as spec 2.1 defines it: the depot's legacy place before the merger, its current place from it on.
+An order takes the room of its origin's province (motorbike) or of its region (truck), as spec 2.1 defines it: the depot's legacy province before the merger, its current one from it on.
 */
 
 use std::num::NonZeroU64;
 
-use super::calendar::{OrderDate, OutOfCalendarError, PickupDate, PromisedDeliveryDate};
+use time::Date;
+
+use super::calendar::{OrderDate, OutOfCalendarError};
 use super::capacity::NoCapacityError;
 use super::geo::Depot;
 use super::leg::Lane;
 use super::pricing::{ChargeableGrams, Distance, Price, Priced};
-use super::{Grams, Rejection, Vehicle};
+use super::{Days, Grams, Rejection, Vehicle};
 
 /// What `fit` asks of capacity: the room on the boards, never what is used, so a fit depends on no booking and can be worked out anywhere. Another construct (a copy of the boards on another machine) can answer it.
 pub trait CheckCapacity {
@@ -70,7 +72,7 @@ pub fn book(capacity: &mut impl TakeCapacity, fitted: Fitted) -> Result<Booking,
     Ok(Booking { lane, chargeable, price, distance, pickup, promised })
 }
 
-/// A quote with its days: what the spec calls a quote (`"status": "quoted"`). Plain data, the result of `book`; building one by hand takes no capacity, so it cannot corrupt what is used.
+/// A quote with its days: what the spec calls a quote (`"status": "quoted"`). Plain data to read: only the core makes one, since only the core makes its two dates.
 #[derive(Clone, Copy, Debug)]
 pub struct Booking {
     pub lane: Lane,
@@ -81,26 +83,61 @@ pub struct Booking {
     pub promised: PromisedDeliveryDate,
 }
 
+/// The day an order is picked up: the first day from its order date on with room. The return type of `TakeCapacity::take`, which took that room: `capacity` makes one (`new`, crate-visible); it reads as a `Date` (`From`), never the other way.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PickupDate(Date);
+
+/// The day a parcel is promised to arrive: its pickup, plus transit, plus any extra days for distance. Only `PickupDate::promise` makes one; it reads as a `Date` (`From`), never the other way.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PromisedDeliveryDate(Date);
+
+impl PickupDate {
+    /// For `TakeCapacity::take` only: `day` is the day its room was taken.
+    pub(crate) fn new(day: Date) -> PickupDate {
+        PickupDate(day)
+    }
+
+    /// The pickup plus transit, then plus the extra days for distance.
+    fn promise(self, transit: Days, extra_days: Days) -> Result<PromisedDeliveryDate, OutOfCalendarError> {
+        let PickupDate(day) = self;
+        Ok(PromisedDeliveryDate(extra_days.after(transit.after(day)?)?))
+    }
+}
+
+impl From<PickupDate> for Date {
+    fn from(pickup: PickupDate) -> Date {
+        let PickupDate(day) = pickup;
+        day
+    }
+}
+
+impl From<PromisedDeliveryDate> for Date {
+    fn from(promised: PromisedDeliveryDate) -> Date {
+        let PromisedDeliveryDate(day) = promised;
+        day
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashMap};
 
-    use time::Date;
     use time::macros::date;
 
     use super::*;
+    use crate::Dong;
     use crate::calendar::Schedule;
     use crate::capacity::{Capacity, CapacityBoard};
-    use crate::geo::{Addressing, DepotId, Place, ProvinceId, RegionId};
+    use crate::geo::build::tests::rows;
+    use crate::geo::{Addressing, Geo, Province, Region};
     use crate::pricing::Parcel;
-    use crate::{Days, Dong};
 
-    fn province() -> ProvinceId {
-        ProvinceId::new(0).unwrap()
+    fn province() -> Province {
+        depot().legacy
     }
 
-    fn region() -> RegionId {
-        RegionId::new(0).unwrap()
+    fn region() -> Region {
+        province().region()
     }
 
     /// The merger is far off; it would not move the depot anyway.
@@ -110,8 +147,8 @@ mod tests {
 
     /// The one depot, its own province, alone in its region, before and after the merger.
     fn depot() -> Depot {
-        let place = Place { province: province(), region: region() };
-        Depot { id: DepotId::new(0).unwrap(), legacy: place, current: place }
+        let geo = Geo::build(&rows(&["Hà Nội"], "Bắc"), &[], &[]).unwrap();
+        geo.depots.get(geo.provinces.query(&crate::normalized("Hà Nội")).unwrap())
     }
 
     /// A board with the province's room (none: not on it) and the region's, in grams.
@@ -124,7 +161,7 @@ mod tests {
     fn shrinking() -> Capacity {
         let (wide, narrow) = (board(Some(60_000), 0), board(Some(10_000), 0));
         let boards = Schedule::new(wide, BTreeMap::from([(date!(2025 - 06 - 28), narrow)])); // the first board also covers the days before it
-        Capacity::new(boards, &merger(), &[depot()]).unwrap()
+        Capacity::new(boards, &merger(), [depot()]).unwrap()
     }
 
     fn priced(grams: u64, day: Date) -> Priced {
@@ -177,10 +214,9 @@ mod tests {
     #[test]
     fn an_order_from_a_province_not_on_the_board_is_fatal_not_too_heavy() {
         let only_trucks = Schedule::new(board(None, 500_000), BTreeMap::new());
-        let capacity = Capacity::new(only_trucks, &merger(), &[depot()]).unwrap(); // never on the board, so never leaves it
+        let capacity = Capacity::new(only_trucks, &merger(), [depot()]).unwrap(); // never on the board, so never leaves it
         let day = date!(2025 - 06 - 26);
-        let place = Place { province: province(), region: region() };
-        let none = NoCapacityError { depot: depot(), place, vehicle: Vehicle::Motorbike, day };
+        let none = NoCapacityError { depot: depot(), province: province(), vehicle: Vehicle::Motorbike, day };
         assert_eq!(fit(&capacity, priced(1_000, day)).err(), Some(NotFitted::NoCapacity(none)));
     }
 
@@ -194,7 +230,7 @@ mod tests {
     #[test]
     fn a_sum_past_u64_does_not_fit_even_a_room_of_u64_max() {
         let endless = Schedule::new(board(Some(u64::MAX), 0), BTreeMap::new());
-        let mut capacity = Capacity::new(endless, &merger(), &[depot()]).unwrap();
+        let mut capacity = Capacity::new(endless, &merger(), [depot()]).unwrap();
         let day = date!(2025 - 06 - 26);
         let mut pickup = || Date::from(book(&mut capacity, fitted(u64::MAX - 1, day)).unwrap().pickup);
         assert_eq!(pickup(), day);
@@ -207,8 +243,12 @@ mod tests {
             board(Some(60_000), 500_000),
             BTreeMap::from([(date!(2025 - 06 - 28), board(None, 500_000))]),
         );
-        let place = Place { province: province(), region: region() };
-        let leaves = NoCapacityError { depot: depot(), place, vehicle: Vehicle::Motorbike, day: date!(2025 - 06 - 28) };
-        assert_eq!(Capacity::new(boards, &merger(), &[depot()]).err(), Some(leaves));
+        let leaves = NoCapacityError {
+            depot: depot(),
+            province: province(),
+            vehicle: Vehicle::Motorbike,
+            day: date!(2025 - 06 - 28),
+        };
+        assert_eq!(Capacity::new(boards, &merger(), [depot()]).err(), Some(leaves));
     }
 }

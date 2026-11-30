@@ -1,4 +1,4 @@
-//! Substrate, time: dates and spans, and `Schedule`, the effective periods of a dated fact (spec 2.1). No text: the wire format lives in `quote_service::edge::text`. What is in force on a day is `rules`.
+//! Substrate, time: dates and spans, and `Schedule`, the effective periods of a dated fact (spec 2.1). The pickup and promised dates are `dispatch`'s, the stage that makes them. No text: the wire format lives in `quote_service::edge::text`. What is in force on a day is `rules`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,38 +34,9 @@ impl Days {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct OrderDate(pub Date);
 
-/// The day an order is picked up: the first day from its order date on with room (`TakeCapacity::take`, the only maker). Outside the core it reads as a `Date` (`From`), never the other way.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct PickupDate(pub(crate) Date);
-
-/// The day a parcel is promised to arrive: its pickup, plus transit, plus any extra days for distance. Only `PickupDate::promise` makes one; it reads as a `Date` (`From`), never the other way.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct PromisedDeliveryDate(Date);
-
-impl PickupDate {
-    pub fn promise(self, transit: Days, extra_days: Days) -> Result<PromisedDeliveryDate, OutOfCalendarError> {
-        let PickupDate(day) = self;
-        Ok(PromisedDeliveryDate(extra_days.after(transit.after(day)?)?))
-    }
-}
-
 impl From<OrderDate> for Date {
     fn from(order: OrderDate) -> Date {
         let OrderDate(day) = order;
-        day
-    }
-}
-
-impl From<PickupDate> for Date {
-    fn from(pickup: PickupDate) -> Date {
-        let PickupDate(day) = pickup;
-        day
-    }
-}
-
-impl From<PromisedDeliveryDate> for Date {
-    fn from(promised: PromisedDeliveryDate) -> Date {
-        let PromisedDeliveryDate(day) = promised;
         day
     }
 }

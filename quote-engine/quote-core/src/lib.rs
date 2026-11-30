@@ -1,6 +1,6 @@
-/*! The functional core: no IO and no names. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`book(&mut Capacity, ..)`); reaching outside the arguments is not.
+/*! The functional core: no IO. The data's own tables live here (`geo::Geo`), kept as the files spell them; names are looked up as `NormalizedName`s (spec 2.2, `quote_utils::name`), and every value owns what it holds. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`book(&mut Capacity, ..)`); reaching outside the arguments is not.
 
-The data comes in three layers, each built on the ones before. Substrate never changes: depots, the places they sit in before and after the merger, and roads (`geo`), days (`calendar`). Containers group it in time: effective periods (`calendar::Schedule`). Facts live inside the containers: fees per lane and dated rules (`rules`), capacity per province or region and day, and what this run has used of it (`capacity`).
+The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Containers group it in time: effective periods (`calendar::Schedule`). Facts live inside the containers: fees per lane and dated rules (`rules`), capacity per province or region and day, and what this run has used of it (`capacity`).
 
 Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`Shipment::new`: `Request → Shipment`; `pricing::price`: `Shipment → Priced`; `dispatch::fit`: `Priced → Fitted`; `dispatch::book`: `Fitted → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
 */
@@ -127,6 +127,12 @@ pub fn process(
     Ok(book(capacity, fitted)?)
 }
 
+/// A name as a test's literal, normalised: what the edge hands over for an input name.
+#[cfg(test)]
+pub(crate) fn normalized(name: &str) -> quote_utils::name::NormalizedName {
+    quote_utils::name::NormalizedName::from(name)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashMap};
@@ -138,30 +144,43 @@ mod tests {
     use super::*;
     use calendar::OrderDate;
     use capacity::{Capacity, CapacityBoard};
-    use geo::{Address, Depot, DepotId, DistrictId, Place, ProvinceId, RegionId};
+    use geo::Address;
+    use geo::build::{MappingRow, ProvinceRow};
     use pricing::Field;
     use rules::{Blocks, DistanceRule, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Service, SurchargeRule};
 
     /** The whole flow on order-0001 of the worked examples: 1,500 g from Bình Dương to Hồ Chí Minh on 2025-06-30. A tutorial: it builds every input from public constructors, the way `load` and the edge do.
 
-    The world: two depots, each its own province until the merger, in one region, the real `fees.json` and first fuel board, merger on 07-01 and roads from 09-01, so this order reads old addresses and picks its vehicle by lane. The spec's answer: SAME_REGION, base 35,000, surcharge 1,050, total 36,000, pickup 06-30, promised 07-02.
+    The world: two provinces, each its own depot, in one region, Bình Dương joining Hồ Chí Minh at the merger, the real `fees.json` and first fuel board, merger on 07-01 and roads from 09-01, so this order reads old addresses and picks its vehicle by lane. The spec's answer: SAME_REGION, base 35,000, surcharge 1,050, total 36,000, pickup 06-30, promised 07-02.
     */
     #[test]
     fn process_prices_quotes_and_books_order_0001() {
-        // The tables, built once per run.
-        let (binh_duong, ho_chi_minh) = (ProvinceId::new(0).unwrap(), ProvinceId::new(1).unwrap());
-        let south = RegionId::new(0).unwrap();
+        // The tables, built once per run, from rows as the files spell them.
+        let provinces =
+            [ProvinceRow { name: "Bình Dương", region: "Nam" }, ProvinceRow { name: "Hồ Chí Minh", region: "Nam" }];
+        let row = |old_province, old_district, old_ward, new_ward| MappingRow {
+            old_province,
+            old_district,
+            old_ward,
+            new_province: "Hồ Chí Minh",
+            new_ward,
+        };
+        let mapping = [
+            row("Bình Dương", "Thủ Dầu Một", "Phú Cường", "Thủ Dầu Một"),
+            row("Hồ Chí Minh", "Quận 1", "Bến Nghé", "Sài Gòn"),
+        ];
+        let geo = Geo::build(&provinces, &mapping, &[]).unwrap(); // Bình Dương joins Hồ Chí Minh; no roads
+        let (binh_duong, ho_chi_minh) = (
+            geo.provinces.query(&normalized("Bình Dương")).unwrap(),
+            geo.provinces.query(&normalized("Hồ Chí Minh")).unwrap(),
+        );
+        let south = geo.regions.query("Nam").unwrap();
         let posted = Posted::Board(FuelBoard { petrol: Dong(21_507), diesel: Dong(19_707) });
         let fuel = Schedule::new(Posted::NotYet, BTreeMap::from([(date!(2025 - 06 - 26), posted)]));
         let rule = DistanceRule::new(Km(100), NonZeroU32::new(200).unwrap());
         let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(date!(2025 - 09 - 01), Routing::ByRoad(rule))]));
-        let place = |province| Place { province, region: south };
-        let depot = |i, legacy, current| Depot { id: DepotId::new(i).unwrap(), legacy, current };
-        let bd = depot(0, place(binh_duong), place(ho_chi_minh)); // Bình Dương joins Hồ Chí Minh
-        let hcm = depot(1, place(ho_chi_minh), place(ho_chi_minh));
         let addressing =
             Schedule::new(Addressing::Legacy, BTreeMap::from([(date!(2025 - 07 - 01), Addressing::Current)]));
-        let geo = Geo::new(2, &[]).unwrap();
         let service = |first, extra, vehicle, transit| Service {
             first_block_fee: Dong(first),
             per_extra_block_fee: Dong(extra),
@@ -185,13 +204,18 @@ mod tests {
         let motorbike = HashMap::from([(binh_duong, Grams(60_000)), (ho_chi_minh, Grams(60_000))]);
         let board = CapacityBoard::new(motorbike, HashMap::from([(south, Grams(500_000))]));
         let boards = Schedule::new(board, BTreeMap::new()); // one board, so it covers every day
-        let mut capacity = Capacity::new(boards, &addressing, &[bd, hcm]).unwrap();
+        let mut capacity = Capacity::new(boards, &addressing, geo.depots.all()).unwrap();
 
-        // The order, as the edge builds it from JSON: every lookup made, nothing judged. This world has no mapping rows, so both wards are unknown; before the merger no check reads them.
+        // The order, as the edge builds it from JSON: names normalised, nothing looked up. Before the merger no check reads the wards.
+        let end = |province, district, ward| Address {
+            province: normalized(province),
+            district: Some(normalized(district)),
+            ward: Some(normalized(ward)),
+        };
         let request = Request {
             day: OrderDate(date!(2025 - 06 - 30)),
-            from: Address::UnknownWard { depot: bd, district: DistrictId::new(0) }, // Bình Dương, Thủ Dầu Một
-            to: Address::UnknownWard { depot: hcm, district: DistrictId::new(1) }, // Hồ Chí Minh, Quận 1: another district
+            from: end("Bình Dương", "Thủ Dầu Một", "Phú Cường"),
+            to: end("TP Hồ Chí Minh", "Q.1", "Bến Nghé"), // another district
             weight: Field::Positive(NonZeroU64::new(1500).unwrap()),
             dims: [Field::Absent; 3],
         };

@@ -1,83 +1,64 @@
-/*! Substrate, space: depots, the provinces and regions they sit in, their addresses, and the roads between them. All fixed at load.
+/*! Substrate, space: the provinces, regions, depots and wards of the data, their names, and the roads between the depots. All fixed at load, with no dates: the merger's date is `Schedule<Addressing>`'s, and `Geo` answers for both sides of it.
 
-Every depot sits in two places: its `legacy` one before the merger and its `current` one from it on (spec 2.4). Code that knows which applies reads that one; nothing here knows the merger date. The order date picks the checks and the lane (`Shipment::new`, `Leg::legacy` or `Leg::current`), the pickup day the room (`dispatch`). So an order dated before the merger that slips past it is priced by its legacy places and picked up by its current ones (spec 2.4 rule 6).
+One list of names, provinces.json, gives both the provinces and the depots: each row is a province, and the depot named after it. Before the merger every depot is its own province (63); from it on, it sits in the province mapping.csv moves it to (34, among the same names). Every depot so sits in two provinces, `legacy` and `current` (spec 2.4). Code that knows which applies reads that one. The order date picks the checks and the lane (`Shipment::new`, `Leg::legacy` or `Leg::current`), the pickup day the room (`dispatch`). So an order dated before the merger that slips past it is priced by its legacy places and picked up by its current ones (spec 2.4 rule 6).
+
+The values (`Province`, `Region`, `Ward`, `Depot`) are small and `Copy`, and carry their identity: a private id that only `Geo` reads, to index its tables. Callers never hold a raw id: each part of `Geo` answers either by name (`query`: the lookups that can miss, and those misses are the input's: UNKNOWN_PROVINCE, UNKNOWN_WARD, UNKNOWN_NEW_ADDRESS) or by a value it gave out (cannot miss). Ids are minted only by `Geo::build` (`geo::build`), each with its row.
+
+The data is kept as the files spell it. Normalised names (spec 2.2, `quote_utils::name`) only index it: a query takes a `NormalizedName`, finds the row, and the row still reads as the file has it.
 */
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-use std::fmt::{self, Debug};
-use std::num::TryFromIntError;
+use std::collections::HashMap;
+use std::num::{NonZeroU8, NonZeroU16, NonZeroU32, TryFromIntError};
+
+use quote_utils::name::NormalizedName;
+
+use table::{Id, Table};
 
 use super::Km;
 
-// ---- Depots: the invariant place across the merger, and where each sits
+pub mod build;
+mod table;
 
-/// `DepotId(i)` is the `i`-th name of provinces.json, an old province: a stable name and a node of the road graph.
+// ---- The values: small, Copy, each with its identity inside
+
+/// A region of regions.json. It keys truck capacity.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct DepotId(u16);
-
-impl DepotId {
-    /// Fails past the last id a `u16` holds: the loader stops there.
-    pub fn new(i: usize) -> Result<Self, TryFromIntError> {
-        u16::try_from(i).map(DepotId)
-    }
-    pub fn index(self) -> usize {
-        let DepotId(i) = self;
-        i as usize
-    }
+pub struct Region {
+    id: RegionId,
 }
 
-/// A province, as provinces.json names it: `ProvinceId(i)` is the `i`-th name. Legacy and current places use different subsets of the names.
+/// A province of provinces.json, with its region: a province without one is not data. Legacy places use all 63; current places the 34 the merger keeps.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ProvinceId(u16);
+pub struct Province {
+    id: ProvinceId,
+    region: Region,
+}
 
-/// A region, numbered in order of first appearance as regions.json is read in provinces.json order. It keys truck capacity.
+impl Province {
+    pub fn region(self) -> Region {
+        self.region
+    }
+}
+
+/// A ward of the mapping's new side.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct RegionId(u8);
-
-impl ProvinceId {
-    /// Fails past the last id a `u16` holds: the loader stops there.
-    pub fn new(i: usize) -> Result<Self, TryFromIntError> {
-        u16::try_from(i).map(ProvinceId)
-    }
-    pub fn index(self) -> usize {
-        let ProvinceId(i) = self;
-        i as usize
-    }
+pub struct Ward {
+    id: WardId,
 }
 
-impl RegionId {
-    /// Fails past the last id a `u8` holds: the loader stops there.
-    pub fn new(i: usize) -> Result<Self, TryFromIntError> {
-        u8::try_from(i).map(RegionId)
-    }
-    pub fn index(self) -> usize {
-        let RegionId(i) = self;
-        i as usize
-    }
-}
+/** A depot (spec 2.5): where it sits before and after the merger. Its identity is its own row of provinces.json, which is its legacy province: every depot is its own province before the merger. The lane, the road distance and the room all start from one, and it travels with the order.
 
-/// Where a depot sits: its province, and that province's region. Both always: a province without a region is not data a depot can hold.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Place {
-    pub province: ProvinceId,
-    pub region: RegionId,
-}
-
-/** A depot (spec 2.5): its id, and where it sits before and after the merger. Before, every depot is its own province (63); from the merger, the 34 provinces of mapping.csv.
-
-The lane, the road distance and the room all start from a depot. Lanes and room read one of its places; which one is the caller's to say.
+Lanes and room read one of its provinces; which one is the caller's to say.
 */
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Depot {
-    pub id: DepotId,
-    /// Where it sits before the merger.
-    pub legacy: Place,
-    /// Where it sits from the merger on.
-    pub current: Place,
+    /// Where it sits before the merger: its own row.
+    pub legacy: Province,
+    /// Where it sits from the merger on: the province mapping.csv moves it to, or its own row if no row of the mapping names it.
+    pub current: Province,
 }
 
-/// A side of the merger (spec 2.4): which of a depot's two places applies on a day. A `Schedule<Addressing>` keeps it by day: the order day picks the checks (`Shipment::new`), each pickup day the room (`Capacity`).
+/// A side of the merger (spec 2.4): which of a depot's two provinces applies on a day. A `Schedule<Addressing>` keeps it by day: the order day picks the checks (`Shipment::new`), each pickup day the room (`Capacity`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Addressing {
     Legacy,
@@ -86,7 +67,7 @@ pub enum Addressing {
 
 impl Addressing {
     /// Where `d` sits on this side of the merger.
-    pub fn place(self, d: Depot) -> Place {
+    pub fn province(self, d: Depot) -> Province {
         match self {
             Addressing::Legacy => d.legacy,
             Addressing::Current => d.current,
@@ -94,129 +75,202 @@ impl Addressing {
     }
 }
 
-/// A district, meaningful only inside one order: the edge numbers the two districts of `from` and `to` so that equal names get equal ids. Districts are not in the data (only presence is checked before the merger), so there is no global table to intern them in.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct DistrictId(u8);
+// ---- Ids: private to geo, each indexing one table; minted only by `TableBuilder::insert`. 1-based, so an `Option` of a value costs nothing.
 
-/// A ward of mapping.csv.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct WardId(u32);
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct ProvinceId(NonZeroU16);
 
-impl DistrictId {
-    pub fn new(i: u8) -> Self {
-        DistrictId(i)
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct RegionId(NonZeroU8);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct WardId(NonZeroU32);
+
+impl Id for ProvinceId {
+    fn new(i: usize) -> Result<Self, TryFromIntError> {
+        NonZeroU16::try_from(u16::try_from(i + 1)?).map(ProvinceId)
+    }
+    fn index(self) -> usize {
+        let ProvinceId(n) = self;
+        usize::from(n.get() - 1)
     }
 }
 
-impl WardId {
-    /// Fails past the last id a `u32` holds: the loader stops there.
-    pub fn new(i: usize) -> Result<Self, TryFromIntError> {
-        u32::try_from(i).map(WardId)
+impl Id for RegionId {
+    fn new(i: usize) -> Result<Self, TryFromIntError> {
+        NonZeroU8::try_from(u8::try_from(i + 1)?).map(RegionId)
+    }
+    fn index(self) -> usize {
+        let RegionId(n) = self;
+        usize::from(n.get() - 1)
     }
 }
 
-// ---- Addresses as the edge looked them up: every lookup made, each outcome its own variant. Which one is a rejection, and on which side of the merger, is `Shipment::new`'s.
-
-/// One end of a request (spec 2.4, 2.5): with a district, in the old format, its province is its depot; without, in the new format, its depot is the one its mapping row came from.
-#[derive(Clone, Copy, Debug)]
-pub enum Address {
-    UnknownProvince,
-    OldFormat { depot: Depot, district: DistrictId, ward: WardId },
-    UnknownWard { depot: Depot, district: DistrictId },
-    NewFormat { depot: Depot, ward: WardId },
-    UnknownNewAddress,
+impl Id for WardId {
+    fn new(i: usize) -> Result<Self, TryFromIntError> {
+        NonZeroU32::try_from(u32::try_from(i + 1)?).map(WardId)
+    }
+    fn index(self) -> usize {
+        let WardId(n) = self;
+        (n.get() - 1) as usize
+    }
 }
 
-// ---- Roads
+// ---- Addresses: names as the input gives them, normalised by the edge (spec 2.2); looked up here, each when its check needs it
 
-/// Road distances between the depots. Nothing here changes with the date.
+/// One end of a request: its names, normalised and owned. With a district it is in the old format, without in the new (spec 2.4); absent and empty are both `None`. Plain data: nothing is looked up yet.
+#[derive(Clone, Debug)]
+pub struct Address {
+    pub province: NormalizedName,
+    pub district: Option<NormalizedName>,
+    pub ward: Option<NormalizedName>,
+}
+
+/// provinces.json has no province of the name. UNKNOWN_PROVINCE on every date, the first check after the fuel board.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnknownProvince;
+
+/// The mapping converts no old ward of the depot's district and ward. UNKNOWN_WARD from the merger on; before it, wards are not read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnknownWard;
+
+/// The province has no new ward of the name. UNKNOWN_NEW_ADDRESS from the merger on; before it, the missing district rejects it first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnknownNewAddress;
+
+/// No region of the name: only the loader asks, for capacity.json's truck keys.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnknownRegion;
+
+// ---- The map: one part per kind of thing
+
+/// A row of a table with a name: its value, and its name as the file spells it.
+struct Named<T> {
+    value: T,
+    name: String,
+}
+
+/** The geography of the data folder, built once and borrowed for the whole run, in five parts, one per kind of thing. Each part answers by name (`query`, can miss) or by a value it gave out (cannot miss).
+
+Not held: districts as things. Before the merger only a district's presence is checked and LOCAL compares two districts' names, listed or not, so the old pairs in `wards` are only the mapping's keys.
+*/
 pub struct Geo {
-    km: Vec<Vec<Option<Km>>>, // `km[a][b]`; `None` when no route joins them
+    pub provinces: Provinces,
+    pub regions: Regions,
+    pub depots: Depots,
+    pub wards: Wards,
+    pub roads: Roads,
 }
 
-/// The roads add up to more than `u32::MAX` km, so a route could pass `Km`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct RoadsTooLongError;
+/// provinces.json: every province, by normalised name.
+pub struct Provinces {
+    table: Table<NormalizedName, ProvinceId, Named<Province>>,
+}
 
-impl fmt::Display for RoadsTooLongError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the roads add up to more than 4,294,967,295 km")
+impl Provinces {
+    /// UNKNOWN_PROVINCE when provinces.json has no province of the name.
+    pub fn query(&self, name: &NormalizedName) -> Result<Province, UnknownProvince> {
+        self.table.get(name).map(|row| row.value).ok_or(UnknownProvince)
+    }
+
+    /// As provinces.json spells it. A depot's own name is its legacy province's.
+    pub fn name(&self, province: Province) -> &str {
+        &self.table[province.id].name
     }
 }
 
-impl std::error::Error for RoadsTooLongError {}
+/// regions.json: every region, by its name as spelled. No input names a region, so only data queries one, and data to data is an exact match.
+pub struct Regions {
+    table: Table<String, RegionId, Named<Region>>,
+}
 
-impl Geo {
-    /// One shortest-path search per depot, at load time. Roads go both ways. Fails when the roads add up to more than `u32::MAX` km: a shortest route uses each road at most once, so then no route, and no step of the search, can pass `Km`.
-    pub fn new(depots: usize, roads: &[(DepotId, DepotId, Km)]) -> Result<Self, RoadsTooLongError> {
-        roads.iter().try_fold(0u32, |sum, &(_, _, Km(km))| sum.checked_add(km)).ok_or(RoadsTooLongError)?;
-        let adj: Vec<Vec<(usize, Km)>> = (0..depots)
-            .map(|p| {
-                roads
-                    .iter()
-                    .filter_map(|&(a, b, km)| match (a.index() == p, b.index() == p) {
-                        (true, _) => Some((b.index(), km)),
-                        (_, true) => Some((a.index(), km)),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .collect();
-        Ok(Geo { km: (0..depots).map(|src| shortest_km(&adj, src)).collect() })
+impl Regions {
+    pub fn query(&self, name: &str) -> Result<Region, UnknownRegion> {
+        self.table.get(name).map(|row| row.value).ok_or(UnknownRegion)
     }
 
+    /// As regions.json spells it.
+    pub fn name(&self, region: Region) -> &str {
+        &self.table[region.id].name
+    }
+}
+
+/// Every depot: each province's row, read as a depot, in the provinces' order.
+pub struct Depots {
+    rows: Vec<Depot>, // by the province of the same row
+}
+
+impl Depots {
+    /// The depot of a province's row: an old-format address's province is its depot (spec 2.5 rule 1).
+    pub fn get(&self, province: Province) -> Depot {
+        self.rows[province.id.index()]
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = Depot> + '_ {
+        self.rows.iter().copied()
+    }
+}
+
+/// The mapping's wards: every new ward by its province and name, with the depot its old wards came from (spec 2.1: one old province per new ward), and the old wards each depot's district and ward convert to.
+pub struct Wards {
+    table: Table<(Province, NormalizedName), WardId, (Ward, Depot)>,
+    conversions: HashMap<(Depot, NormalizedName, NormalizedName), Ward>, // old district and ward of a depot → its new ward
+}
+
+impl Wards {
+    /// A new-format end's new ward, and the depot its old wards came from: the end's depot (spec 2.5 rule 1). UNKNOWN_NEW_ADDRESS when the province has no such ward, or the end has no ward. Takes the name: it becomes the key.
+    pub fn query(&self, province: Province, ward: Option<NormalizedName>) -> Result<(Depot, Ward), UnknownNewAddress> {
+        let Some(ward) = ward else { return Err(UnknownNewAddress) };
+        let &(found, depot) = self.table.get(&(province, ward)).ok_or(UnknownNewAddress)?;
+        Ok((depot, found))
+    }
+
+    /// The new ward an old-format end's district and ward became: the mapping row of its depot. UNKNOWN_WARD when the mapping has none, or the end has no ward. Takes the names: they become the key.
+    pub fn convert(
+        &self,
+        depot: Depot,
+        district: NormalizedName,
+        ward: Option<NormalizedName>,
+    ) -> Result<Ward, UnknownWard> {
+        let Some(ward) = ward else { return Err(UnknownWard) };
+        self.conversions.get(&(depot, district, ward)).copied().ok_or(UnknownWard)
+    }
+}
+
+/// roads.json: the road distance between every two depots, Dijkstra once per depot at load.
+pub struct Roads {
+    km: Vec<Vec<Option<Km>>>, // by the depots' own rows
+}
+
+impl Roads {
     /// `None` when no route joins them: NO_ROUTE once routing is by road.
-    pub fn km(&self, a: DepotId, b: DepotId) -> Option<Km> {
-        self.km[a.index()][b.index()]
+    pub fn km(&self, from: Depot, to: Depot) -> Option<Km> {
+        self.km[from.legacy.id.index()][to.legacy.id.index()]
     }
-}
-
-/// Dijkstra from `src` over an adjacency list. The same depot is 0 km. Private: its sums fit `u32` only because `Geo::new` checked the total.
-fn shortest_km(adj: &[Vec<(usize, Km)>], src: usize) -> Vec<Option<Km>> {
-    let mut dist: Vec<Option<Km>> = vec![None; adj.len()];
-    let mut heap = BinaryHeap::from([Reverse((0u32, src))]);
-    while let Some(Reverse((d, u))) = heap.pop() {
-        if dist[u].is_some() {
-            continue; // settled already
-        }
-        dist[u] = Some(Km(d));
-        for &(v, Km(w)) in &adj[u] {
-            if dist[v].is_none() {
-                heap.push(Reverse((d + w, v))); // within the total `new` checked
-            }
-        }
-    }
-    dist
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use table::{OnTwice, Refused, TableBuilder};
 
     #[test]
-    fn an_id_past_its_width_is_an_error() {
-        assert_eq!(RegionId::new(255), Ok(RegionId(255)));
-        assert!(RegionId::new(256).is_err());
-        assert!(ProvinceId::new(65_536).is_err());
-        assert!(DepotId::new(65_536).is_err());
+    fn a_table_past_its_id_width_is_an_error() {
+        let mut regions: TableBuilder<usize, RegionId, ()> = TableBuilder::new("regions", OnTwice::Refuse);
+        for i in 0..255 {
+            regions.insert(i, |_| ()).unwrap();
+        }
+        assert_eq!(regions.insert(255, |_| ()), Err(Refused::TooMany("regions"))); // a `NonZeroU8` numbers 255 regions
     }
 
     #[test]
-    fn roads_past_u32_km_stop_the_load() {
-        let p = |i| DepotId::new(i).unwrap();
-        let roads = [(p(0), p(1), Km(u32::MAX)), (p(1), p(2), Km(1))];
-        assert_eq!(Geo::new(3, &roads).err(), Some(RoadsTooLongError));
-    }
-
-    #[test]
-    fn takes_the_shortest_route_not_the_direct_road() {
-        // Bình Phước = 0, Đồng Nai = 1, Bình Dương = 2, an island = 3
-        let p = |i| DepotId::new(i).unwrap();
-        let roads = [(p(0), p(1), Km(120)), (p(0), p(2), Km(85)), (p(2), p(1), Km(25))];
-        let m = Geo::new(4, &roads).unwrap();
-        assert_eq!(m.km(p(0), p(1)), Some(Km(110)));
-        assert_eq!(m.km(p(1), p(0)), Some(Km(110)));
-        assert_eq!(m.km(p(3), p(3)), Some(Km(0)));
-        assert_eq!(m.km(p(3), p(0)), None);
+    fn a_key_twice_is_refused_or_keeps_the_first_row() {
+        let mut once: TableBuilder<&str, RegionId, &str> = TableBuilder::new("provinces", OnTwice::Refuse);
+        once.insert("hà nội", |_| "first").unwrap();
+        assert_eq!(once.insert("hà nội", |_| "second"), Err(Refused::Twice("provinces")));
+        let mut first: TableBuilder<&str, RegionId, &str> = TableBuilder::new("wards", OnTwice::KeepFirst);
+        let id = first.insert("tân hưng", |_| "from tân phong").unwrap();
+        assert_eq!(first.insert("tân hưng", |_| "from tân quy"), Ok(id)); // two old wards, one new ward
+        assert_eq!(first.finish().get("tân hưng"), Some(&"from tân phong"));
     }
 }

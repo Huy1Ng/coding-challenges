@@ -1,10 +1,11 @@
-# The functional core: ids, units and days in, prices and bookings out. No IO, so its only dependencies are pure: `time`, and `segtree` for the ledger.
+# The functional core: ids, units and days in, prices and bookings out. No IO, so its only dependencies are pure: `time`, `segtree` for the ledger, and `quote-utils` for the name rule.
 [package]
 name = "quote-core"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
+quote-utils.workspace = true
 segtree.workspace = true
 time.workspace = true
 

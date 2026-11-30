@@ -1,13 +1,15 @@
 /*! Spec 2.2: the input checks, lane, chargeable weight, base fee, surcharge and total, each its own step.
 
-The edge parses a line into a `Request` and judges nothing. `Shipment::new` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the side of the merger from `Addressing`, a province or ward from `Address`, the parcel from `Parcel::new`. Only the first failing check is printed, so the order is part of the answer.
+The edge parses a line into a `Request` and judges nothing. `Shipment::new` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the side of the merger from `Addressing`, a name from `Geo`, the parcel from `Parcel::new`. Each name is looked up when its check comes, so a pre-merger order never reads the mapping. Only the first failing check is printed, so the order is part of the answer.
 */
 
 use std::fmt;
 use std::num::NonZeroU64;
 
+use quote_utils::name::NormalizedName;
+
 use super::calendar::OrderDate;
-use super::geo::{Address, Addressing, Depot, DistrictId, Geo, WardId};
+use super::geo::{Address, Addressing, Depot, Geo, Province, UnknownNewAddress, UnknownProvince, UnknownWard, Ward};
 use super::leg::{Lane, Leg};
 use super::rules::{Blocks, Fees, FuelBoard, FuelRule, Routing, Service, SurchargeRule};
 use super::{Days, Dong, Grams, Km, Rejection, Vehicle};
@@ -118,8 +120,8 @@ impl Dims {
 
 // ---- Shipments
 
-/// One input line, parsed and looked up by the edge. Plain data: nothing trusts it until `Shipment::new` accepts it.
-#[derive(Clone, Copy, Debug)]
+/// One input line, parsed and its names normalised by the edge. Plain data: nothing trusts it until `Shipment::new` accepts it.
+#[derive(Clone, Debug)]
 pub struct Request {
     pub day: OrderDate,
     pub from: Address,
@@ -148,10 +150,29 @@ impl From<Rejection> for NotShippable {
     }
 }
 
-/// The two ends, once the side of the merger is known: the legacy leg is complete here; current ends are checked last.
+impl From<UnknownWard> for Rejection {
+    fn from(_unknown: UnknownWard) -> Rejection {
+        Rejection::UnknownWard
+    }
+}
+
+impl From<UnknownNewAddress> for Rejection {
+    fn from(_unknown: UnknownNewAddress) -> Rejection {
+        Rejection::UnknownNewAddress
+    }
+}
+
+/// UNKNOWN_PROVINCE.
+impl From<UnknownProvince> for NotShippable {
+    fn from(_unknown: UnknownProvince) -> NotShippable {
+        NotShippable::Rejected(Rejection::UnknownProvince)
+    }
+}
+
+/// The two ends, once the side of the merger is known: the legacy leg is complete here; current ends are looked up last.
 enum Pending {
     Legacy(Leg),
-    Current(Address, Address),
+    Current,
 }
 
 impl Shipment {
@@ -161,48 +182,36 @@ impl Shipment {
     */
     pub fn new(addressing: Addressing, geo: &Geo, request: Request) -> Result<Self, NotShippable> {
         let Request { day, from, to, weight, dims } = request;
-        known(from)?;
-        known(to)?;
+        let (from, to) = ((geo.provinces.query(&from.province)?, from), (geo.provinces.query(&to.province)?, to));
         let pending = match addressing {
-            Addressing::Legacy => Pending::Legacy(Leg::legacy(geo, legacy(from)?, legacy(to)?)),
-            Addressing::Current => Pending::Current(from, to),
+            Addressing::Legacy => Pending::Legacy(Leg::legacy(geo, legacy(geo, &from)?, legacy(geo, &to)?)),
+            Addressing::Current => Pending::Current,
         };
         let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(NotShippable::WeightOverflow)?;
         let leg = match pending {
             Pending::Legacy(leg) => leg,
-            Pending::Current(from, to) => Leg::current(geo, current(from)?, current(to)?),
+            Pending::Current => Leg::current(geo, current(geo, from)?, current(geo, to)?),
         };
         Ok(Shipment { day, leg, chargeable })
     }
 }
 
-/// UNKNOWN_PROVINCE when provinces.json has no such name.
-fn known(address: Address) -> Result<(), Rejection> {
-    match address {
-        Address::UnknownProvince => Err(Rejection::UnknownProvince),
-        Address::OldFormat { .. }
-        | Address::UnknownWard { .. }
-        | Address::NewFormat { .. }
-        | Address::UnknownNewAddress => Ok(()),
-    }
+/// Before the merger: the depot and district; the ward is not read. MISSING_DISTRICT for a new-format address, known or not.
+fn legacy<'a>(geo: &Geo, end: &'a (Province, Address)) -> Result<(Depot, &'a NormalizedName), Rejection> {
+    let (province, address) = end;
+    let district = address.district.as_ref().ok_or(Rejection::MissingDistrict)?;
+    Ok((geo.depots.get(*province), district))
 }
 
-/// Before the merger: the depot and district. MISSING_DISTRICT for a new-format address.
-fn legacy(address: Address) -> Result<(Depot, DistrictId), Rejection> {
-    match address {
-        Address::OldFormat { depot, district, .. } | Address::UnknownWard { depot, district } => Ok((depot, district)),
-        Address::NewFormat { .. } | Address::UnknownNewAddress => Err(Rejection::MissingDistrict),
-        Address::UnknownProvince => Err(Rejection::UnknownProvince),
-    }
-}
-
-/// From the merger on: the depot and the ward of the mapping. UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS when the mapping has none.
-fn current(address: Address) -> Result<(Depot, WardId), Rejection> {
-    match address {
-        Address::OldFormat { depot, ward, .. } | Address::NewFormat { depot, ward } => Ok((depot, ward)),
-        Address::UnknownWard { .. } => Err(Rejection::UnknownWard),
-        Address::UnknownNewAddress => Err(Rejection::UnknownNewAddress),
-        Address::UnknownProvince => Err(Rejection::UnknownProvince),
+/// From the merger on: the depot and the new ward. With a district, the province is the depot and the mapping converts the old ward (UNKNOWN_WARD); without, the province's new ward leads to the depot it came from (UNKNOWN_NEW_ADDRESS). The last check, so it takes the end: its names become the lookup keys.
+fn current(geo: &Geo, end: (Province, Address)) -> Result<(Depot, Ward), Rejection> {
+    let (province, Address { district, ward, .. }) = end;
+    match district {
+        Some(district) => {
+            let depot = geo.depots.get(province);
+            Ok((depot, geo.wards.convert(depot, district, ward)?))
+        }
+        None => Ok(geo.wards.query(province, ward)?),
     }
 }
 
@@ -369,7 +378,7 @@ mod tests {
     use time::macros::date;
 
     use super::*;
-    use crate::geo::{DepotId, DistrictId, Place, ProvinceId, RegionId};
+    use crate::geo::build::tests::rows;
     use crate::rules::{Fuel, FuelRules, Lanes};
 
     fn n(x: u64) -> NonZeroU64 {
@@ -438,11 +447,10 @@ mod tests {
         let surcharge = SurchargeRule { per_step: 0, cap: 0 };
         let fees = Fees { blocks: Blocks::new(Grams(1000), n(500)), lanes, fuel, surcharge };
         let board = FuelBoard { petrol: Dong(0), diesel: Dong(0) };
-        let place = Place { province: ProvinceId::new(0).unwrap(), region: RegionId::new(0).unwrap() };
-        let depot = Depot { id: DepotId::new(0).unwrap(), legacy: place, current: place };
-        let here = (depot, DistrictId::new(0));
+        let geo = Geo::build(&rows(&["hồ chí minh"], "nam"), &[], &[]).unwrap();
+        let district = crate::normalized("Quận 1");
+        let here = (geo.depots.get(geo.provinces.query(&crate::normalized("hồ chí minh")).unwrap()), &district);
         let day = OrderDate(date!(2025 - 06 - 30));
-        let geo = Geo::new(1, &[]).unwrap();
         let shipment = Shipment { day, leg: Leg::legacy(&geo, here, here), chargeable: ChargeableGrams(n(1)) }; // LOCAL
         assert_eq!(
             price(&fees, board, Routing::ByLane, shipment).err(),

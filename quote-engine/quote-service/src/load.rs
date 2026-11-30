@@ -1,9 +1,8 @@
-/*! The shell that reads the data folder once and compiles it into one part per core concern (ids only) and a `Places` (names, for the edge).
+/*! The shell that reads the data folder once and compiles it into one part per core concern. Files are read and their rows handed over as the files spell them; the core builds its tables from the rows (`Geo::build`) and every name in capacity.json is looked up there.
 
 A data folder that breaks the spec's promises stops the engine here, before the first order.
 */
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Debug};
 use std::fs;
@@ -13,17 +12,17 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::edge::name::normalise;
-use crate::edge::places::{Named, Places, Ward};
 use crate::edge::text::Ymd;
 use quote_core::calendar::Schedule;
 use quote_core::capacity::{Capacity, CapacityBoard, NoCapacityError};
-use quote_core::geo::{Addressing, Depot, DepotId, Geo, Place, ProvinceId, RegionId, WardId};
+use quote_core::geo::build::{MappingRow, ProvinceRow, Road};
+use quote_core::geo::{Addressing, Geo, Province, Region};
 use quote_core::leg::Lane;
 use quote_core::rules::{
     Blocks, DistanceRule, Fees, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Posted, Routing, Service, SurchargeRule,
 };
 use quote_core::{Days, Dong, Grams, Km, Vehicle};
+use quote_utils::name::NormalizedName;
 use time::Date;
 
 #[derive(Debug)]
@@ -44,71 +43,68 @@ fn fail<T>(msg: impl Into<String>) -> Result<T> {
     Err(LoadError(msg.into()))
 }
 
-/// Everything in the data folder that a run only reads, compiled: one part per core concern, plus the edge's names. The core never sees this bundle, only its parts.
+/// Everything in the data folder that a run only reads, compiled: one part per core concern. The core never sees this bundle, only its parts.
 pub struct DataFolder {
     pub fees: Fees,
     pub fuel: Schedule<Posted>,
     pub addressing: Schedule<Addressing>,
     pub routing: Schedule<Routing>,
     pub geo: Geo,
-    pub places: Places,
 }
 
 /// The data folder, and the capacity it gives a run, with nothing used yet. Apart, since a run changes the capacity and only reads the rest.
 pub fn load(dir: &Path) -> Result<(DataFolder, Capacity)> {
     let names: Vec<String> = json(dir, "provinces.json")?;
-    let mut provinces = HashMap::new();
-    let mut rows = Vec::with_capacity(names.len());
-    for (i, name) in names.iter().enumerate() {
-        let row = Named::new(i).map_err(|e| LoadError(format!("provinces.json: more than {i} provinces: {e}")))?;
-        if provinces.insert(normalise(name), row).is_some() {
-            return fail(format!("provinces.json: {name} twice"));
-        }
-        rows.push(row);
-    }
+    let region_of: HashMap<String, String> = json(dir, "regions.json")?;
+    let regions = names
+        .iter()
+        .map(|p| region_of.get(p).ok_or_else(|| LoadError(format!("regions.json: no region for {p}"))))
+        .collect::<Result<Vec<&String>>>()?;
+    let provinces: Vec<ProvinceRow> =
+        names.iter().zip(&regions).map(|(name, region)| ProvinceRow { name, region }).collect();
+    let Mapping { merger, rows } = mapping(&read(dir, "mapping.csv")?)?;
+    let mapping: Vec<MappingRow> = rows
+        .iter()
+        .map(|[op, od, ow, np, nw]| MappingRow {
+            old_province: op,
+            old_district: od,
+            old_ward: ow,
+            new_province: np,
+            new_ward: nw,
+        })
+        .collect();
+    let roads = roads(json(dir, "roads.json")?)?;
+    let edges: Vec<Road> = roads.edges.iter().map(|(from, to, km)| Road { from, to, km: *km }).collect();
+    let geo = Geo::build(&provinces, &mapping, &edges).map_err(|e| LoadError(e.to_string()))?;
+
     let province = |name: &str| {
-        provinces.get(&normalise(name)).copied().ok_or_else(|| LoadError(format!("unknown province {name}")))
+        geo.provinces.query(&NormalizedName::from(name)).map_err(|_| LoadError(format!("unknown province {name}")))
     };
-
-    let Regions { region_of, ids: regions, names: region_names } = regions(&names, json(dir, "regions.json")?)?;
-    let region = |name: &str| regions.get(name).copied().ok_or_else(|| LoadError(format!("unknown region {name}")));
-
+    let region = |name: &str| geo.regions.query(name).map_err(|_| LoadError(format!("unknown region {name}")));
     let fees = fees(json(dir, "fees.json")?)?;
     let fuel = fuel_boards(json(dir, "fuel-prices.json")?)?;
-    let mapping = mapping(&read(dir, "mapping.csv")?, &province)?;
-    let capacity = capacity(json(dir, "capacity.json")?, &province, &region)?;
-    let roads = roads(json(dir, "roads.json")?, &province)?;
+    let boards = capacity(json(dir, "capacity.json")?, &province, &region)?;
 
-    let Mapping { merger, merge_into, old_wards, new_wards } = mapping;
-    // Every depot has a place on both sides of the merger, so the core never meets a province without a region.
-    let place = |province: ProvinceId| -> Result<Place> {
-        let Some(&region) = region_of.get(province.index()) else {
-            return fail(format!("regions.json: no region for province {}", province.index()));
-        };
-        Ok(Place { province, region })
-    };
-    let depots: Vec<Depot> = rows
-        .iter()
-        .map(|n| {
-            let legacy = place(n.province())?; // every depot is its own province
-            let current = place(merge_into.get(&n.depot()).copied().unwrap_or(n.province()))?; // kept by the merger: itself
-            Ok(Depot { id: n.depot(), legacy, current })
-        })
-        .collect::<Result<_>>()?;
     let addressing = Schedule::new(Addressing::Legacy, BTreeMap::from([(merger, Addressing::Current)]));
     let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(roads.from, Routing::ByRoad(roads.rule))]));
-    let geo = Geo::new(names.len(), &roads.edges).map_err(|e| LoadError(format!("roads.json: {e}")))?;
-    let capacity = Capacity::new(capacity, &addressing, &depots);
-    let places = Places { provinces, depots, old_wards, new_wards, province_names: names, region_names };
-    let capacity = capacity.map_err(|e @ NoCapacityError { depot, day, .. }| {
-        LoadError(format!(
-            "capacity.json: from {}, {} has no capacity: {} is not on the board (spec 2.1: each board is complete)",
-            Ymd(day),
-            places.depot_name(depot.id),
-            places.room_name(&e)
-        ))
-    })?;
-    Ok((DataFolder { fees, fuel, addressing, routing, geo, places }, capacity))
+    let capacity =
+        Capacity::new(boards, &addressing, geo.depots.all()).map_err(|e @ NoCapacityError { depot, day, .. }| {
+            LoadError(format!(
+                "capacity.json: from {}, {} has no capacity: {} is not on the board (spec 2.1: each board is complete)",
+                Ymd(day),
+                geo.provinces.name(depot.legacy),
+                room_name(&geo, &e)
+            ))
+        })?;
+    Ok((DataFolder { fees, fuel, addressing, routing, geo }, capacity))
+}
+
+/// The province (motorbike) or region (truck) with no capacity: the one the error's place names, as its file spells it.
+pub fn room_name<'g>(geo: &'g Geo, e: &NoCapacityError) -> &'g str {
+    match e.vehicle {
+        Vehicle::Motorbike => geo.provinces.name(e.province),
+        Vehicle::Truck => geo.regions.name(e.province.region()),
+    }
 }
 
 fn read(dir: &Path, file: &str) -> Result<String> {
@@ -137,35 +133,6 @@ fn boards<T>(file: &str, boards: impl IntoIterator<Item = Result<(Date, T)>>) ->
 
 fn kg(kg: u64) -> Result<Grams> {
     kg.checked_mul(1000).map(Grams).ok_or_else(|| LoadError(format!("{kg} kg is too large")))
-}
-
-/// regions.json, numbered in provinces.json order, so ids do not depend on hashing.
-struct Regions {
-    region_of: Vec<RegionId>,       // entry `i` is the region of province `i`
-    ids: HashMap<String, RegionId>, // by name
-    names: Vec<String>,             // by id
-}
-
-fn regions(provinces: &[String], of: HashMap<String, String>) -> Result<Regions> {
-    let mut ids = HashMap::new();
-    let mut names = Vec::new();
-    let mut region_of = Vec::with_capacity(provinces.len());
-    for p in provinces {
-        let Some(r) = of.get(p) else {
-            return fail(format!("regions.json: no region for {p}"));
-        };
-        let id = match ids.entry(r.clone()) {
-            Entry::Occupied(e) => *e.get(),
-            Entry::Vacant(e) => {
-                let id = RegionId::new(names.len())
-                    .map_err(|err| LoadError(format!("regions.json: more than {} regions: {err}", names.len())))?;
-                names.push(r.clone());
-                *e.insert(id)
-            }
-        };
-        region_of.push(id);
-    }
-    Ok(Regions { region_of, ids, names })
 }
 
 #[derive(Deserialize)]
@@ -269,11 +236,11 @@ struct CapacityFile {
 
 fn capacity(
     files: Vec<CapacityFile>,
-    province: &impl Fn(&str) -> Result<Named>,
-    region: &impl Fn(&str) -> Result<RegionId>,
+    province: &impl Fn(&str) -> Result<Province>,
+    region: &impl Fn(&str) -> Result<Region>,
 ) -> Result<Schedule<CapacityBoard>> {
     let board = |b: CapacityFile| -> Result<(Date, CapacityBoard)> {
-        let motorbike = b.motorbike_kg_per_day.into_iter().map(|(name, n)| Ok((province(&name)?.province(), kg(n)?)));
+        let motorbike = b.motorbike_kg_per_day.into_iter().map(|(name, n)| Ok((province(&name)?, kg(n)?)));
         let truck = b.truck_kg_per_day.into_iter().map(|(name, n)| Ok((region(&name)?, kg(n)?)));
         let board = CapacityBoard::new(motorbike.collect::<Result<_>>()?, truck.collect::<Result<_>>()?);
         Ok((day(&b.effective_from)?, board))
@@ -285,18 +252,14 @@ fn capacity(
     Ok(Schedule::new(first, later)) // the first board also covers the days before it
 }
 
+/// mapping.csv: its one date, and its rows as the file spells them: old province, district and ward, new province and ward. What the rows mean is `Geo::build`'s.
 struct Mapping {
     merger: Date,
-    merge_into: HashMap<DepotId, ProvinceId>, // depot → its current province; only depots with rows
-    old_wards: HashMap<DepotId, HashMap<String, HashMap<String, Ward>>>,
-    new_wards: HashMap<ProvinceId, HashMap<String, Ward>>,
+    rows: Vec<[String; 5]>,
 }
 
-/** mapping.csv: the current provinces and wards. The spec promises one new province per old province and one old province per new ward: the mapping is a function. Taken at its word: the first row for each key wins, nothing is checked.
-
-A second `effective_from` would be a second redraw, and a depot has only two places (`geo::Depot`), so it stops the load rather than being dropped.
-*/
-fn mapping(csv: &str, province: &impl Fn(&str) -> Result<Named>) -> Result<Mapping> {
+/// A second `effective_from` would be a second redraw, and a depot has only two places (`geo::Depot`), so it stops the load rather than being dropped.
+fn mapping(csv: &str) -> Result<Mapping> {
     let mut lines = csv.lines().filter(|l| !l.trim().is_empty());
     let header: Vec<&str> = lines.next().unwrap_or_default().split(',').map(str::trim).collect();
     let col = |name: &str| {
@@ -312,41 +275,27 @@ fn mapping(csv: &str, province: &impl Fn(&str) -> Result<Named>) -> Result<Mappi
     ];
 
     let mut merger = None;
-    let mut merge_into: HashMap<DepotId, ProvinceId> = HashMap::new();
-    let mut new_wards: HashMap<ProvinceId, HashMap<String, Ward>> = HashMap::new();
-    let mut old_wards: HashMap<DepotId, HashMap<String, HashMap<String, Ward>>> = HashMap::new();
-    let mut ward_count = 0;
-
+    let mut rows = Vec::new();
     for line in lines {
         let f: Vec<&str> = line.split(',').map(str::trim).collect();
         if f.len() != header.len() {
             return fail(format!("mapping.csv: bad row {line}"));
         }
         let field = |i: usize| f.get(i).copied().ok_or_else(|| LoadError(format!("mapping.csv: bad row {line}")));
-        let [op, od, ow, np, nw, eff] = [field(op)?, field(od)?, field(ow)?, field(np)?, field(nw)?, field(eff)?];
-        let (old_p, new_p, date) = (province(op)?.depot(), province(np)?.province(), day(eff)?);
+        let date = day(field(eff)?)?;
         if *merger.get_or_insert(date) != date {
             return fail(format!(
-                "mapping.csv: a second effective_from {eff}: a second redraw needs code (geo::Depot)"
+                "mapping.csv: a second effective_from {}: a second redraw needs code (geo::Depot)",
+                Ymd(date)
             ));
         }
-        merge_into.entry(old_p).or_insert(new_p);
-        let ward = match new_wards.entry(new_p).or_default().entry(normalise(nw)) {
-            Entry::Occupied(e) => *e.get(),
-            Entry::Vacant(e) => {
-                let id = WardId::new(ward_count)
-                    .map_err(|e| LoadError(format!("mapping.csv: more than {ward_count} wards: {e}")))?;
-                ward_count += 1;
-                *e.insert(Ward { depot: old_p, id })
-            }
-        };
-        old_wards.entry(old_p).or_default().entry(normalise(od)).or_default().insert(normalise(ow), ward);
+        rows.push([field(op)?, field(od)?, field(ow)?, field(np)?, field(nw)?].map(str::to_owned));
     }
 
     let Some(merger) = merger else {
         return fail("mapping.csv: no rows, so no merger date");
     };
-    Ok(Mapping { merger, merge_into, old_wards, new_wards })
+    Ok(Mapping { merger, rows })
 }
 
 #[derive(Deserialize)]
@@ -364,20 +313,16 @@ struct RoadFile {
     km: u32,
 }
 
-/// roads.json splits in two: the date and the distance rule go to the routing `Schedule`, the roads between depots to `Geo`.
+/// roads.json splits in two: the date and the distance rule go to the routing `Schedule`, the roads, by depot names as the file spells them, to `Geo::build`.
 struct Roads {
     from: Date,
     rule: DistanceRule,
-    edges: Vec<(DepotId, DepotId, Km)>,
+    edges: Vec<(String, String, Km)>,
 }
 
 /// The spec promises no two roads join the same pair; nothing depends on it, since the shortest path takes the shorter of two.
-fn roads(f: RoadsFile, province: &impl Fn(&str) -> Result<Named>) -> Result<Roads> {
-    let edges = f
-        .roads
-        .iter()
-        .map(|r| Ok((province(&r.from)?.depot(), province(&r.to)?.depot(), Km(r.km))))
-        .collect::<Result<_>>()?;
+fn roads(f: RoadsFile) -> Result<Roads> {
+    let edges = f.roads.iter().map(|r| (r.from.clone(), r.to.clone(), Km(r.km))).collect();
     let Some(extra_day) = NonZeroU32::new(f.extra_day_km) else {
         return fail("roads.json: extra_day_km must be positive");
     };
