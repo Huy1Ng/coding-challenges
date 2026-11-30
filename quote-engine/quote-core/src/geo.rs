@@ -22,7 +22,8 @@ impl DepotId {
         u16::try_from(i).map(DepotId)
     }
     pub fn index(self) -> usize {
-        self.0 as usize
+        let DepotId(i) = self;
+        i as usize
     }
 }
 
@@ -40,7 +41,8 @@ impl ProvinceId {
         u16::try_from(i).map(ProvinceId)
     }
     pub fn index(self) -> usize {
-        self.0 as usize
+        let ProvinceId(i) = self;
+        i as usize
     }
 }
 
@@ -50,7 +52,8 @@ impl RegionId {
         u8::try_from(i).map(RegionId)
     }
     pub fn index(self) -> usize {
-        self.0 as usize
+        let RegionId(i) = self;
+        i as usize
     }
 }
 

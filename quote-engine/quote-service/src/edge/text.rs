@@ -15,7 +15,7 @@ pub struct Ymd(pub Date);
 
 impl fmt::Display for Ymd {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let d = self.0;
+        let Ymd(d) = self;
         write!(f, "{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
     }
 }

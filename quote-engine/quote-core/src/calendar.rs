@@ -1,4 +1,4 @@
-//! Substrate, time: dates and spans, and `Schedule`, the effective periods of a dated fact (spec 2.1). No text: the wire format lives in `edge::text`. What is in force on a day is `rules`.
+//! Substrate, time: dates and spans, and `Schedule`, the effective periods of a dated fact (spec 2.1). No text: the wire format lives in `quote_service::edge::text`. What is in force on a day is `rules`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -25,7 +25,8 @@ impl std::error::Error for OutOfCalendarError {}
 impl Days {
     /// `day` plus this span.
     pub fn after(self, day: Date) -> Result<Date, OutOfCalendarError> {
-        day.checked_add(Duration::days(i64::from(self.0))).ok_or(OutOfCalendarError)
+        let Days(n) = self;
+        day.checked_add(Duration::days(i64::from(n))).ok_or(OutOfCalendarError)
     }
 }
 
@@ -43,7 +44,8 @@ pub struct PromisedDeliveryDate(Date);
 
 impl PickupDate {
     pub fn promise(self, transit: Days, extra_days: Days) -> Result<PromisedDeliveryDate, OutOfCalendarError> {
-        Ok(PromisedDeliveryDate(extra_days.after(transit.after(self.0)?)?))
+        let PickupDate(day) = self;
+        Ok(PromisedDeliveryDate(extra_days.after(transit.after(day)?)?))
     }
 }
 

@@ -58,7 +58,8 @@ struct OrNull<T>(Option<T>);
 
 impl<T: Display> Display for OrNull<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match &self.0 {
+        let OrNull(value) = self;
+        match value {
             Some(x) => x.fmt(f),
             None => f.write_str("null"),
         }

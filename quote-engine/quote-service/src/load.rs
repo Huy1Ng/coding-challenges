@@ -31,7 +31,8 @@ pub struct LoadError(String);
 
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "data folder: {}", self.0)
+        let LoadError(msg) = self;
+        write!(f, "data folder: {msg}")
     }
 }
 

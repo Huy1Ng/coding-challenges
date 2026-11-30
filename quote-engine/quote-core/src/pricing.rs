@@ -51,13 +51,15 @@ pub struct ChargeableGrams(NonZeroU64);
 impl ChargeableGrams {
     /// The grams, positive: what `TakeCapacity::take` searches a day's room for.
     pub(crate) fn positive(self) -> NonZeroU64 {
-        self.0
+        let ChargeableGrams(g) = self;
+        g
     }
 }
 
 impl From<ChargeableGrams> for Grams {
     fn from(g: ChargeableGrams) -> Grams {
-        Grams(g.0.get())
+        let ChargeableGrams(grams) = g;
+        Grams(grams.get())
     }
 }
 
@@ -107,7 +109,8 @@ impl Dims {
 
     /// Grams, rounded up. Three `u64` sides multiply past `u128`, so both the volume and the grams are checked.
     fn volume_weight(self) -> Result<u64, WeightOverflowError> {
-        let [l, w, h] = self.0.map(|x| u128::from(x.get()));
+        let Dims(sides) = self;
+        let [l, w, h] = sides.map(|x| u128::from(x.get()));
         let cm3 = l.checked_mul(w).and_then(|lw| lw.checked_mul(h)).ok_or(WeightOverflowError)?;
         u64::try_from(cm3.div_ceil(VOLUMETRIC_DIVISOR)).map_err(|_| WeightOverflowError)
     }
@@ -228,7 +231,8 @@ impl std::error::Error for MoneyOverflowError {}
 /// First block, plus one `per_extra_block_fee` for every started extra block.
 pub fn base_fee(service: &Service, blocks: &Blocks, g: ChargeableGrams) -> Result<Dong, MoneyOverflowError> {
     let Grams(g) = g.into();
-    let over = g.saturating_sub(blocks.first.0);
+    let Grams(first) = blocks.first;
+    let over = g.saturating_sub(first);
     let extra_blocks = over / blocks.extra + u64::from(over % blocks.extra != 0); // started blocks; cannot overflow
     let (Dong(first), Dong(per_extra)) = (service.first_block_fee, service.per_extra_block_fee);
     let extra = per_extra.checked_mul(extra_blocks).ok_or(MoneyOverflowError)?;
@@ -236,13 +240,10 @@ pub fn base_fee(service: &Service, blocks: &Blocks, g: ChargeableGrams) -> Resul
 }
 
 /// `per_step` percent of the base per full step above the reference, capped, rounded down. Past `u64::MAX` only when the cap is above 100%.
-pub fn surcharge(
-    Dong(base): Dong,
-    Dong(price): Dong,
-    rule: &FuelRule,
-    s: &SurchargeRule,
-) -> Result<Dong, MoneyOverflowError> {
-    let steps = price.saturating_sub(rule.reference.0) / FUEL_STEP;
+pub fn surcharge(base: Dong, price: Dong, rule: &FuelRule, s: &SurchargeRule) -> Result<Dong, MoneyOverflowError> {
+    let (Dong(base), Dong(price)) = (base, price);
+    let Dong(reference) = rule.reference;
+    let steps = price.saturating_sub(reference) / FUEL_STEP;
     let percent = steps.saturating_mul(u64::from(s.per_step)).min(u64::from(s.cap));
     let (hundreds, rest) = (base / 100, base % 100); // base × percent / 100, exactly, without a wider type
     let share = hundreds.checked_mul(percent).ok_or(MoneyOverflowError)?;
@@ -284,7 +285,8 @@ pub struct RoundedTotal(Dong);
 
 impl From<RoundedTotal> for Dong {
     fn from(t: RoundedTotal) -> Dong {
-        t.0
+        let RoundedTotal(total) = t;
+        total
     }
 }
 

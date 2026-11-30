@@ -130,12 +130,12 @@ impl DistanceRule {
         DistanceRule { motorbike_max, extra_day }
     }
 
-    /// A motorbike up to `motorbike_max_km`, a truck beyond.
+    /// A motorbike up to `motorbike_max`, a truck beyond.
     pub fn vehicle(&self, km: Km) -> Vehicle {
         if km <= self.motorbike_max { Vehicle::Motorbike } else { Vehicle::Truck }
     }
 
-    /// One day per full `extra_day_km`.
+    /// One day per full `extra_day` km.
     pub fn extra_days(&self, distance: Km) -> Days {
         let Km(km) = distance;
         Days(km / self.extra_day) // by a non-zero: cannot fail

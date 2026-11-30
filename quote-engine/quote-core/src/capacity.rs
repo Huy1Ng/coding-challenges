@@ -101,9 +101,7 @@ impl CheckCapacity for Capacity {
 }
 
 impl TakeCapacity for Capacity {
-    /** Span by span, from one change of the boards or the merger to the next (`Boards::change_after`): each searches its province's or region's capacity left over its days. The last span never ends; its capacity left grows until the search succeeds, which it does, since from the last span on every day has the room the parcel fits (`fit`).
-
-    */
+    /// Span by span, from one change of the boards or the merger to the next (`Boards::change_after`): each searches its province's or region's capacity left over its days. The last span never ends; its capacity left grows until the search succeeds, which it does, since from the last span on every day has the room the parcel fits (`fit`).
     fn take(
         &mut self,
         vehicle: Vehicle,

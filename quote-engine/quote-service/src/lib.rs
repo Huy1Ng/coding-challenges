@@ -80,7 +80,7 @@ fn evaluate(
         Err(NotBooked::WeightOverflow(e)) => Err(io::Error::other(format!("{}: {e}", raw.order_id))),
         Err(NotBooked::MoneyOverflow(e)) => Err(io::Error::other(format!("{}: {e}", raw.order_id))),
         Err(NotBooked::NoCapacity(e)) => Err(io::Error::other(format!(
-            "{}: {} has no capacity in capacity.json on {} (spec 2.1: orders only use hubs that are in the file)",
+            "{}: {} has no capacity in capacity.json on {} (spec 2.1: orders only use provinces and regions that are in the file)",
             raw.order_id,
             places.room_name(&e),
             Ymd(e.day)

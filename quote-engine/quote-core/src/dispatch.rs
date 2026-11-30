@@ -1,6 +1,7 @@
-//! Spec 2.3: whose room an order takes, whether the parcel fits it, and the first day it has room.
-//!
-//! There is no hub type. The spec defines a motorbike hub as a province and a truck hub as a region (2.1), so an order takes the room of its origin's province, or of its region: the depot's legacy place before the merger, its current place from it on.
+/*! Spec 2.3: whose room an order takes, whether the parcel fits it, and the first day it has room.
+
+An order takes the room of its origin's province (motorbike) or of its region (truck), as spec 2.1 defines it: the depot's legacy place before the merger, its current place from it on.
+*/
 
 use std::num::NonZeroU64;
 
@@ -11,8 +12,7 @@ use super::leg::Lane;
 use super::pricing::{ChargeableGrams, Distance, Price, Priced};
 use super::{Grams, Rejection, Vehicle};
 
-/** What `fit` asks of capacity: the room on the boards, never what is used, so a fit depends on no booking and can be worked out anywhere. Another construct (a copy of the boards on another machine) can answer it.
- */
+/// What `fit` asks of capacity: the room on the boards, never what is used, so a fit depends on no booking and can be worked out anywhere. Another construct (a copy of the boards on another machine) can answer it.
 pub trait CheckCapacity {
     /// The heaviest parcel `vehicle` can carry from `origin` on the order date `day`: its room that day, or the room it settles at if smaller. Fails when it has no room on the board that day.
     fn ceiling(&self, vehicle: Vehicle, origin: Depot, day: OrderDate) -> Result<Grams, NoCapacityError>;
@@ -70,7 +70,7 @@ pub fn book(capacity: &mut impl TakeCapacity, fitted: Fitted) -> Result<Booking,
     Ok(Booking { lane, chargeable, price, distance, pickup, promised })
 }
 
-/// A quote with its days: what the spec calls a quote (`"status": "quoted"`). Plain data, the result of `core::book`; building one by hand takes no capacity, so it cannot corrupt what is used.
+/// A quote with its days: what the spec calls a quote (`"status": "quoted"`). Plain data, the result of `book`; building one by hand takes no capacity, so it cannot corrupt what is used.
 #[derive(Clone, Copy, Debug)]
 pub struct Booking {
     pub lane: Lane,
