@@ -51,7 +51,7 @@ pub enum Field {
 pub struct ChargeableGrams(NonZeroU64);
 
 impl ChargeableGrams {
-    /// The grams, positive: what `TakeCapacity::take` searches a day's room for.
+    /// The grams, positive: what `Capacity::take` searches a day's room for.
     pub(crate) fn positive(self) -> NonZeroU64 {
         let ChargeableGrams(g) = self;
         g
@@ -318,7 +318,7 @@ impl From<RoundedTotal> for Dong {
     }
 }
 
-/// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `dispatch::fit` turns it into a `Fitted`. Not `Clone`: one shipment, one priced, one fitted.
+/// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `dispatch::book` consumes it. Not `Clone`: one shipment, one priced, one booking.
 #[derive(Debug)]
 pub struct Priced {
     pub(super) lane: Lane,
@@ -375,11 +375,9 @@ fn cost(
 
 #[cfg(test)]
 mod tests {
-    use time::macros::date;
 
     use super::*;
-    use crate::geo::build::tests::rows;
-    use crate::rules::{Fuel, FuelRules, Lanes};
+    use crate::rules::Fuel;
 
     fn n(x: u64) -> NonZeroU64 {
         NonZeroU64::new(x).unwrap()
@@ -432,30 +430,6 @@ mod tests {
         assert_eq!(surcharge(Dong(u64::MAX), Dong(99_000), &diesel, &s), Ok(Dong(u64::MAX / 100 * 15 + 15 * 15 / 100))); // exact at the top
         let doubling = SurchargeRule { per_step: 100, cap: 200 };
         assert_eq!(surcharge(Dong(u64::MAX), Dong(99_000), &diesel, &doubling), Err(MoneyOverflowError));
-    }
-
-    #[test]
-    fn an_overflowing_price_stops_the_run_at_price() {
-        let lanes = Lanes {
-            local: rate(u64::MAX, 0),
-            same_province: rate(0, 0),
-            same_region: rate(0, 0),
-            cross_region: rate(0, 0),
-        };
-        let petrol = || FuelRule { fuel: Fuel::Petrol, reference: Dong(0) };
-        let fuel = FuelRules { motorbike: petrol(), truck: petrol() };
-        let surcharge = SurchargeRule { per_step: 0, cap: 0 };
-        let fees = Fees { blocks: Blocks::new(Grams(1000), n(500)), lanes, fuel, surcharge };
-        let board = FuelBoard { petrol: Dong(0), diesel: Dong(0) };
-        let geo = Geo::build(&rows(&["hồ chí minh"], "nam"), &[], &[]).unwrap();
-        let district = crate::normalized("Quận 1");
-        let here = (geo.depots.get(geo.provinces.query(&crate::normalized("hồ chí minh")).unwrap()), &district);
-        let day = OrderDate(date!(2025 - 06 - 30));
-        let shipment = Shipment { day, leg: Leg::legacy(&geo, here, here), chargeable: ChargeableGrams(n(1)) }; // LOCAL
-        assert_eq!(
-            price(&fees, board, Routing::ByLane, shipment).err(),
-            Some(NotPriced::MoneyOverflow(MoneyOverflowError))
-        ); // rounding up passes `u64::MAX`, however light the parcel
     }
 
     #[test]

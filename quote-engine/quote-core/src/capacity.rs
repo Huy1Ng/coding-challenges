@@ -1,8 +1,9 @@
-/*! `Capacity`: room per province or region and day, and what this run's orders have used of it. The only code that sees either: `fit` and `book` reach it through `CheckCapacity` and `TakeCapacity`.
+/*! `Capacity`: room per province or region and day, and what this run's orders have used of it. The only code that sees either: `book` reaches it through `ceiling` and `take`, visible to the crate only.
 
-Two parts. `Boards` is the boards and the merger, fixed at load: what `ceiling` reads. `left` is the grams left per day, one `CapacityLeft` per province or region: what `take` changes, and nothing else reads. So a fit depends on no booking.
+Two parts. `Boards` is the boards and the merger, fixed at load: what `ceiling` reads. `left` is the grams left per day, one `CapacityLeft` per province or region: what `take` changes, and nothing else reads. So TOO_HEAVY depends on no booking.
 */
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::num::NonZeroU64;
@@ -11,7 +12,7 @@ use segtree::MaxTree;
 use time::Date;
 
 use crate::calendar::{OrderDate, OutOfCalendarError, Schedule};
-use crate::dispatch::{CheckCapacity, PickupDate, TakeCapacity};
+use crate::dispatch::PickupDate;
 use crate::geo::{Addressing, Depot, Province, Region};
 use crate::{Grams, Vehicle};
 
@@ -22,8 +23,59 @@ pub struct CapacityBoard {
     truck: HashMap<Region, Grams>,
 }
 
+/// A province or region named twice on one board: two rooms for one, and neither may replace the other, so the load stops. Names normalise, so two spellings of one province are twice.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TwiceOnBoard(pub CapacityOf);
+
+/// Takes one board's rooms, each province or region once, and nothing else. Becomes a `CapacityBoard` by `finish`.
+#[derive(Default, Debug)]
+pub struct CapacityBoardBuilder {
+    motorbike: HashMap<Province, Grams>,
+    truck: HashMap<Region, Grams>,
+}
+
+impl CapacityBoardBuilder {
+    /// A province's daily motorbike room.
+    pub fn motorbike(&mut self, province: Province, room: Grams) -> Result<(), TwiceOnBoard> {
+        match self.motorbike.entry(province) {
+            Entry::Occupied(_) => Err(TwiceOnBoard(CapacityOf::Province(province))),
+            Entry::Vacant(e) => {
+                e.insert(room);
+                Ok(())
+            }
+        }
+    }
+
+    /// A region's daily truck room.
+    pub fn truck(&mut self, region: Region, room: Grams) -> Result<(), TwiceOnBoard> {
+        match self.truck.entry(region) {
+            Entry::Occupied(_) => Err(TwiceOnBoard(CapacityOf::Region(region))),
+            Entry::Vacant(e) => {
+                e.insert(room);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn finish(self) -> CapacityBoard {
+        let CapacityBoardBuilder { motorbike, truck } = self;
+        CapacityBoard { motorbike, truck }
+    }
+}
+
 impl CapacityBoard {
-    pub fn new(motorbike: HashMap<Province, Grams>, truck: HashMap<Region, Grams>) -> Self {
+    pub fn builder() -> CapacityBoardBuilder {
+        CapacityBoardBuilder::default()
+    }
+
+    /// No province or region has room: what is in force before capacity.json's first board. On valid data no order reaches those days (spec 2.1: the first capacity board is no later than the first fuel board, and an order before that is NO_PRICE_BOARD); one that does stops the run (`NoCapacityError`).
+    pub fn empty() -> CapacityBoard {
+        CapacityBoard { motorbike: HashMap::new(), truck: HashMap::new() }
+    }
+
+    /// From maps already one room per key: tests, where no file is read.
+    #[cfg(test)]
+    pub(crate) fn new(motorbike: HashMap<Province, Grams>, truck: HashMap<Region, Grams>) -> Self {
         CapacityBoard { motorbike, truck }
     }
 
@@ -54,7 +106,7 @@ pub enum CapacityOf {
 
 /** On `day`, the board in force has no room for the province (motorbike) or region (truck) that `depot` takes room from: the one `province` names, or its region. Not a rejection: the data folder breaks a promise of spec 2.1, so no answer would be right.
 
-At load (`Capacity::new`), the depot had room the period before, so the board is not complete. In a run (`fit`), an order comes from it, but orders only come from provinces and regions in the file.
+At load (`Capacity::new`), the depot had room the period before, so the board is not complete. In a run (`book`), an order comes from it, but orders only come from provinces and regions in the file.
 */
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NoCapacityError {
@@ -82,7 +134,7 @@ pub struct Capacity {
 impl Capacity {
     /** One period per day a board changes, and one from the merger. Then checks the one promise `take` relies on: each of `depots` with room keeps it, on every later day and by both vehicles, whatever province or region the merger moves it to.
 
-    So an order with room on its order day (checked by `fit`) has room on every day `book` searches.
+    So an order with room on its order day (checked by `book` before it searches) has room on every day it searches.
     */
     pub fn new(
         boards: Schedule<CapacityBoard>,
@@ -92,18 +144,17 @@ impl Capacity {
         let depots: Vec<Depot> = depots.into_iter().collect();
         Ok(Capacity { boards: Boards::new(boards, addressing, &depots)?, left: HashMap::new() })
     }
-}
 
-impl CheckCapacity for Capacity {
-    /// From the boards only.
-    fn ceiling(&self, vehicle: Vehicle, origin: Depot, day: OrderDate) -> Result<Grams, NoCapacityError> {
+    /// The heaviest parcel `vehicle` can carry from `origin` on the order date `day`: its room that day, or the room it settles at if smaller. Fails when it has no room on the board that day. Reads the boards, never what is used, so TOO_HEAVY depends on no booking.
+    pub(crate) fn ceiling(&self, vehicle: Vehicle, origin: Depot, day: OrderDate) -> Result<Grams, NoCapacityError> {
         self.boards.ceiling(vehicle, origin, day.into())
     }
-}
 
-impl TakeCapacity for Capacity {
-    /// Span by span, from one change of the boards or the merger to the next (`Boards::change_after`): each searches its province's or region's capacity left over its days. The last span runs to the end of the calendar; its capacity left grows, doubling but never past that end, until the search succeeds, which it does unless every day to year 9999 is full, since from the last span on every day has the room the parcel fits (`fit`). Then `OutOfCalendarError`.
-    fn take(
+    /** Takes `g` on the first day from the order date `from` on whose room has it left, in arrival order, and returns that day: the pickup. The one writer of what is used. Its caller must have checked the parcel against `ceiling`, so a day with room comes.
+
+    Span by span, from one change of the boards or the merger to the next (`Boards::change_after`): each searches its province's or region's capacity left over its days. The last span runs to the end of the calendar; its capacity left grows, doubling but never past that end, until the search succeeds, which it does unless every day to year 9999 is full, since from the last span on every day has the room the parcel fits (`book` checked the ceiling). Then `OutOfCalendarError`.
+    */
+    pub(crate) fn take(
         &mut self,
         vehicle: Vehicle,
         origin: Depot,
@@ -330,6 +381,17 @@ mod tests {
         let boards = Schedule::new(before, BTreeMap::from([(merger, after)]));
         let addressing = Schedule::new(Addressing::Legacy, BTreeMap::from([(merger, Addressing::Current)]));
         (Capacity::new(boards, &addressing, depots).unwrap(), depots)
+    }
+
+    /// "Hà Nội" and "TP. Hà Nội" on one board are one province twice: refused, not one quietly replacing the other.
+    #[test]
+    fn a_province_twice_on_a_board_is_refused() {
+        let geo = Geo::build(&rows(&["Hà Nội"], "Bắc"), &[], &[]).unwrap();
+        let ha_noi = |spelled| geo.provinces.query(&crate::normalized(spelled)).unwrap();
+        let mut board = CapacityBoard::builder();
+        board.motorbike(ha_noi("Hà Nội"), Grams(60_000)).unwrap();
+        let twice = board.motorbike(ha_noi("TP. Hà Nội"), Grams(40_000));
+        assert_eq!(twice, Err(TwiceOnBoard(CapacityOf::Province(ha_noi("Hà Nội")))));
     }
 
     /// Before the segment tree: walk the days, take on the first with room left. The reference `take` must agree with.

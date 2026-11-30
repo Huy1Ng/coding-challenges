@@ -1,6 +1,7 @@
 //! Substrate, time: dates and spans, and `Schedule`, the effective periods of a dated fact (spec 2.1). The pickup and promised dates are `dispatch`'s, the stage that makes them. No text: the wire format lives in `quote_service::edge::text`. What is in force on a day is `rules`.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt;
 use std::ops::Bound::{Excluded, Unbounded};
 
@@ -46,15 +47,48 @@ pub fn next(day: Date) -> Result<Date, OutOfCalendarError> {
     day.next_day().ok_or(OutOfCalendarError)
 }
 
-/// The values of a dated fact (fuel boards, capacity boards, routing): one in force from the beginning of time, then one per change, by the day it takes effect. Never empty, sorted, and one change per day, all by its type.
+/// The values of a dated fact (fuel boards, capacity boards, routing): one in force from the beginning of time, then one per change, by the day it takes effect. Never empty, sorted, and one change per day, all by its type. Built by `ScheduleBuilder`, which refuses a second change on a day.
 #[derive(Debug)]
 pub struct Schedule<T> {
     first: T,
     later: BTreeMap<Date, T>,
 }
 
+/// Two changes take effect on one day: neither may replace the other, so the load stops.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DayTwice(pub Date);
+
+/// Takes a schedule's changes, each on its day, in any order, and nothing else. Becomes a `Schedule` by `finish`, which names the value in force before the earliest change.
+#[derive(Debug)]
+pub struct ScheduleBuilder<T> {
+    changes: BTreeMap<Date, T>,
+}
+
+impl<T> ScheduleBuilder<T> {
+    /// The value that takes effect on `day`. A second one on that day is refused.
+    pub fn insert(&mut self, day: Date, value: T) -> Result<(), DayTwice> {
+        match self.changes.entry(day) {
+            Entry::Occupied(_) => Err(DayTwice(day)),
+            Entry::Vacant(e) => {
+                e.insert(value);
+                Ok(())
+            }
+        }
+    }
+
+    /// `first` is in force before the earliest change: a state of its own, not in the data (legacy addressing, by-lane routing, no fuel board yet, no capacity board yet).
+    pub fn finish(self, first: T) -> Schedule<T> {
+        Schedule { first, later: self.changes }
+    }
+}
+
 impl<T> Schedule<T> {
-    pub fn new(first: T, later: BTreeMap<Date, T>) -> Self {
+    pub fn builder() -> ScheduleBuilder<T> {
+        ScheduleBuilder { changes: BTreeMap::new() }
+    }
+
+    /// From changes already one per day (a `BTreeMap` holds one value per key): inside the core, where no file is read.
+    pub(crate) fn new(first: T, later: BTreeMap<Date, T>) -> Self {
         Schedule { first, later }
     }
 
@@ -90,6 +124,14 @@ mod tests {
         assert_eq!(s.change_after(date!(2025 - 06 - 30)), Some(date!(2025 - 07 - 01)));
         assert_eq!(s.change_after(date!(2025 - 07 - 01)), Some(date!(2025 - 09 - 01))); // on a change day: the next one
         assert_eq!(s.change_after(date!(2025 - 09 - 01)), None);
+    }
+
+    #[test]
+    fn a_second_change_on_a_day_is_refused() {
+        let mut fuel = Schedule::builder();
+        fuel.insert(date!(2025 - 06 - 26), 'a').unwrap();
+        assert_eq!(fuel.insert(date!(2025 - 06 - 26), 'b'), Err(DayTwice(date!(2025 - 06 - 26))));
+        assert_eq!(fuel.finish('-').on(date!(2025 - 06 - 26)), &'a'); // the first stays
     }
 
     #[test]

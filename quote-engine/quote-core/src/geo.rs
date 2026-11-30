@@ -262,15 +262,4 @@ mod tests {
         }
         assert_eq!(regions.insert(255, |_| ()), Err(Refused::TooMany("regions"))); // a `NonZeroU8` numbers 255 regions
     }
-
-    #[test]
-    fn a_key_twice_is_refused_or_keeps_the_first_row() {
-        let mut once: TableBuilder<&str, RegionId, &str> = TableBuilder::new("provinces", OnTwice::Refuse);
-        once.insert("hà nội", |_| "first").unwrap();
-        assert_eq!(once.insert("hà nội", |_| "second"), Err(Refused::Twice("provinces")));
-        let mut first: TableBuilder<&str, RegionId, &str> = TableBuilder::new("wards", OnTwice::KeepFirst);
-        let id = first.insert("tân hưng", |_| "from tân phong").unwrap();
-        assert_eq!(first.insert("tân hưng", |_| "from tân quy"), Ok(id)); // two old wards, one new ward
-        assert_eq!(first.finish().get("tân hưng"), Some(&"from tân phong"));
-    }
 }

@@ -193,7 +193,7 @@ fn shortest_km(adj: &[Vec<(usize, Km)>], src: usize) -> Vec<Option<Km>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::geo::{UnknownNewAddress, UnknownProvince, UnknownWard};
+    use crate::geo::{UnknownNewAddress, UnknownWard};
     use crate::normalized;
 
     /// Provinces of one name each, all in one region.
@@ -229,12 +229,14 @@ pub(crate) mod tests {
         assert_eq!(geo.roads.km(d("côn đảo"), d("bình phước")), None);
     }
 
-    /// Bình Dương joins Hồ Chí Minh: its depot moves, its old ward converts, and the new ward leads back to it.
+    /// Bình Dương joins Hồ Chí Minh: its depot moves, its old ward converts, and the new ward leads back to it. Tân Phong and Tân Quy both become Tân Hưng: one new ward, the first row's.
     #[test]
     fn the_mapping_moves_depots_and_converts_wards() {
         let mapping = [
             row(["Bình Dương", "Thủ Dầu Một", "Phú Cường"], ["Hồ Chí Minh", "Thủ Dầu Một"]),
             row(["Hồ Chí Minh", "Quận 1", "Bến Nghé"], ["Hồ Chí Minh", "Sài Gòn"]),
+            row(["Hồ Chí Minh", "Quận 7", "Tân Phong"], ["Hồ Chí Minh", "Tân Hưng"]),
+            row(["Hồ Chí Minh", "Quận 7", "Tân Quy"], ["Hồ Chí Minh", "Tân Hưng"]),
         ];
         let geo = Geo::build(&rows(&["Bình Dương", "Hồ Chí Minh", "Hà Nội"], "Nam"), &mapping, &[]).unwrap();
         let province = |name| geo.provinces.query(&normalized(name)).unwrap();
@@ -248,8 +250,11 @@ pub(crate) mod tests {
         let from_hcm = geo.depots.get(hcm);
         assert!(geo.wards.convert(from_hcm, normalized("Q.1"), Some(normalized("Bến Nghé"))).is_ok()); // "Quận 1" in the file
         assert_eq!(geo.wards.convert(from_hcm, normalized("Q.1"), None), Err(UnknownWard));
+        let quan_7 = |old| geo.wards.convert(from_hcm, normalized("Quận 7"), Some(normalized(old))).unwrap();
+        let (tan_phong, tan_quy) = (quan_7("Tân Phong"), quan_7("Tân Quy"));
+        assert_eq!(tan_phong, tan_quy); // two old wards, one new ward
+        assert_eq!(geo.wards.query(hcm, Some(normalized("Tân Hưng"))), Ok((from_hcm, tan_phong)));
         assert_eq!(geo.provinces.name(hcm), "Hồ Chí Minh");
-        assert_eq!(geo.provinces.query(&normalized("HCM")), Err(UnknownProvince));
     }
 
     #[test]

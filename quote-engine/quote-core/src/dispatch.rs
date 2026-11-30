@@ -3,72 +3,36 @@
 An order takes the room of its origin's province (motorbike) or of its region (truck), as spec 2.1 defines it: the depot's legacy province before the merger, its current one from it on.
 */
 
-use std::num::NonZeroU64;
-
 use time::Date;
 
-use super::calendar::{OrderDate, OutOfCalendarError};
-use super::capacity::NoCapacityError;
-use super::geo::Depot;
+use super::calendar::OutOfCalendarError;
+use super::capacity::{Capacity, NoCapacityError};
 use super::leg::Lane;
 use super::pricing::{ChargeableGrams, Distance, Price, Priced};
-use super::{Days, Grams, Rejection, Vehicle};
+use super::{Days, Grams, Rejection};
 
-/// What `fit` asks of capacity: the room on the boards, never what is used, so a fit depends on no booking and can be worked out anywhere. Another construct (a copy of the boards on another machine) can answer it.
-pub trait CheckCapacity {
-    /// The heaviest parcel `vehicle` can carry from `origin` on the order date `day`: its room that day, or the room it settles at if smaller. Fails when it has no room on the board that day.
-    fn ceiling(&self, vehicle: Vehicle, origin: Depot, day: OrderDate) -> Result<Grams, NoCapacityError>;
-}
-
-/** What `book` asks of capacity: take `g` on the first day from the order date `from` on whose room has it left, in arrival order, and return that day: the pickup.
-
-The one writer of what is used. Its caller must have fitted the parcel (`fit`), so a day with room comes.
-*/
-pub trait TakeCapacity {
-    fn take(
-        &mut self,
-        vehicle: Vehicle,
-        origin: Depot,
-        g: NonZeroU64,
-        from: OrderDate,
-    ) -> Result<PickupDate, OutOfCalendarError>;
-}
-
-/// Why `fit` made no `Fitted`: TOO_HEAVY (an output line), or no capacity on the board (the run stops).
+/// Why `book` made no `Booking`: TOO_HEAVY (an output line), or the run stops: no capacity on the board, or a pickup or promised day past the calendar.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NotFitted {
+pub enum NotDispatched {
     Rejected(Rejection),
     NoCapacity(NoCapacityError),
+    OutOfCalendar(OutOfCalendarError),
 }
 
-/** Stage `Priced → Fitted`: TOO_HEAVY, the last check. Pure and independent of bookings, so fits can be worked out in parallel and never go stale.
+/** Stage `Priced → Booking`: TOO_HEAVY, the last check, then takes room on the first day the origin's province (motorbike) or region (truck) has it, in arrival order. Across the merger the origin's province or region may change; capacity says which it is on each day.
 
-In this order, so a fatal error is never hidden behind a rejection: the origin must have capacity on the board (else the run stops); a parcel heavier than its daily room on the order day or than the room it settles at, is TOO_HEAVY. The settled bound is what lets `book` end for any data. From the last period on, the room is constant forever, so a parcel that fits it finds an empty day. The spec promises room never gets smaller (2.1), so on real data the settled room is never the smaller one and the answer is the spec's; on data that breaks the promise it is still an answer, not a hang.
+The check comes first and reads only the boards, so a fatal error is never hidden behind a rejection, and no room is taken for a parcel that is rejected: the origin must have capacity on the board (else the run stops); a parcel heavier than its daily room on the order day or than the room it settles at, is TOO_HEAVY. The settled bound is what lets the search end for any data. From the last period on, the room is constant forever, so a parcel that fits it finds an empty day. The spec promises room never gets smaller (2.1), so on real data the settled room is never the smaller one and the answer is the spec's; on data that breaks the promise it is still an answer, not a hang.
+
+`OutOfCalendarError` is a machine error, not a rejection: the pickup or promised day lies past year 9999. The run stops on it, so a promise that fails after capacity is taken leaves nothing anyone reads.
 */
-pub fn fit(capacity: &impl CheckCapacity, priced: Priced) -> Result<Fitted, NotFitted> {
-    let ceiling = capacity.ceiling(priced.vehicle, priced.origin, priced.day).map_err(NotFitted::NoCapacity)?;
-    if Grams::from(priced.chargeable) > ceiling {
-        return Err(NotFitted::Rejected(Rejection::TooHeavy));
-    }
-    Ok(Fitted(priced))
-}
-
-/** A priced order that fits its room on the order day: valid, priced, and ready to send on the earliest day with room. Only `fit` makes one, and it depends on no booking, so fits can be worked out in parallel and never go stale.
-
-Opaque: the `Priced` it was made from, private, and no methods. It goes into `book` and comes out as a `Booking`, so nothing can change the weight `book` takes capacity by. Not `Clone`: `book` consumes it, so one fitted order books at most once.
-*/
-#[derive(Debug)]
-pub struct Fitted(Priced);
-
-/** Stage `Fitted → Booking`: takes room on the first day the origin's province (motorbike) or region (truck) has it, in arrival order. Across the merger the origin's province or region may change; capacity says which it is on each day. Rejects nothing. Finds room for sure: the parcel fits the room it settles at (`fit`), and from the last period on there are endless days with that room.
-
-Fails only with `OutOfCalendarError`, a machine error, not a rejection: the pickup or promised day lies past year 9999. The run stops on it, so a promise that fails after capacity is taken leaves nothing anyone reads.
-*/
-pub fn book(capacity: &mut impl TakeCapacity, fitted: Fitted) -> Result<Booking, OutOfCalendarError> {
-    let Fitted(priced) = fitted;
+pub fn book(capacity: &mut Capacity, priced: Priced) -> Result<Booking, NotDispatched> {
     let Priced { lane, distance, vehicle, origin, day, chargeable, price, transit, extra_days } = priced;
-    let pickup = capacity.take(vehicle, origin, chargeable.positive(), day)?;
-    let promised = pickup.promise(transit, extra_days)?;
+    let ceiling = capacity.ceiling(vehicle, origin, day).map_err(NotDispatched::NoCapacity)?;
+    if Grams::from(chargeable) > ceiling {
+        return Err(NotDispatched::Rejected(Rejection::TooHeavy));
+    }
+    let pickup = capacity.take(vehicle, origin, chargeable.positive(), day).map_err(NotDispatched::OutOfCalendar)?;
+    let promised = pickup.promise(transit, extra_days).map_err(NotDispatched::OutOfCalendar)?;
     Ok(Booking { lane, chargeable, price, distance, pickup, promised })
 }
 
@@ -83,7 +47,7 @@ pub struct Booking {
     pub promised: PromisedDeliveryDate,
 }
 
-/// The day an order is picked up: the first day from its order date on with room. The return type of `TakeCapacity::take`, which took that room: `capacity` makes one (`new`, crate-visible); it reads as a `Date` (`From`), never the other way.
+/// The day an order is picked up: the first day from its order date on with room. The return type of `Capacity::take`, which took that room: `capacity` makes one (`new`, crate-visible); it reads as a `Date` (`From`), never the other way.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PickupDate(Date);
 
@@ -92,7 +56,7 @@ pub struct PickupDate(Date);
 pub struct PromisedDeliveryDate(Date);
 
 impl PickupDate {
-    /// For `TakeCapacity::take` only: `day` is the day its room was taken.
+    /// For `Capacity::take` only: `day` is the day its room was taken.
     pub(crate) fn new(day: Date) -> PickupDate {
         PickupDate(day)
     }
@@ -121,16 +85,18 @@ impl From<PromisedDeliveryDate> for Date {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashMap};
+    use std::num::NonZeroU64;
 
     use time::macros::date;
 
     use super::*;
-    use crate::Dong;
-    use crate::calendar::Schedule;
+    use crate::calendar::{OrderDate, Schedule};
     use crate::capacity::{Capacity, CapacityBoard};
+    use crate::geo::Depot;
     use crate::geo::build::tests::rows;
     use crate::geo::{Addressing, Geo, Province, Region};
     use crate::pricing::Parcel;
+    use crate::{Dong, Vehicle};
 
     fn province() -> Province {
         depot().legacy
@@ -160,7 +126,7 @@ mod tests {
     /// Its province has 60 kg a day, then only 10 kg from 06-28: data that breaks the spec's promise that room never gets smaller.
     fn shrinking() -> Capacity {
         let (wide, narrow) = (board(Some(60_000), 0), board(Some(10_000), 0));
-        let boards = Schedule::new(wide, BTreeMap::from([(date!(2025 - 06 - 28), narrow)])); // the first board also covers the days before it
+        let boards = Schedule::new(wide, BTreeMap::from([(date!(2025 - 06 - 28), narrow)])); // the wide board is in force from the beginning
         Capacity::new(boards, &merger(), [depot()]).unwrap()
     }
 
@@ -188,23 +154,19 @@ mod tests {
         Price::new(Dong(0), Dong(0)).unwrap()
     }
 
-    fn fitted(grams: u64, day: Date) -> Fitted {
-        Fitted(priced(grams, day))
-    }
-
     #[test]
     fn the_ceiling_is_the_room_it_settles_at_when_that_is_smaller() {
         let capacity = shrinking();
         let ceiling = |day| capacity.ceiling(Vehicle::Motorbike, depot(), OrderDate(day));
         assert_eq!(ceiling(date!(2025 - 06 - 26)), Ok(Grams(10_000))); // 60 kg that day, but it settles at 10
-        assert_eq!(ceiling(date!(2025 - 06 - 20)), Ok(Grams(10_000))); // before the first board: the first board covers it
+        assert_eq!(ceiling(date!(2025 - 06 - 20)), Ok(Grams(10_000))); // earlier still: the same bound
     }
 
     #[test]
     fn booking_ends_even_when_the_room_shrinks() {
         let mut capacity = shrinking();
         let pickups: Vec<Date> = (0..14)
-            .map(|_| book(&mut capacity, fitted(10_000, date!(2025 - 06 - 26))).unwrap().pickup.into())
+            .map(|_| book(&mut capacity, priced(10_000, date!(2025 - 06 - 26))).unwrap().pickup.into())
             .collect();
         let on = |day| pickups.iter().filter(|&&d| d == day).count();
         assert_eq!((on(date!(2025 - 06 - 26)), on(date!(2025 - 06 - 27))), (6, 6)); // 60 kg a day
@@ -214,17 +176,30 @@ mod tests {
     #[test]
     fn an_order_from_a_province_not_on_the_board_is_fatal_not_too_heavy() {
         let only_trucks = Schedule::new(board(None, 500_000), BTreeMap::new());
-        let capacity = Capacity::new(only_trucks, &merger(), [depot()]).unwrap(); // never on the board, so never leaves it
+        let mut capacity = Capacity::new(only_trucks, &merger(), [depot()]).unwrap(); // never on the board, so never leaves it
         let day = date!(2025 - 06 - 26);
         let none = NoCapacityError { depot: depot(), province: province(), vehicle: Vehicle::Motorbike, day };
-        assert_eq!(fit(&capacity, priced(1_000, day)).err(), Some(NotFitted::NoCapacity(none)));
+        assert_eq!(book(&mut capacity, priced(1_000, day)).err(), Some(NotDispatched::NoCapacity(none)));
+    }
+
+    /// Before capacity.json's first board no province has room: an order there stops the run rather than borrowing a later board's room.
+    #[test]
+    fn before_the_first_board_there_is_no_room() {
+        let mut boards = Schedule::builder();
+        boards.insert(date!(2025 - 06 - 01), board(Some(60_000), 500_000)).unwrap();
+        let mut capacity = Capacity::new(boards.finish(CapacityBoard::empty()), &merger(), [depot()]).unwrap(); // gaining room is fine
+        let day = date!(2025 - 05 - 31);
+        let none = NoCapacityError { depot: depot(), province: province(), vehicle: Vehicle::Motorbike, day };
+        assert_eq!(book(&mut capacity, priced(1_000, day)).err(), Some(NotDispatched::NoCapacity(none)));
+        assert!(book(&mut capacity, priced(1_000, date!(2025 - 06 - 01))).is_ok());
     }
 
     #[test]
     fn a_parcel_heavier_than_the_room_it_settles_at_is_too_heavy() {
-        let (capacity, day) = (shrinking(), date!(2025 - 06 - 26));
-        assert_eq!(fit(&capacity, priced(11_000, day)).err(), Some(NotFitted::Rejected(Rejection::TooHeavy))); // 60 kg that day, but it settles at 10
-        assert!(fit(&capacity, priced(10_000, day)).is_ok());
+        let (mut capacity, day) = (shrinking(), date!(2025 - 06 - 26));
+        let too_heavy = Some(NotDispatched::Rejected(Rejection::TooHeavy));
+        assert_eq!(book(&mut capacity, priced(11_000, day)).err(), too_heavy); // 60 kg that day, but it settles at 10
+        assert_eq!(Date::from(book(&mut capacity, priced(10_000, day)).unwrap().pickup), day); // the rejected parcel took no room
     }
 
     #[test]
@@ -232,7 +207,7 @@ mod tests {
         let endless = Schedule::new(board(Some(u64::MAX), 0), BTreeMap::new());
         let mut capacity = Capacity::new(endless, &merger(), [depot()]).unwrap();
         let day = date!(2025 - 06 - 26);
-        let mut pickup = || Date::from(book(&mut capacity, fitted(u64::MAX - 1, day)).unwrap().pickup);
+        let mut pickup = || Date::from(book(&mut capacity, priced(u64::MAX - 1, day)).unwrap().pickup);
         assert_eq!(pickup(), day);
         assert_eq!(pickup(), date!(2025 - 06 - 27)); // saturating would have put both on 06-26
     }

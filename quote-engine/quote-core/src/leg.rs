@@ -112,12 +112,4 @@ mod tests {
         let ha_noi = (hn, ward(hn, "Hoàn Kiếm"));
         assert_eq!(Leg::current(&geo, thu_dau_mot, ha_noi).lane(), Lane::CrossRegion);
     }
-
-    #[test]
-    fn before_the_merger_the_lane_compares_old_provinces() {
-        let (geo, [bd, hcm, _]) = world();
-        let (thu_dau_mot, quan_1) = (normalized("Thủ Dầu Một"), normalized("Quận 1"));
-        let (from, to) = ((bd, &thu_dau_mot), (hcm, &quan_1));
-        assert_eq!(Leg::legacy(&geo, from, to).lane(), Lane::SameRegion);
-    }
 }

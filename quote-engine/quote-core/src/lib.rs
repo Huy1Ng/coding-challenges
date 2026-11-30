@@ -2,7 +2,7 @@
 
 The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Containers group it in time: effective periods (`calendar::Schedule`). Facts live inside the containers: fees per lane and dated rules (`rules`), capacity per province or region and day, and what this run has used of it (`capacity`).
 
-Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`Shipment::new`: `Request → Shipment`; `pricing::price`: `Shipment → Priced`; `dispatch::fit`: `Priced → Fitted`; `dispatch::book`: `Fitted → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
+Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`Shipment::new`: `Request → Shipment`; `pricing::price`: `Shipment → Priced`; `dispatch::book`: `Priced → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
 */
 #![forbid(unsafe_code)]
 
@@ -14,12 +14,12 @@ pub mod leg;
 pub mod pricing;
 pub mod rules;
 
-pub use dispatch::{book, fit};
+pub use dispatch::book;
 pub use pricing::price;
 
 use calendar::{OutOfCalendarError, Schedule};
 use capacity::NoCapacityError;
-use dispatch::{Booking, CheckCapacity, NotFitted, TakeCapacity};
+use dispatch::{Booking, NotDispatched};
 use geo::{Addressing, Geo};
 use pricing::{MoneyOverflowError, NotPriced, NotShippable, Request, Shipment, WeightOverflowError};
 use rules::{Fees, Posted, Routing, fuel_board};
@@ -64,7 +64,7 @@ pub enum Rejection {
     TooHeavy,
 }
 
-// ---- The flow: Request → Shipment → Priced → Fitted → Booking, one stage per step
+// ---- The flow: Request → Shipment → Priced → Booking, one stage per step
 
 /// Why `process` made no booking: a business answer (an output line; the run goes on) or a fatal error (the run stops). Match it with no wildcard, so neither is taken for the other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,37 +94,31 @@ impl From<NotPriced> for NotBooked {
     }
 }
 
-impl From<NotFitted> for NotBooked {
-    fn from(n: NotFitted) -> NotBooked {
+impl From<NotDispatched> for NotBooked {
+    fn from(n: NotDispatched) -> NotBooked {
         match n {
-            NotFitted::Rejected(r) => NotBooked::Rejected(r),
-            NotFitted::NoCapacity(e) => NotBooked::NoCapacity(e),
+            NotDispatched::Rejected(r) => NotBooked::Rejected(r),
+            NotDispatched::NoCapacity(e) => NotBooked::NoCapacity(e),
+            NotDispatched::OutOfCalendar(e) => NotBooked::OutOfCalendar(e),
         }
     }
 }
 
-impl From<OutOfCalendarError> for NotBooked {
-    fn from(e: OutOfCalendarError) -> NotBooked {
-        NotBooked::OutOfCalendar(e)
-    }
-}
-
-/// The whole flow for one order, in one process; each step raises its own reasons, in spec order. Each step takes the value in force on `request.day`, looked up here, side by side. Across machines, call the steps instead: `fuel_board`, `Shipment::new`, `price` and `fit` anywhere (`fit` needs only `CheckCapacity`: the boards), `book` where what is used lives (`TakeCapacity`).
+/// The whole flow for one order, in one process; each step raises its own reasons, in spec order. Each step takes the value in force on `request.day`, looked up here, side by side. Across machines, call the steps instead: `fuel_board`, `Shipment::new` and `price` anywhere, `book` where what is used lives.
 pub fn process(
     fees: &Fees,
     fuel: &Schedule<Posted>,
     addressing: &Schedule<Addressing>,
     routing: &Schedule<Routing>,
     geo: &Geo,
-    capacity: &mut (impl CheckCapacity + TakeCapacity),
+    capacity: &mut capacity::Capacity,
     request: Request,
 ) -> Result<Booking, NotBooked> {
     let day = request.day;
     let board = fuel_board(fuel, day).map_err(NotBooked::Rejected)?; // NO_PRICE_BOARD
     let shipment = Shipment::new(*addressing.on(day.into()), geo, request)?; // UNKNOWN_PROVINCE … UNKNOWN_NEW_ADDRESS
     let priced = price(fees, board, *routing.on(day.into()), shipment)?; // NO_ROUTE
-    let fitted = fit(capacity, priced)?; // TOO_HEAVY
-    Ok(book(capacity, fitted)?)
+    Ok(book(capacity, priced)?) // TOO_HEAVY
 }
 
 /// A name as a test's literal, normalised: what the edge hands over for an input name.

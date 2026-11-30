@@ -3,7 +3,7 @@
 A data folder that breaks the spec's promises stops the engine here, before the first order.
 */
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt::{self, Debug};
 use std::fs;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::edge::text::Ymd;
-use quote_core::calendar::Schedule;
+use quote_core::calendar::{DayTwice, Schedule};
 use quote_core::capacity::{Capacity, CapacityBoard, NoCapacityError};
 use quote_core::geo::build::{MappingRow, ProvinceRow, Road};
 use quote_core::geo::{Addressing, Geo, Province, Region};
@@ -85,8 +85,12 @@ pub fn load(dir: &Path) -> Result<(DataFolder, Capacity)> {
     let fuel = fuel_boards(json(dir, "fuel-prices.json")?)?;
     let boards = capacity(json(dir, "capacity.json")?, &province, &region)?;
 
-    let addressing = Schedule::new(Addressing::Legacy, BTreeMap::from([(merger, Addressing::Current)]));
-    let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(roads.from, Routing::ByRoad(roads.rule))]));
+    let mut addressing = Schedule::builder();
+    addressing.insert(merger, Addressing::Current).map_err(|e| twice("mapping.csv", e))?;
+    let addressing = addressing.finish(Addressing::Legacy);
+    let mut routing = Schedule::builder();
+    routing.insert(roads.from, Routing::ByRoad(roads.rule)).map_err(|e| twice("roads.json", e))?;
+    let routing = routing.finish(Routing::ByLane);
     let capacity =
         Capacity::new(boards, &addressing, geo.depots.all()).map_err(|e @ NoCapacityError { depot, day, .. }| {
             LoadError(format!(
@@ -119,16 +123,10 @@ fn day(s: &str) -> Result<Date> {
     crate::edge::text::day(s).ok_or_else(|| LoadError(format!("not a date: {s}")))
 }
 
-/// A file's boards by the day each takes effect, in any order in the file. Two on one day stop the load rather than one replacing the other.
-fn boards<T>(file: &str, boards: impl IntoIterator<Item = Result<(Date, T)>>) -> Result<BTreeMap<Date, T>> {
-    let mut by_day = BTreeMap::new();
-    for board in boards {
-        let (day, value) = board?;
-        if by_day.insert(day, value).is_some() {
-            return fail(format!("{file}: two boards on {}", Ymd(day)));
-        }
-    }
-    Ok(by_day)
+/// Two boards of `file` on one day: the schedule refused the second.
+fn twice(file: &str, e: DayTwice) -> LoadError {
+    let DayTwice(day) = e;
+    LoadError(format!("{file}: two boards on {}", Ymd(day)))
 }
 
 fn kg(kg: u64) -> Result<Grams> {
@@ -216,15 +214,17 @@ struct FuelBoardFile {
 }
 
 /// No price before the first board: `Posted::NotYet`, so NO_PRICE_BOARD.
+/// The boards in any order in the file; none posted before the first.
 fn fuel_boards(files: Vec<FuelBoardFile>) -> Result<Schedule<Posted>> {
-    let posted = files.into_iter().map(|b| {
-        Ok((day(&b.effective_from)?, Posted::Board(FuelBoard { petrol: Dong(b.petrol), diesel: Dong(b.diesel) })))
-    });
-    let later = boards("fuel-prices.json", posted)?;
-    if later.is_empty() {
+    if files.is_empty() {
         return fail("fuel-prices.json: no boards");
     }
-    Ok(Schedule::new(Posted::NotYet, later))
+    let mut fuel = Schedule::builder();
+    for b in files {
+        let board = Posted::Board(FuelBoard { petrol: Dong(b.petrol), diesel: Dong(b.diesel) });
+        fuel.insert(day(&b.effective_from)?, board).map_err(|e| twice("fuel-prices.json", e))?;
+    }
+    Ok(fuel.finish(Posted::NotYet))
 }
 
 #[derive(Deserialize)]
@@ -239,17 +239,23 @@ fn capacity(
     province: &impl Fn(&str) -> Result<Province>,
     region: &impl Fn(&str) -> Result<Region>,
 ) -> Result<Schedule<CapacityBoard>> {
-    let board = |b: CapacityFile| -> Result<(Date, CapacityBoard)> {
-        let motorbike = b.motorbike_kg_per_day.into_iter().map(|(name, n)| Ok((province(&name)?, kg(n)?)));
-        let truck = b.truck_kg_per_day.into_iter().map(|(name, n)| Ok((region(&name)?, kg(n)?)));
-        let board = CapacityBoard::new(motorbike.collect::<Result<_>>()?, truck.collect::<Result<_>>()?);
-        Ok((day(&b.effective_from)?, board))
-    };
-    let mut later = boards("capacity.json", files.into_iter().map(board))?;
-    let Some((_, first)) = later.pop_first() else {
+    if files.is_empty() {
         return fail("capacity.json: no boards");
-    };
-    Ok(Schedule::new(first, later)) // the first board also covers the days before it
+    }
+    let mut boards = Schedule::builder();
+    for b in files {
+        let day = day(&b.effective_from)?;
+        let mut board = CapacityBoard::builder();
+        let on = |name: &str| format!("capacity.json: {name} twice on the board of {}", Ymd(day));
+        for (name, n) in b.motorbike_kg_per_day {
+            board.motorbike(province(&name)?, kg(n)?).map_err(|_| LoadError(on(&name)))?;
+        }
+        for (name, n) in b.truck_kg_per_day {
+            board.truck(region(&name)?, kg(n)?).map_err(|_| LoadError(on(&name)))?;
+        }
+        boards.insert(day, board.finish()).map_err(|e| twice("capacity.json", e))?;
+    }
+    Ok(boards.finish(CapacityBoard::empty())) // before the first board: no room anywhere
 }
 
 /// mapping.csv: its one date, and its rows as the file spells them: old province, district and ward, new province and ward. What the rows mean is `Geo::build`'s.
