@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quote engine</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --muted: #888; --ok: #1a7f37; --bad: #c62828; --dup: #8250df; }
+  * { box-sizing: border-box; }
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 0; padding: 24px; max-width: 1200px; margin-inline: auto; }
+  h1 { font-size: 18px; margin: 0 0 16px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; }
+  section { border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+  fieldset { border: 0; padding: 0; margin: 0 0 12px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  legend { font-weight: 600; margin-bottom: 4px; }
+  label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
+  input, textarea { font: inherit; color: inherit; background: transparent; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; }
+  textarea { width: 100%; font-family: ui-monospace, monospace; font-size: 12px; resize: vertical; }
+  .hint { font-size: 12px; color: var(--muted); margin: 4px 0 12px; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
+  button.primary { background: #0969da; border-color: #0969da; color: #fff; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  pre { font: 12px/1.5 ui-monospace, monospace; margin: 0; white-space: pre-wrap; word-break: break-all; }
+  #error { color: var(--bad); font-size: 12px; min-height: 1.4em; margin: 0; }
+  #history { list-style: none; padding: 0; margin: 0; font-size: 13px; }
+  #history li { display: flex; gap: 8px; padding: 4px 0; border-top: 1px solid var(--line); }
+  #history .id { font-family: ui-monospace, monospace; min-width: 9em; }
+  .quoted { color: var(--ok); } .rejected { color: var(--bad); } .duplicate { color: var(--dup); }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>Quote engine <span class="hint">· wasm, data baked in, orders kept for this page only</span></h1>
+<main>
+  <section>
+    <h2>Order</h2>
+    <form id="form" autocomplete="off">
+      <fieldset>
+        <label>order_id <input name="order_id" value="order-0001"></label>
+        <label>created_at <input name="created_at" type="date" value="2025-06-30"></label>
+      </fieldset>
+      <fieldset>
+        <legend>From</legend>
+        <label>province <input name="from.province" list="provinces" value="Bình Dương"></label>
+        <label>district <input name="from.district" list="districts" value="Thủ Dầu Một"></label>
+        <label>ward <input name="from.ward" list="wards" value="Phú Cường"></label>
+      </fieldset>
+      <fieldset>
+        <legend>To</legend>
+        <label>province <input name="to.province" list="provinces" value="Hồ Chí Minh"></label>
+        <label>district <input name="to.district" list="districts" value="Quận 1"></label>
+        <label>ward <input name="to.ward" list="wards" value="Bến Nghé"></label>
+      </fieldset>
+      <fieldset style="grid-template-columns: repeat(4, minmax(0, 1fr))">
+        <legend>Parcel</legend>
+        <label>weight_g <input name="weight_g" value="1500"></label>
+        <label>length_cm <input name="length_cm"></label>
+        <label>width_cm <input name="width_cm"></label>
+        <label>height_cm <input name="height_cm"></label>
+      </fieldset>
+      <p class="hint">Empty fields are left out of the line. Numbers go in as typed JSON: <code>1.5</code>, <code>"1500"</code> or <code>null</code> are sent as such. Leave district empty for a new-format address.</p>
+      <label>JSON line (editable; a form change rewrites it)
+        <textarea id="line" rows="4" spellcheck="false"></textarea>
+      </label>
+      <p id="error" role="alert"></p>
+      <div class="row">
+        <button id="send" class="primary" type="submit" disabled>Send</button>
+        <button id="reset" type="button" disabled>Reset engine</button>
+        <span class="hint" style="margin:0">Reset: new engine, no capacity used, no order seen.</span>
+      </div>
+    </form>
+  </section>
+  <section>
+    <h2>Result</h2>
+    <pre id="result">—</pre>
+    <h2 style="margin-top:16px">History</h2>
+    <ul id="history"></ul>
+  </section>
+</main>
+<datalist id="provinces"></datalist>
+<datalist id="districts"></datalist>
+<datalist id="wards"></datalist>
+<!-- Filled by bundle.py: the glue as a module, the wasm as base64 (a non-JS type, so never run), then main.js. -->
+<script type="importmap">{"imports": {"quote-wasm": "data:text/javascript;base64,{{GLUE}}"}}</script>
+<script id="wasm" type="application/octet-stream">{{WASM}}</script>
+<script type="module">
+{{MAIN}}
+</script>
+</body>
+</html>

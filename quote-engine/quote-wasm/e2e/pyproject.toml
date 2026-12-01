@@ -1,0 +1,12 @@
+# Browser tests of the one-file wasm page (dist/quote-engine.html): `../build.sh`, then `uv run playwright install` once, then `uv run pytest`.
+[project]
+name = "quote-wasm-e2e"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["pytest", "pytest-playwright"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+addopts = "--browser chromium --browser firefox --browser webkit"

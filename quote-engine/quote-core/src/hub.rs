@@ -202,13 +202,13 @@ impl CapacitySchedule {
 pub struct Hubs(HashMap<HubOf, Used>);
 
 impl Hubs {
-    /** Takes room for `chargeable` on the first day from `order_day` on that has it left, in the hub of that day, and returns the day: the pickup.
+    /** Finds room for `chargeable` on the first day from `order_day` on that has it left, in the hub of that day, and takes none: the `Slot` holds the day, and `Slot::take` takes it. A slot dropped takes nothing, so a step between the two that fails (the promise, in `book`) leaves the hubs as they were. The search may add days to a hub, each with its full room: no room is used.
 
     TOO_HEAVY first, the last check of spec 2.3: heavier than the daily room of its hub on the order date, even if a later hub, after the merger, is larger. It reads the room alone, never what is used, so a rejected parcel takes no room. A hub not listed on the order date is `NoHub`, before TOO_HEAVY, so a fatal error is never hidden behind a rejection.
 
     Then the walk: period by period, in the hub the addressing gives, until a day has room. The spec promises room never gets smaller (2.1), so a parcel within the order day's room finds a day; on data that breaks the promise the walk may run to the end of the calendar, `OutOfCalendarError`, never a wrong day.
     */
-    pub fn take(
+    pub fn find(
         &mut self,
         capacity: &CapacitySchedule,
         addressing: &AddressingSchedule,
@@ -216,7 +216,7 @@ impl Hubs {
         origin: Depot,
         chargeable: &ChargeableGrams,
         order_day: OrderDate,
-    ) -> Result<PickupDate, NotBooked> {
+    ) -> Result<Slot<'_>, NotBooked> {
         let Hubs(hubs) = self;
         let day = Date::from(order_day);
         let g = chargeable.positive();
@@ -227,16 +227,19 @@ impl Hubs {
         }
 
         let mut from = day;
-        loop {
+        let (hub, i, pickup) = loop {
             let rooms = Rooms { capacity, hub: hub_on(from) };
             let used = hubs.entry(rooms.hub).or_insert_with(|| Used { first: from, left: MaxTree::default() });
             let end = addressing.change_after(from);
-            match (used.take_before(&rooms, g, from, end)?, end) {
-                (Some(pickup), _) => return Ok(pickup),
+            match (used.find_before(&rooms, g, from, end)?, end) {
+                (Some((i, pickup)), _) => break (rooms.hub, i, pickup),
                 (None, Some(end)) => from = end, // no room before the hub changes: on in the next one
                 (None, None) => return Err(OutOfCalendarError.into()), // every day to the end of the calendar is full
             }
-        }
+        };
+        // The slot borrows the hub again: today's borrow checker refuses a borrow returned from inside the loop. The search just put the hub in, so nothing is inserted here.
+        let used = hubs.entry(hub).or_insert_with(|| Used { first: from, left: MaxTree::default() });
+        Ok(Slot { used, i, g: g.get(), pickup })
     }
 }
 
@@ -300,20 +303,20 @@ impl Used {
         Ok(())
     }
 
-    /// Takes `g` on the first day from `from` with `g` left, before `end` (`None`: to the end of the calendar); `None` when no such day has it. Days enter as the search needs them, doubling, never past `end`.
-    fn take_before(
+    /// The first day from `from` with `g` left, before `end` (`None`: to the end of the calendar): its index and its date; `None` when no such day has it. Takes nothing. Days enter as the search needs them, doubling, never past `end`.
+    fn find_before(
         &mut self,
         rooms: &Rooms,
         g: NonZeroU64,
         from: Date,
         end: Option<Date>,
-    ) -> Result<Option<PickupDate>, NotBooked> {
+    ) -> Result<Option<(usize, PickupDate)>, NotBooked> {
         self.reach(rooms, from)?;
         let start = self.index(from);
         let stop = end.map_or(self.index(Date::MAX) + 1, |end| self.index(end)); // the days searched: before `stop`
         loop {
             if let Some(i) = self.left.first_at_least(start, g).filter(|&i| i < stop) {
-                return Ok(Some(self.take(i, g)?));
+                return Ok(Some((i, PickupDate::new(self.day(i)?))));
             }
             if self.left.len() >= stop {
                 return Ok(None);
@@ -321,12 +324,30 @@ impl Used {
             self.fill(rooms, (2 * self.left.len()).min(stop))?;
         }
     }
+}
 
-    /// Takes `g` on day `i`, which has it left: the pickup. Its date is worked out first, so a failure takes nothing.
-    fn take(&mut self, i: usize, g: NonZeroU64) -> Result<PickupDate, OutOfCalendarError> {
-        let day = self.day(i)?;
-        self.left.set(i, self.left.get(i) - g.get()); // the search found at least `g`
-        Ok(PickupDate::new(day))
+/** Room found for one parcel and not yet taken (`Hubs::find`). Dropping it takes nothing.
+
+It borrows the hubs, so nothing changes them while it lives: day `i` still has `g` left and its index still names it when `take` runs, and `take` cannot fail. `take` consumes it, so one find takes room once.
+*/
+pub struct Slot<'a> {
+    used: &'a mut Used,
+    i: usize,
+    g: u64,
+    pickup: PickupDate, // day `i`, worked out by the search
+}
+
+impl Slot<'_> {
+    /// The day the parcel would be picked up, lent: an owned `PickupDate` comes only from `take`, once the room is taken.
+    pub fn pickup(&self) -> &PickupDate {
+        &self.pickup
+    }
+
+    /// Takes the room: the pickup.
+    pub fn take(self) -> PickupDate {
+        let Slot { used, i, g, pickup } = self;
+        used.left.set(i, used.left.get(i) - g); // the search found at least `g`, and nothing has changed since
+        pickup
     }
 }
 
@@ -359,7 +380,8 @@ mod tests {
 
         fn take(&mut self, vehicle: Vehicle, origin: Depot, g: u64, day: Date) -> Result<Date, NotBooked> {
             let World { capacity, addressing, hubs } = self;
-            hubs.take(capacity, addressing, vehicle, origin, &grams(g), OrderDate::any(day)).map(Date::from)
+            hubs.find(capacity, addressing, vehicle, origin, &grams(g), OrderDate::any(day))
+                .map(|slot| Date::from(slot.take()))
         }
     }
 
@@ -404,6 +426,21 @@ mod tests {
         let on = |day| pickups.iter().filter(|&&d| d == day).count();
         assert_eq!((on(date!(2025 - 06 - 26)), on(date!(2025 - 06 - 27))), (6, 6)); // 60 kg a day
         assert_eq!((on(date!(2025 - 06 - 28)), on(date!(2025 - 06 - 29))), (1, 1)); // then 10 kg a day
+    }
+
+    #[test]
+    fn a_slot_dropped_takes_nothing() {
+        let (mut world, depot) = shrinking();
+        let day = date!(2025 - 06 - 26);
+        {
+            let World { capacity, addressing, hubs } = &mut world;
+            let slot = hubs
+                .find(capacity, addressing, Vehicle::Motorbike, depot, &grams(60_000), OrderDate::any(day))
+                .unwrap();
+            assert_eq!(slot.pickup(), &PickupDate::new(day));
+        } // the slot is dropped untaken, as in `book` when the promise fails
+        assert_eq!(world.take(Vehicle::Motorbike, depot, 60_000, day), Ok(day)); // the whole day was still there
+        assert_eq!(world.take(Vehicle::Motorbike, depot, 60_000, day), Ok(date!(2025 - 06 - 27))); // and now it is taken
     }
 
     #[test]

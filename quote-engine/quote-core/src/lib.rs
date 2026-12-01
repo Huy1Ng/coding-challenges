@@ -73,34 +73,34 @@ pub enum InputRejection {
 
 // ---- The flow: Request → Shipment → Priced → Booking, one stage per step
 
-/// Why `process` made no booking: a business answer (an output line; the run goes on) or a fatal error (the run stops). The type keeps the two apart, so neither is taken for the other.
+/// Why `process` made no booking: a business answer (a rejection: an output line) or no answer at all (unanswerable). The type keeps the two apart, so neither is taken for the other. Either way nothing changed: `book` takes room only for a booking. What to do next is the caller's: the core says what happened, not whether to stop.
 #[derive(PartialEq, Eq, Debug)]
 pub enum NotProcessed {
     Rejected(Rejection),
-    Fatal(FatalError),
+    Unanswerable(UnanswerableError),
 }
 
-/// What stops the run: no output line would be right. Each kind keeps its own type and message; this only gathers them, so the shell shows one without matching it.
+/// No output line would be right: a mechanical limit (a weight or price past `u64`, a day past the calendar) or a broken assumption (spec 2.1: an order's hub is in capacity.json). Not a rejection, which is an answer. Each kind keeps its own type and message; this only gathers them, so a front end shows one without matching it.
 #[derive(PartialEq, Eq, Debug)]
-pub enum FatalError {
+pub enum UnanswerableError {
     OutOfCalendar(OutOfCalendarError),
     NoHub(NoHubError),
     WeightOverflow(WeightOverflowError),
     MoneyOverflow(MoneyOverflowError),
 }
 
-impl fmt::Display for FatalError {
+impl fmt::Display for UnanswerableError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FatalError::OutOfCalendar(e) => e.fmt(f),
-            FatalError::NoHub(e) => e.fmt(f),
-            FatalError::WeightOverflow(e) => e.fmt(f),
-            FatalError::MoneyOverflow(e) => e.fmt(f),
+            UnanswerableError::OutOfCalendar(e) => e.fmt(f),
+            UnanswerableError::NoHub(e) => e.fmt(f),
+            UnanswerableError::WeightOverflow(e) => e.fmt(f),
+            UnanswerableError::MoneyOverflow(e) => e.fmt(f),
         }
     }
 }
 
-impl std::error::Error for FatalError {}
+impl std::error::Error for UnanswerableError {}
 
 impl From<Rejection> for NotProcessed {
     fn from(r: Rejection) -> NotProcessed {
@@ -112,7 +112,7 @@ impl From<NotShippable> for NotProcessed {
     fn from(n: NotShippable) -> NotProcessed {
         match n {
             NotShippable::Rejected(r) => NotProcessed::Rejected(Rejection::Input(r)),
-            NotShippable::WeightOverflow(e) => NotProcessed::Fatal(FatalError::WeightOverflow(e)),
+            NotShippable::WeightOverflow(e) => NotProcessed::Unanswerable(UnanswerableError::WeightOverflow(e)),
         }
     }
 }
@@ -121,7 +121,7 @@ impl From<NotPriced> for NotProcessed {
     fn from(n: NotPriced) -> NotProcessed {
         match n {
             NotPriced::NoRoute => NotProcessed::Rejected(Rejection::NoRoute),
-            NotPriced::MoneyOverflow(m) => NotProcessed::Fatal(FatalError::MoneyOverflow(m)),
+            NotPriced::MoneyOverflow(m) => NotProcessed::Unanswerable(UnanswerableError::MoneyOverflow(m)),
         }
     }
 }
@@ -148,8 +148,10 @@ pub fn process(
     let priced = price(fees, fuel, routing, shipment)?; // NO_ROUTE
     book(hubs, capacity, addressing, priced).map_err(|n| match n {
         NotBooked::TooHeavy => NotProcessed::Rejected(Rejection::TooHeavy),
-        NotBooked::NoHub(refused) => NotProcessed::Fatal(FatalError::NoHub(NoHubError::new(geo, refused))), // named here: `geo` is at hand
-        NotBooked::OutOfCalendar(e) => NotProcessed::Fatal(FatalError::OutOfCalendar(e)),
+        NotBooked::NoHub(refused) => {
+            NotProcessed::Unanswerable(UnanswerableError::NoHub(NoHubError::new(geo, refused)))
+        } // named here: `geo` is at hand
+        NotBooked::OutOfCalendar(e) => NotProcessed::Unanswerable(UnanswerableError::OutOfCalendar(e)),
     })
 }
 

@@ -1,0 +1,4 @@
+dist/
+e2e/.venv/
+e2e/.pytest_cache/
+__pycache__/

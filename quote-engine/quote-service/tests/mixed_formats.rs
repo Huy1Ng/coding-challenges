@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 /// The output line of one order, run alone, without its `order_id`.
 fn quote(created_at: &str, from: &Value, to: &Value) -> Value {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut engine = Engine::load(&root.join("tests/spec/data"), Orders::in_memory().unwrap()).unwrap();
+    let mut engine = Engine::load(&root.join("../../coding-challenge-4/data"), Orders::in_memory().unwrap()).unwrap();
     let order = json!({"order_id": "x", "created_at": created_at, "weight_g": 1500, "from": from, "to": to});
     let mut out = Vec::new();
     engine.handle(&order.to_string(), &mut out).unwrap();

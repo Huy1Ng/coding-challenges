@@ -8,6 +8,8 @@ use std::path::Path;
 use anyhow::bail;
 use rusqlite::{Connection, OptionalExtension, Result, params};
 
+use crate::record::Record;
+
 const SCHEMA: &str = "
 CREATE TABLE orders (           -- rowid: arrival order (rows are never deleted)
     order_id TEXT NOT NULL UNIQUE,  -- the dedupe key
@@ -57,25 +59,6 @@ impl Orders {
         Ok(Orders { conn, pending: 0, _temp: temp })
     }
 
-    /// The line printed the first time `order_id` was seen.
-    pub fn result(&self, order_id: &str) -> Result<Option<String>> {
-        self.conn
-            .prepare_cached("SELECT result FROM orders WHERE order_id = ?1")?
-            .query_row([order_id], |r| r.get(0))
-            .optional()
-    }
-
-    pub fn record(&mut self, order_id: &str, ask: &str, result: &str) -> Result<()> {
-        self.conn
-            .prepare_cached("INSERT INTO orders (order_id, ask, result) VALUES (?1, ?2, ?3)")?
-            .execute(params![order_id, ask, result])?;
-        self.tick()
-    }
-
-    pub fn finish(self) -> Result<()> {
-        self.conn.execute_batch("COMMIT")
-    }
-
     fn tick(&mut self) -> Result<()> {
         self.pending += 1;
         if self.pending >= BATCH {
@@ -83,5 +66,26 @@ impl Orders {
             self.pending = 0;
         }
         Ok(())
+    }
+}
+
+impl Record for Orders {
+    fn result(&self, order_id: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT result FROM orders WHERE order_id = ?1")?
+            .query_row([order_id], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn record(&mut self, order_id: &str, ask: &str, result: &str) -> anyhow::Result<()> {
+        self.conn
+            .prepare_cached("INSERT INTO orders (order_id, ask, result) VALUES (?1, ?2, ?3)")?
+            .execute(params![order_id, ask, result])?;
+        Ok(self.tick()?)
+    }
+
+    fn finish(self) -> anyhow::Result<()> {
+        Ok(self.conn.execute_batch("COMMIT")?)
     }
 }

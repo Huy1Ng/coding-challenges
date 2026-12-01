@@ -14,7 +14,7 @@ Status: implemented (build steps 1–8: the real normaliser, the segment tree, t
 | Output is a pure function of `(data folder, input stream)` | spec 1.2 |
 | Nothing reads the system clock | spec 1.2 |
 
-**[decided]** Native first. WASM is a stretch goal. It stays possible because the core does no IO.
+**[decided]** Native first. WASM is a stretch goal. It stays possible because the core does no IO. Built 2026-12-01 as `quote-wasm`: the engine in a browser page with an order form, the data folder baked in, the record of orders in memory (section 12, "WASM").
 
 **[decided]** A *run* is one invocation of `run.sh`: it starts from empty state and ends at EOF. State never carries over between runs. A restart is a new run, and recovery means replaying the input from line 1, which gives identical output.
 
@@ -131,9 +131,15 @@ quote-engine/              (repo root: ../quote-engine)
     build.rs       RawOrder → Request
     output.rs      the output line, built as a String (cannot fail): line, replay (duplicate: true); the spelling of lanes and reasons
     tests/         worked examples, duplicates, check order, mixed formats
-      spec/        vendored from the challenge: data/ and worked-examples.json
-  quote-cli/       the binary `quote-engine`: args, stdin/stdout loop, flush policy
+  quote-cli/       the binary `quote-engine`: args (clap derive), stdin/stdout loop, flush policy
     src/main.rs
+  quote-wasm/      the engine in the browser; not a default member. build.sh → dist/quote-engine.html (cargo for wasm32,
+                   wasm-bindgen, then bundle.py): one file, the wasm inlined as base64, opened from disk with no server
+    src/lib.rs     QuoteEngine { engine: Engine<MemoryRecord> }: new(), handle(line); names() for suggestions;
+                   the challenge's data/ baked in with include_str!
+    page/          index.html + main.js: the order form, no framework; bundle.py splices them, the glue (a data: URL
+                   behind an import map) and the wasm into the one file
+    e2e/           Playwright (Python, uv), on the file at file://: the worked examples and the form, in Chromium, Firefox and WebKit
 ```
 
 ## 4. Reference data, one part per concern
@@ -500,6 +506,23 @@ The rest cannot overflow by construction: `Price::new` checks the rounded total 
 
 Everything up to `Fitted` is pure. `book` rejects nothing: its only error is `OutOfCalendarError`, which stops the run rather than producing a rejected line.
 
+### Booking: find, promise, take **[decided 2026-12-01]**
+
+`book` is all or nothing: `Hubs::find` → `Slot::pickup().promise(..)` → `Slot::take()`.
+
+```rust
+pub struct Slot<'a> { used: &'a mut Used, i: usize, g: u64, pickup: PickupDate } // room found, not taken
+impl Slot<'_> {
+    pub fn pickup(&self) -> &PickupDate; // lent: an owned PickupDate comes only from take
+    pub fn take(self) -> PickupDate;     // one tree update; cannot fail
+}
+```
+
+- `find` does the whole search (TOO_HEAVY, `NoHub`, the walk, the pickup's date) and takes nothing. It still needs `&mut Hubs`: days enter a hub lazily, at full room, so no capacity is used.
+- The `Slot` borrows the hub mutably, so nothing changes the hubs while it lives: day `i` still has `g` left and its index still names it (`reach` can move a hub's first day back, and it cannot run meanwhile). `take(self)` consumes it, so one find takes once. Every error path is a `?` that drops the slot: no undo code.
+- Taking is not a second walk: the slot keeps the day's index, so `take` is the one `MaxTree::set` the old `take` made. The cost is one more hash lookup per booking: the search loop yields `(hub, i, pickup)` as plain data and the slot borrows the hub after it, because today's borrow checker refuses a borrow returned from inside a loop that borrows again on the next pass (Polonius accepts it).
+- Why: the old `take` subtracted the room as the search found it, and `book` added the promise after, so an `OutOfCalendarError` in the promise left room used with no booking. That was fine for a CLI that exits, not for a caller that goes on (section 12, "WASM").
+
 ### Rejections are values, not errors
 
 ```rust
@@ -515,19 +538,22 @@ Each stage's error holds only the reasons that stage can raise: `NotShippable::R
 
 `Rejection` sits in the `Err` slot of `Result` so that `?` short-circuits the chain, the same pattern as `std::sync::mpsc::TryRecvError::Empty`. It is a business answer, not a failure: it becomes a normal output line and the run continues. All nine live in the core, because every check runs there; the edge only spells them (`output.rs`).
 
-Three kinds of "not ok" are kept apart:
+Four kinds of "not ok" are kept apart, by what they leave behind; each front end decides what it means:
 
-| Kind | Type | Effect |
-| --- | --- | --- |
-| rejection (business answer) | `Rejection` | rejected output line, run continues |
-| bad reference data | `anyhow::Error`, with the file as context | engine refuses to start, exit 1 |
-| IO fault, or `NotProcessed::Fatal(FatalError)` | `anyhow::Error`, with the order and line as context | run stops, exit 1 |
+| Kind | Raised as | Leaves behind | CLI | page |
+| --- | --- | --- | --- | --- |
+| rejection (business answer) | `Rejection` | a rejected output line | prints it | shows it |
+| bad reference data | `anyhow::Error`, with the file as context | no engine | exit 1 | build fails (data baked in) |
+| unanswerable order (`NotProcessed::Unanswerable(UnanswerableError)`), a line that breaks a spec 2.7 promise, a failed id lookup | `HandleError::Refused` | nothing changed | stops, exit 1 | shows it, takes the next line |
+| failed record after a booking | `HandleError::Inconsistent` | room taken that no record shows; the engine answers no more lines | stops, exit 1 | cannot happen (`MemoryRecord`) |
 
-`NotProcessed` is `Rejected(Rejection) | Fatal(FatalError)`: the type keeps the two kinds apart. `FatalError` gathers the four that stop the run (out of calendar, no hub, weight or money past `u64`), each keeping its own type and message, so the service passes it on with one arm.
+`NotProcessed` is `Rejected(Rejection) | Unanswerable(UnanswerableError)`: the type keeps the two kinds apart. A rejection is an answer; an unanswerable order has none that would be right, from a mechanical limit (out of calendar, weight or money past `u64`) or a broken assumption (no hub in capacity.json). `UnanswerableError` gathers the four, each keeping its own type and message, so the service passes it on with one arm. It was `FatalError` until 2026-12-01: the name said what the caller should do (stop), which stopped being true once `book` went all or nothing and the page went on after one. Errors are named by what happened, not by what to do about it.
+
+`HandleError` is the service's one typed error, because the front ends match it: they, not the service, decide what an error means. The rest of the service's errors are `anyhow::Error`, shown and never matched.
 
 The edge's serde types do the parsing that needs no judgement (`raw.rs`): the date, each address in its `Format` with its names normalised, each number as a `Field`. A number past `u64` is kept as an error until the order is evaluated, so a duplicate still replays.
 
-The core's errors stay typed (`NotProcessed`, `GeoError`, the `…Error` structs), because the service matches them: a rejection is a line, everything else stops the run. From the service out (service, CLI, stress generator), errors are only shown, never matched, so they are `anyhow::Error`: `?` plus `.context(..)`, printed once with `{:#}` as a chain (`line 812: order-0042: the price is past … dong`).
+The core's errors stay typed (`NotProcessed`, `GeoError`, the `…Error` structs), because the service matches them: a rejection is a line, an unanswerable order is `HandleError::Refused`. From the service out, one error is matched: `HandleError`, by the front ends (CLI, page), each deciding what `Refused` and `Inconsistent` mean. Every other error from there on (loading, the record, IO, the stress generator) is only shown, never matched, so it is `anyhow::Error`, and `HandleError` carries one: `?` plus `.context(..)`, printed once with `{:#}` as a chain (`line 812: order-0042: the price is past … dong`).
 
 What an order gets is `Result<Booking, Rejection>`, with no enum of our own: a rejection is the `Err` value, like everywhere else in the pipeline. The writer prints it and the store records the printed line by `order_id`.
 
@@ -647,6 +673,7 @@ line → serde (order_id) → store.result(id)? ──hit──▶ replay(first 
 - Dedupe runs after the JSON parse (it needs `order_id`) and before the edge checks: a duplicate replays its first line even if its body is now invalid or different, and takes no capacity.
 - Replay cannot be recomputed (capacity has been used since), so the first output line is stored verbatim; `output::replay` flips `duplicate` to `true`.
 - What is left stays in memory in the core: its first-fit search probes days per order and is worth testing purely. Each booking's result lands in `orders`, so analytics sees all capacity use.
+- The core books all or nothing, so an error leaves the hubs as they were and the caller decides what it means. Only a failed record, after its booking took room, breaks the invariant: then the `Engine` is `Inconsistent`, answers no more lines, and says so (`HandleError::Inconsistent`; section 12, "WASM").
 
 ### Store **[decided]: SQLite** (`rusqlite`, bundled)
 
@@ -694,6 +721,17 @@ Audit by replay: an independent reader rebuilds capacity use from `orders` in `r
 - Read with `BufReader::read_line` into a reused `String`. Write with `BufWriter` into a reused `Vec<u8>`, using `itoa` and a hand-written writer with fixed key order.
 - Flush when the input buffer is empty, before a read that may block. Bulk runs get full-buffer throughput, and interactive callers get each quote at once.
 - Input is not memory-mapped: the spec asks for line-at-a-time processing, and the input may be a pipe.
+
+### WASM
+
+`quote-wasm` runs the same `Engine` in a page, one order per call: `QuoteEngine::handle(line) -> line`. What changed in the service to allow it:
+
+- **The loader splits** into `load::compile(&DataFiles)` (seven file texts → `DataFolder`, no IO) and `load(dir)`, which reads the folder and compiles it. The CLI calls `load`; wasm compiles the files it bakes in.
+- **The record is a trait**, `record::Record` (`result`, `record`, `finish`), and `Engine<R: Record>` keeps the one invariant. Two impls: `orders::Orders` (SQLite) and `record::MemoryRecord` (a `HashMap` from order_id to first result; no ask, since a replay needs only the result). `rusqlite` and `tempfile` sit behind the service's `sqlite` feature; the workspace turns default features off and `quote-cli` asks for `sqlite`.
+
+**[decided]** Memory, not SQLite, in wasm. rusqlite 0.43 does build for `wasm32-unknown-unknown` through `sqlite-wasm-rs`, but that compiles SQLite's C with `cc`, and Apple clang has no wasm backend: it leaves an empty archive, and the link fails (`undefined symbol: sqlite3_finalize`). A Homebrew LLVM would fix it, at the cost of a C toolchain on every machine that builds the page, for a record a form never fills. Revisit if the page ever takes whole order files and the heap (about 150–200 B per order) becomes the limit; then SQLite on OPFS in a Web Worker.
+
+**Errors are values; the engine says what happened, the front end decides what it means [decided].** The CLI and the page run the same `Engine` and get the same `HandleError`s, and match them differently: the CLI stops at the first, the page shows a `Refused` line and takes the next. That is only sound if a refused line leaves the engine as it was. The first cut did not: `book` took room, then added the promise, so an `OutOfCalendarError` there left capacity used that no record showed. The core's comment ("the run stops on it, so … nothing anyone reads") assumed a caller that exits. Now `book` is all or nothing (section 6, "Booking: find, promise, take"), so every core error is `Refused`. The one failure left that leaves room taken with nothing recorded is a failed `record`, after its booking: `HandleError::Inconsistent`, and the engine (`Run { Going { hubs, orders } | Inconsistent(first error) }`, section 10) answers every later line with it. `quote-service` is the middle layer: it says which of the two an error is and keeps an inconsistent engine from answering; it does not decide to stop. Each front end matches both variants by name, so a third kind would make each decide again.
 
 ### Copies per line
 
@@ -743,6 +781,8 @@ Changes that materially move time or memory. 1M load file, release build, `/usr/
 | hub promises checked: complete boards at load (`Hubs::new`), a hub not in the file is fatal in `quote`; `book` indexes the board (2026-11-26) | 3.0 s | 6.3 MB | within noise: interleaved with the commit before it, 2.93 and 2.95 s against 3.02 and 2.93 s. The hot path does the same lookups; the check runs once at load (63 depots × 3 change days × 2 vehicles). The machine read slower than the rows above that day |
 | no coerced values: exact input numbers, `BeyondAnyHub`, checked money (`MoneyOverflowError`), checked ledger sum, roads bounded at load (2026-11-26) | 2.9 s | 6.3 MB | within noise: 2.94 and 2.97 s against 2.93 s for the commit before, interleaved; output identical |
 | no hub type: `Capacity` owns one `Period { edition, board }` per change day, boards keyed by province and by region, `quote` and `book` take no editions (2026-11-27) | 2.9 s | 6.3 MB | within noise: interleaved with 830de16, 3.13, 2.93 and 2.82 s against 3.21, 2.84 and 2.85 s. The hot path does the same lookups through one schedule instead of two; an edition copy per period (3 periods) is made once at load. Output byte-identical |
+| `Engine<R: Record>` with a `Run { Going, Stopped }` state, the loader split (`compile`), clap for the CLI (2026-12-01) | 3.0 s | 6.8 MB | within noise: two interleaved rounds against c87fa2a, medians of 5: load 3.03 and 3.06 s against 3.08 and 3.05 s; random-ids:50 5.46 and 5.46 s against 5.39 and 5.50 s. The +0.3 MB is clap's code: the binary grew 386 KB, and on empty input RSS is 4.24 against 3.98 MB. Output byte-identical on both files |
+| `book` all or nothing: `Hubs::find` → promise → `Slot::take`; `Engine` stops only on a failed record (2026-12-01) | 3.0 s | 6.7 MB | within noise: two interleaved rounds against the build before, medians of 5 at 1M: load 2.97 and 2.99 s against 3.01 and 2.98 s; fragment (the search-heavy case) 2.83 and 2.84 s against 2.91 and 2.84 s; random-ids:50 5.23 and 5.24 s against 5.21 and 5.22 s. One more hash lookup per booking, no second walk. Output byte-identical on all three files |
 
 Not material (same within noise): `time::Date` instead of the hand-rolled calendar; the module regroup; saturating money.
 Measurement trap: piping output into `cmp` added about 4 s of wall time; compare files afterwards instead.
@@ -823,13 +863,13 @@ Each step ends with green tests.
 
 **Policy [decided]: types first, tests for what types cannot rule out.** The design is type-driven to keep the suite small. A test earns its place only for what the types and the flow cannot prevent: arithmetic and spec numbers, algorithms (shortest path, board lookup), parsing untrusted input, data that can still break a promise (`ceiling`, booking ends when room shrinks), and the flow end to end. Thin wrappers over a library are not tested (`calendar::next`, `Days::after` only call `time`).
 
-**Test data is vendored [decided].** The integration tests read `quote-service/tests/spec/` (the challenge's `data/` and `worked-examples.json`, copied), never a folder outside the crate. The worked examples' answers hold only for that data, so the two are refreshed together.
+**Test data is the challenge's, read in place [decided 2026-12-01].** The integration tests, the Playwright tests and the wasm build all read `coding-challenge-4/data` and `coding-challenge-4/examples/worked-examples.json`: one copy. The worked examples' answers hold only for that data, so a copy of either could drift from the other. Until 2026-12-01 both were vendored into `quote-service/tests/spec/` so the crate read nothing outside it, and the wasm crate vendored a third copy of the data; that bought self-containment the repo does not need, at the price of copies to keep identical.
 
 **Plus one happy path [decided]**, as a tutorial for the next developer or agent: `process_prices_quotes_and_books_order_0001` in `quote-core/src/lib.rs`. It builds a two-province world with the real fees and fuel board and order-0001 from public constructors, the way `load` and the edge do, then runs `process`. One test, not one per stage: the stages are covered by it, by the arithmetic tests, and by the worked examples.
 
 | Test | Covers |
 | --- | --- |
-| worked examples runner | every block of the vendored `tests/spec/worked-examples.json`, diffed line by line |
+| worked examples runner | every block of the challenge's `examples/worked-examples.json`, diffed line by line |
 | AC-07 rule 1 | same pre-merger orders with the merger date moved far into the future: price fields identical |
 | AC-07 rule 2 | old vs new address in two fresh runs: identical apart from `order_id` |
 | a province fills up | 60 kg a day, three 25 kg orders |

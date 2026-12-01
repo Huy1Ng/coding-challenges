@@ -1,4 +1,4 @@
-# The shell: args, stdin → stdout. The binary keeps the product name, so `run.sh` is unchanged.
+# The shell: args (clap), stdin → stdout. The binary keeps the product name, so `run.sh` is unchanged.
 [package]
 name = "quote-cli"
 version.workspace = true
@@ -10,7 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-quote-service.workspace = true
+clap.workspace = true
+quote-service = { workspace = true, features = ["sqlite"] }
 
 [lints]
 workspace = true

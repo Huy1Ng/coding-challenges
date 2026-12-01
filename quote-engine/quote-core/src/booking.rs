@@ -1,4 +1,4 @@
-/*! Spec 2.3: the last stage, `Priced → Booking`: the order's hub checks TOO_HEAVY and takes room on the first day the parcel fits (`hub`), then the promise is added.
+/*! Spec 2.3: the last stage, `Priced → Booking`: the order's hub checks TOO_HEAVY and finds the first day the parcel fits (`hub`), the promise is added, and only then is the room taken.
 
 The hubs are the one piece of state a run changes. The core keeps none of its own: the caller owns the `Hubs` and lends them, `&mut`, to this one stage, so the signature says which step changes state and every other stage is plainly pure.
 */
@@ -32,9 +32,9 @@ impl From<OutOfCalendarError> for NotBooked {
     }
 }
 
-/** Stage `Priced → Booking`: takes room in the order's hub, in arrival order (`hub::Hubs::take`, which rejects TOO_HEAVY first and takes nothing then; `capacity` gives the rooms and `addressing` the hub of each day), and adds the promise: the pickup plus transit, plus any extra days for distance.
+/** Stage `Priced → Booking`: finds room in the order's hub, in arrival order (`hub::Hubs::find`, which rejects TOO_HEAVY first; `capacity` gives the rooms and `addressing` the hub of each day), adds the promise (the pickup plus transit, plus any extra days for distance), then takes the room.
 
-`OutOfCalendarError` is a machine error, not a rejection: the pickup or promised day lies past year 9999. The run stops on it, so a promise that fails after room is taken leaves nothing anyone reads.
+All or nothing: every way it fails comes before the take, so a `NotBooked` leaves the hubs as they were. `OutOfCalendarError` is a machine error, not a rejection: the pickup or promised day lies past year 9999.
 */
 pub fn book(
     hubs: &mut Hubs,
@@ -43,8 +43,9 @@ pub fn book(
     priced: Priced,
 ) -> Result<Booking, NotBooked> {
     let Priced { lane, distance, vehicle, origin, day, chargeable, price, transit, extra_days } = priced;
-    let pickup = hubs.take(capacity, addressing, vehicle, origin, &chargeable, day)?;
-    let promised = pickup.promise(transit, extra_days)?;
+    let slot = hubs.find(capacity, addressing, vehicle, origin, &chargeable, day)?; // takes nothing
+    let promised = slot.pickup().promise(transit, extra_days)?; // a failure drops the slot: still nothing taken
+    let pickup = slot.take();
     Ok(Booking { lane, chargeable, price, distance, pickup, promised })
 }
 

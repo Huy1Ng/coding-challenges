@@ -1,6 +1,6 @@
-# A functional core and the service around it. Dependencies: cli → service → core. The core owns the logic and the types of the state a run changes (the hubs); the service owns the state's values and all IO (the data folder, stdin and stdout, the SQLite record of orders). `segtree`, the data structure each hub keeps its days in; `quote-utils`, pure helpers the core and the service use. See DESIGN.md §3. `tests` stands apart: it writes stress inputs for `scripts/test_stress.sh`.
+# A functional core and the service around it. Dependencies: cli → service → core. The core owns the logic and the types of the state a run changes (the hubs); the service owns the state's values and all IO (the data folder, stdin and stdout, the SQLite record of orders). `segtree`, the data structure each hub keeps its days in; `quote-utils`, pure helpers the core and the service use. See DESIGN.md §3. `tests` stands apart: it writes stress inputs for `scripts/test_stress.sh`. `quote-wasm` stands apart too: the engine in the browser, built for wasm32 by its own `build.sh`.
 [workspace]
-members = ["quote-core", "quote-service", "quote-cli", "quote-utils", "segtree", "tests"]
+members = ["quote-core", "quote-service", "quote-cli", "quote-utils", "segtree", "tests", "quote-wasm"]
 # What `cargo build` and `cargo test` take without `-p` or `--workspace`: the product, not the stress generator.
 default-members = ["quote-core", "quote-service", "quote-cli", "quote-utils", "segtree"]
 resolver = "3"
@@ -11,7 +11,7 @@ edition = "2024"
 
 [workspace.dependencies]
 quote-core = { path = "quote-core" }
-quote-service = { path = "quote-service" }
+quote-service = { path = "quote-service", default-features = false } # members pick the record: the CLI `sqlite`, wasm none
 quote-utils = { path = "quote-utils" }
 segtree = { path = "segtree" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
@@ -19,6 +19,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The shell's errors: shown, never matched. The core keeps typed errors.
 anyhow = "1"
+# Command lines, declared as structs.
+clap = { version = "4.6.10", features = ["derive"] }
 csv = "1"
 tempfile = "3.27.0"
 # No default features: no `std`, so no `now()`. Dates are arithmetic only.

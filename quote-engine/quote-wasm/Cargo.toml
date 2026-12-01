@@ -1,0 +1,20 @@
+# The engine in the browser: `QuoteEngine` for JS (wasm-bindgen), the data folder baked in, and a page with an order form (`page/`). The record of orders is in memory (`MemoryRecord`): no SQLite. Build with `./build.sh`: one file, `dist/quote-engine.html`, the wasm inlined; open it from disk. Not a default member: `cargo build` and `run.sh` skip it.
+[package]
+name = "quote-wasm"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+csv.workspace = true
+quote-service.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+
+[lints]
+workspace = true

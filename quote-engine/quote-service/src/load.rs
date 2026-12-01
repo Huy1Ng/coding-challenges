@@ -1,4 +1,4 @@
-/*! The shell that reads the data folder once and compiles it into one part per core concern. Files are read and their rows handed over as the files spell them; the core builds its tables from the rows (`Geo::build`) and every name in capacity.json is looked up there.
+/*! The shell that reads the data folder once (`load`) and compiles it (`compile`, no IO) into one part per core concern. Files are read and their rows handed over as the files spell them; the core builds its tables from the rows (`Geo::build`) and every name in capacity.json is looked up there.
 
 A data folder that breaks the spec's promises stops the engine here, before the first order.
 */
@@ -35,17 +35,42 @@ pub struct DataFolder {
     pub geo: Geo,
 }
 
-/// The data folder, compiled.
+/// The seven files of a data folder, as text: what `compile` reads. The CLI reads them from a folder (`load`); the wasm build bakes them in.
+pub struct DataFiles<'a> {
+    pub provinces: &'a str,
+    pub regions: &'a str,
+    pub mapping: &'a str,
+    pub roads: &'a str,
+    pub fees: &'a str,
+    pub fuel_prices: &'a str,
+    pub capacity: &'a str,
+}
+
+/// The data folder, read and compiled.
 pub fn load(dir: &Path) -> Result<DataFolder> {
-    let names: Vec<String> = json(dir, "provinces.json")?;
-    let region_of: HashMap<String, String> = json(dir, "regions.json")?;
+    let read = |file: &str| fs::read_to_string(dir.join(file)).with_context(|| file.to_owned());
+    compile(&DataFiles {
+        provinces: &read("provinces.json")?,
+        regions: &read("regions.json")?,
+        mapping: &read("mapping.csv")?,
+        roads: &read("roads.json")?,
+        fees: &read("fees.json")?,
+        fuel_prices: &read("fuel-prices.json")?,
+        capacity: &read("capacity.json")?,
+    })
+}
+
+/// The data folder's files, compiled. No IO.
+pub fn compile(files: &DataFiles) -> Result<DataFolder> {
+    let names: Vec<String> = json(files.provinces, "provinces.json")?;
+    let region_of: HashMap<String, String> = json(files.regions, "regions.json")?;
     let regions = names
         .iter()
         .map(|p| region_of.get(p).with_context(|| format!("regions.json: no region for {p}")))
         .collect::<Result<Vec<&String>>>()?;
     let provinces: Vec<ProvinceRow> =
         names.iter().zip(&regions).map(|(name, region)| ProvinceRow { name, region }).collect();
-    let Mapping { merge_date, rows } = mapping(&read(dir, "mapping.csv")?).context("mapping.csv")?;
+    let Mapping { merge_date, rows } = mapping(files.mapping).context("mapping.csv")?;
     let mapping: Vec<MappingRow> = rows
         .iter()
         .map(|r| MappingRow {
@@ -56,16 +81,16 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
             new_ward: &r.new_ward,
         })
         .collect();
-    let roads: RoadsFile = json(dir, "roads.json")?;
+    let roads: RoadsFile = json(files.roads, "roads.json")?;
     let edges: Vec<Road> = roads.roads.iter().map(|r| Road { from: &r.from, to: &r.to, km: Km(r.km) }).collect();
     let geo = Geo::build(&provinces, &mapping, &edges)?;
 
     let province =
         |name: &str| geo.provinces.query(&NormalizedName::from(name)).map_err(|_| anyhow!("unknown province {name}"));
     let region = |name: &str| geo.regions.query(name).map_err(|_| anyhow!("unknown region {name}"));
-    let fees = fees(json(dir, "fees.json")?);
-    let fuel = fuel_boards(json(dir, "fuel-prices.json")?)?;
-    let capacity = capacity(json(dir, "capacity.json")?, &province, &region)?;
+    let fees = fees(json(files.fees, "fees.json")?);
+    let fuel = fuel_boards(json(files.fuel_prices, "fuel-prices.json")?)?;
+    let capacity = capacity(json(files.capacity, "capacity.json")?, &province, &region)?;
     let start = CalendarStartDate::new(&fuel);
 
     let addressing = AddressingSchedule::new(merge_date);
@@ -74,13 +99,9 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     Ok(DataFolder { fees, start, fuel, addressing, routing, capacity, geo })
 }
 
-fn read(dir: &Path, file: &str) -> Result<String> {
-    fs::read_to_string(dir.join(file)).with_context(|| file.to_owned())
-}
-
 /// A JSON file, parsed straight into its typed shape: a missing key, a zero where a divisor goes, an unknown vehicle or a bad date stops the load here, named by serde.
-fn json<T: DeserializeOwned>(dir: &Path, file: &str) -> Result<T> {
-    serde_json::from_str(&read(dir, file)?).with_context(|| file.to_owned())
+fn json<T: DeserializeOwned>(text: &str, file: &str) -> Result<T> {
+    serde_json::from_str(text).with_context(|| file.to_owned())
 }
 
 fn kg(kg: u64) -> Result<Grams> {

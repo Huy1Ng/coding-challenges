@@ -8,9 +8,9 @@ use quote_service::Engine;
 use quote_service::orders::Orders;
 use serde_json::{Value, json};
 
-fn engine() -> Engine {
+fn engine() -> Engine<Orders> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    Engine::load(&root.join("tests/spec/data"), Orders::in_memory().unwrap()).unwrap()
+    Engine::load(&root.join("../../coding-challenge-4/data"), Orders::in_memory().unwrap()).unwrap()
 }
 
 fn order(id: &str, weight_g: Value) -> String {
@@ -22,7 +22,7 @@ fn order(id: &str, weight_g: Value) -> String {
     .to_string()
 }
 
-fn send(engine: &mut Engine, line: &str) -> Value {
+fn send(engine: &mut Engine<Orders>, line: &str) -> Value {
     let mut out = Vec::new();
     engine.handle(line, &mut out).unwrap();
     serde_json::from_slice(&out).unwrap()
