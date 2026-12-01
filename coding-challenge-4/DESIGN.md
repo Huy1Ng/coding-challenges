@@ -1,6 +1,6 @@
 # Design: Merger Day quote engine
 
-Status: implemented (build steps 1–8: the real normaliser, the segment tree, the service and store; all 22 worked examples pass). Sections 3 to 9 describe the code as it is; section 18 lists where it differs from earlier drafts. Decisions are marked **[decided]**, open points **[open]**.
+Status: implemented (build steps 1–8: the real normaliser, the segment tree, the service and store; all 22 worked examples pass). Sections 3 to 9 describe the code as it is; section 19 lists where it differs from earlier drafts. Decisions are marked **[decided]**, open points **[open]**.
 
 ## 1. Goals and constraints
 
@@ -38,17 +38,16 @@ The spec asks for correct quotes, the listed tests, under 60 s for 1M orders, an
 
 ## 2. Principles
 
-1. **Parse, don't validate.** Every check is a constructor that returns a more precise type or a `Reason`. Nothing downstream checks again.
+1. **Parse, don't validate.** Every check is a constructor that returns a more precise type or a rejection (its stage's own: `InputRejection`, `NotPriced::NoRoute`, `NotBooked::TooHeavy`, folded into `Rejection` by `process`). Nothing downstream checks again.
 2. **Make invalid states unrepresentable.** Enums instead of flag and `Option` combinations. Private fields with smart constructors.
-3. **Functional core, edge at the boundary.** "Functional" means no IO, not no `mut`: a core function depends only on its arguments, so it needs no external component to complete. The core works on domain values (ids, grams, days) and owns the data's tables, kept as the files spell them; it looks names up itself, by `NormalizedName`, borrowing, never copying. JSON and numbers from input are handled at the edge, which also normalises input names. The rule for "same name" (spec 2.2) is shared, in `quote-utils`.
+3. **Functional core, edge at the boundary.** "Functional" means no IO, not no `mut`: a core function depends only on its arguments, so it needs no external component to complete. The core works on domain values (ids, grams, days) and owns the data's tables, kept as the files spell them; it looks names up itself, by `NormalizedName`, borrowing, never copying. JSON and numbers from input are handled at the edge, which also normalises input names. The rule for "same name" (spec 2.2) is shared, in `quote-utils`. **Shape at the edge, meaning in the core:** libraries parse everything that needs no judgement into typed values (serde for the input line and the JSON data files, `csv` for mapping.csv; clap for arguments is next): a date, an address's `Format`, a `NonZero` divisor, the core's `Vehicle`. Checks that depend on the spec's order, on the data or on the order's date stay in the core, so the edge still judges nothing.
 4. **Everything dated comes from data.** Fuel boards, capacity boards, the merger date and the distance rule's start all come from files.
-5. **Integers only.** Grams, dong and km are whole numbers, each in its own unit type (section 18). Rounding happens only in the three places the spec names.
-6. **One owner of state.** Dedupe (the store) and what capacity is left are the only mutable state, and both are owned by the service `Engine`.
-7. **Data that varies is a struct. Behaviour that varies is a trait.** Traits only at a real boundary: `CheckCapacity` (read the boards) and `TakeCapacity` (take room), so `fit` can run where a copy of the boards is and `book` only where what is left lives.
-
-8. **A type earns its place.** Add a type only when it removes a bug we can name or a check that would otherwise repeat. A unit (`Grams`, `Dong`, `Km`) is a plain newtype with a public field: it stops a `Dong` being passed as `Grams`, nothing more. A type that proves a step ran (`ChargeableGrams`, `RoundedTotal`, `Fitted`) keeps its field private. A value read inside a newtype is unpacked with `let` (`let Dong(reference) = rule.reference;`), never `.0`, and never in a parameter pattern. Otherwise a plain function or field is enough.
-
-9. **No relying on panics.** A failure in the data or the input is a value (`Result`), never a crash. A panic means a bug: lookups by id index their table directly (`places[depot]`), because the loader builds every table over every id, so no input makes a miss, and an `Option` there would only stand for a `None` that cannot happen. Enforced crate-wide by `[lints.clippy]` in `Cargo.toml`: `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented` are `deny` (tests exempt via `clippy.toml`). Divisors are `NonZero` types, so division cannot fail. Nothing saturates or wraps into a valid-looking value: a wrong number is worse than a stopped run. Where input or data can push a value past its type, the step checks it and names the outcome; elsewhere plain operators panic on overflow (`overflow-checks = true`), so only a bug reaches one. The three clamps that remain (`saturating_sub` to 0 below the first block or the fuel reference, `min(cap)` on the percentage) are the spec's own floor and cap, exact by definition.
+5. **One owner of state.** Dedupe (the store) and what capacity is left are the only mutable state, and both are owned by the service `Engine`.
+6. **A type earns its place.** Add a type only when it removes a bug we can name or a check that would otherwise repeat. A unit (`Grams`, `Dong`, `Km`) is a plain newtype with a public field: it stops a `Dong` being passed as `Grams`, nothing more. A type that proves a step ran (`ChargeableGrams`, `RoundedTotal`, `Fitted`) keeps its field private. A value read inside a newtype is unpacked with `let` (`let Dong(reference) = rule.reference;`), never `.0`, and never in a parameter pattern. Otherwise a plain function or field is enough.
+7. **No relying on panics.** A failure in the data or the input is a value (`Result`), never a crash. A panic means a bug: lookups by id index their table directly (`places[depot]`), because the loader builds every table over every id, so no input makes a miss, and an `Option` there would only stand for a `None` that cannot happen. Enforced crate-wide by `[lints.clippy]` in `Cargo.toml`: `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented` are `deny` (tests exempt via `clippy.toml`). Divisors are `NonZero` types, so division cannot fail. Nothing saturates or wraps into a valid-looking value: a wrong number is worse than a stopped run. Where input or data can push a value past its type, the step checks it and names the outcome; elsewhere plain operators panic on overflow (`overflow-checks = true`), so only a bug reaches one. The three clamps that remain (`saturating_sub` to 0 below the first block or the fuel reference, `min(cap)` on the percentage) are the spec's own floor and cap, exact by definition.
+8. **Trust the spec's promises.** A promise the spec makes about the data (README 2.1: the mapping is a function both ways, boards are complete, room never shrinks, the first capacity board comes by the first fuel board) gets no check, no error variant and no test. Where breaking one would still need an answer, the code takes a defined one and its comment cites the promise: mapping rows are read first-row-wins, and the first capacity board is in force from the beginning of time. The project exists to show types removing errors, handlers and tests; checking what the spec already guarantees would add all three back. What the loader still refuses is data it cannot build, or data that states a rule the spec fixes differently (a truck burning petrol).
+9. **Fix by refining the type, not by validating or handling.** When a bug, a repeated check or an error path shows up, the first question is which type would make it impossible, then change that type or the API until the code has nothing to check. Examples from the code: a stage's error holds only that stage's reasons (`InputRejection`, `NotPriced::NoRoute`, `NotBooked::TooHeavy`), so no match can meet another stage's reason; the order's day is admitted once and travels inside the order (`Request { day, order }`), and each stage looks up its own facts on it from borrowed schedules, so no caller can hand it another day's value; the output line is built as a `String`, so writing it has no `io::Result` and needs no UTF-8 check; divisors are parsed as `NonZero`, so a zero is refused at load and division cannot fail; `CalendarStartDate::new` cannot fail. A check or a handler is the fallback when no type can carry the fact.
+10. **Keep the hot path silent; explain by replay.** Per order, telemetry does no formatting, no allocation and no IO: totals are aggregated cheaply at the edge, detail is sampled, and the core's internals are explained after the fact by replaying the input into a debug build, which the engine allows because it is deterministic. The core gets no telemetry of its own. Section 15 has the layers and their costs.
 
 Section 8 maps each principle to the types that uphold it, and lists the gaps.
 
@@ -58,7 +57,7 @@ A common belief is that strong typing costs verbosity, and that fast code costs 
 
 - **No runtime cost.** Newtypes (`Province`, `Region`, `Ward`, `Grams`, `ChargeableGrams`, `RoundedTotal`), enums (`Lane`, `Address`, `Parcel`, `Distance`) and generics compile away. Types often make the code faster: dense integer ids instead of strings, small `Copy` values, and no repeated validation downstream.
 - **Readable.** Types are spec words (`Lane`, `Address`, `Leg`, `Parcel`, `Shipment`, `Booking`), and `price` reads like spec section 2.2, one line per step.
-- **Not verbose.** Verbosity is the real cost of this style: newtype constructors and accessors, trait bounds, wrapper structs. Principle 8 keeps it in check. For example, the input checks have no typestate struct per check; they are one function, `Shipment::new`, whose order is covered by tests.
+- **Not verbose.** Verbosity is the real cost of this style: newtype constructors and accessors, trait bounds, wrapper structs. Principle 6 keeps it in check. For example, the input checks have no typestate struct per check; they are one function, `Shipment::new`, whose order is covered by tests.
 
 How it is shown: side-by-side snippets in the README (one function with raw strings and `Option`s next to the typed version), the size of the core in lines, and the 1M timing.
 
@@ -722,7 +721,7 @@ Goal: no user-space copies of input bytes beyond the ones listed, and allocation
 | Distances | precomputed matrix, O(1) per order |
 | Dispatch | O(log D) per order (segment tree per province and region) |
 | Overflow | never coerced: an input number or volume weight past `u64` stops the run (`NumberTooLargeError`, `WeightOverflowError`), `MoneyOverflowError` (fatal in `price`), load-time bounds for roads; plain operators elsewhere, `overflow-checks = true` in release (section 6) |
-| Panics | only on a bug: clippy lints deny `unwrap`, `expect`, `panic!`; indexing by id is allowed, as every table covers every id (principle 9). `panic = "abort"` stays as a backstop. Date arithmetic is `checked`: a date past year 9999 is `OutOfCalendarError`, a `Result` that stops the run with that message (section 18) |
+| Panics | only on a bug: clippy lints deny `unwrap`, `expect`, `panic!`; indexing by id is allowed, as every table covers every id (principle 7). `panic = "abort"` stays as a backstop. Date arithmetic is `checked`: a date past year 9999 is `OutOfCalendarError`, a `Result` that stops the run with that message (section 19) |
 | Measurement | shown, not tested: wall-clock time and peak RSS (`/usr/bin/time -l`) for the 1M file, written up in the README |
 | Unsafe | `#![forbid(unsafe_code)]` |
 
@@ -781,7 +780,31 @@ Decision: build single-threaded first and profile. Add `--threads N` only if the
 - **Why coordination remains:** capacity is non-monotonic (CALM theorem), so it cannot be coordination-free and exact.
 - **Bottleneck:** the Hồ Chí Minh component. Stay exact with speculative prefix sums per province- or region-day (commit everything before the first overflow in parallel), or relax to capacity quotas per worker if the business accepts approximate first-fit.
 
-## 15. Build order
+## 15. Observability (beyond spec) **[decided: approach; open: not built]**
+
+The hot path stays silent: per order, no formatting, no allocation, no syscall for telemetry. Totals are aggregated cheaply at the edge, detail is sampled, and anything about the core's internals is rebuilt afterwards by replay. The budget is tight: 1M orders take about 3.3 s, about 3.3 µs per order, so one formatted log line per order could add tens of percent or double the run.
+
+**The core stays pure.** quote-core does no IO and gets no telemetry of its own in production. Two facts make that possible. A quote depends only on the order, the data folder and the earlier orders of the run, so the engine is deterministic. And `Orders` already keeps every first `ask` and its `result` in arrival order. Together those are an input journal, as in the LMAX architecture: to explain order #812,345, feed the journal up to it into a debug build and look inside. Production pays nothing for it.
+
+| Layer | What | Hot-path cost |
+| --- | --- | --- |
+| service, every order | counters by outcome, `Rejection` variant, lane and duplicate; histograms of latency per line and of slip days (`pickup − created_at`); the `metrics` crate, timestamps from `quanta` | a few ns |
+| service, sampled | one wide event per sampled order (about 1%, plus every fatal error and every TOO_HEAVY): the output line, latency, line number; through `tracing-appender::non_blocking` to **stderr** | about 0 when not sampled |
+| end of a run, or `serve` | a metrics summary on stderr; in `serve`, a Prometheus `/metrics` endpoint or OTLP export | off the hot path |
+| one order's internals | replay into a debug build, with `trace!` at stage boundaries in the core or a returned `WalkStats { days_scanned, hubs_visited }` from `book` | zero in production |
+| hotspots | `perf` or continuous profiling (eBPF) on the 1M file | none in the code |
+
+Rules:
+
+- **stdout is the protocol.** Logs, events and summaries go to stderr, never stdout.
+- **Bounded labels.** `lane` (4 values) and `reason` (9) are labels; `order_id` never is.
+- **Reading the clock at the edge is allowed.** "Nothing reads the system clock" is about quotes: latency is measured in the service, and no quote reads it.
+- **`tracing` costs, measured before trusting them.** A disabled callsite is a relaxed atomic load and a compare, about a nanosecond, and its arguments are not evaluated. `release_max_level_info` compiles `debug!` and `trace!` out of release builds entirely. An enabled event costs what the subscriber does: with `fmt` to stderr, about a microsecond or more, on the hot thread unless the writer is `non_blocking`. A span costs about 100 ns to enter and exit with the standard `Registry`. `#[instrument]` formats every argument with `Debug` unless given `skip_all`, which on `process` would mean `&Geo` and every schedule each call. None of this goes inside the hub walk's loop. Measure the 1M file with logging off, at `info` and at `debug`, and log the results in section 13.
+- **`tracing` in the core only if replay is not enough.** The Rust norm is that libraries emit and applications subscribe (tokio, hyper, sqlx), and with no subscriber every macro does nothing. But the macros reach a global dispatcher that is not in the arguments, against "every function completes from its arguments alone". Prefer a returned value (`WalkStats`); if macros are added, only `trace!` and `debug!` at stage boundaries, compiled out of release.
+
+**Gap: the journal is incomplete [open].** `Orders` records only first answers, not duplicate lines, and a run without `--db` deletes its record at exit. A `--journal file` option on the CLI would append every raw line, buffered, so any run can be replayed exactly. Build it when an investigation needs one.
+
+## 16. Build order
 
 Each step ends with green tests.
 
@@ -796,7 +819,7 @@ Each step ends with green tests.
 | 7 | real normaliser, `RawValue` number parser, all reasons in order | 22/22, edge-case tables |
 | 8 | service + SQLite store, IO loop, segment tree | 1M load under 60 s, determinism |
 
-## 16. Testing
+## 17. Testing
 
 **Policy [decided]: types first, tests for what types cannot rule out.** The design is type-driven to keep the suite small. A test earns its place only for what the types and the flow cannot prevent: arithmetic and spec numbers, algorithms (shortest path, board lookup), parsing untrusted input, data that can still break a promise (`ceiling`, booking ends when room shrinks), and the flow end to end. Thin wrappers over a library are not tested (`calendar::next`, `Days::after` only call `time`).
 
@@ -820,7 +843,7 @@ Each step ends with green tests.
 | thread count (if built) | 1 vs N threads: byte-identical output |
 
 
-## 17. Open questions
+## 18. Open questions
 
 1. Provinces with no mapping rows after the merger: identity old → new, checked against the post-merger capacity board?
 2. Dedupe budget overflow: grow with a warning, or fail?
@@ -829,7 +852,7 @@ Each step ends with green tests.
 6. `explain` mode (all problems to stderr): out of scope unless wanted.
 7. `--threads N` pipeline: only if profiling shows the pure stage dominates.
 
-## 18. Implementation notes (first cut)
+## 19. Implementation notes (first cut)
 
 What exists, all in the `quote-engine/` workspace at the repo root (section 3): `quote-core` (all of section 6), `quote-service` with a thin edge (exact-match names, strict numbers), the service (dedupe, booking, SQLite store; section 10) and `load.rs` (the core crate cannot reach `std::fs` through any dependency), and `quote-cli`. `../quote-engine/run.sh`, unit tests, and `cargo test -p quote-service --test worked_examples` (run in `quote-engine/`): 22/22. A block that needs future work is listed as pending in the test, which fails once it starts passing.
 
