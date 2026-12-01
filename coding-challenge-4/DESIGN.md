@@ -127,12 +127,11 @@ quote-engine/              (repo root: ../quote-engine)
     src/lib.rs     Engine { data, capacity, store }: dedupe → evaluate → write → record (spec 2.8)
     store.rs       SQLite: orders (order_id UNIQUE, ask, result as JSON text; rowid = arrival order)
     load.rs        the shell that reads the data folder once: DataFolder, Capacity
-    edge/
-      raw.rs       RawOrder<'a> (serde), number parsing (Field)
-      text.rs      the date wire format: parse and print YYYY-MM-DD
-      reason.rs    the spelling of each Rejection
-      build.rs     RawOrder → Request: both Addresses (names as Keys), the parcel fields
-      output.rs    the output line: write, replay (duplicate: true)
+    raw.rs         the edge: RawOrder<'a> (serde): the date, both Addresses in their Format, each number as a Field
+    text.rs        the date wire format: parse and print YYYY-MM-DD
+    reason.rs      the spelling of each Rejection
+    build.rs       RawOrder → Request
+    output.rs      the output line: write, replay (duplicate: true)
     tests/         worked examples, duplicates, check order, mixed formats
       spec/        vendored from the challenge: data/ and worked-examples.json
   quote-cli/       the binary `quote-engine`: args, stdin/stdout loop, flush policy
@@ -237,7 +236,7 @@ The spec lists promises the data keeps (README 2.1). Most are taken at their wor
 | room never gets smaller on a later day | `fit` bounds TOO_HEAVY by the room on the order day **and** the room in the last period (`ceiling`). From the last period on, room is constant, so `book` always finds an empty day | a parcel that fits only before a drop is TOO_HEAVY; never a hang |
 | each capacity board is complete: every province and region, but the ones the merger retires from its date | `Capacity::new` checks it at every period boundary: a depot with room keeps it, by both vehicles, whatever province or region the merger moves it to. So `take` indexes the board | load stops (`NoCapacityError`), naming the day, the depot and the missing province or region |
 | orders only use provinces and regions that are in the file | `fit` looks up the origin's room on the order day, the only lookup that can miss given the check above | the run stops (`NotBooked::NoCapacity`), naming the order, the province or region and the day; never TOO_HEAVY |
-| first capacity board no later than the first fuel board | capacity's schedule starts from an empty board, so before the first board no province or region has room; on valid data no order reaches those days, since an order before the first fuel board is NO_PRICE_BOARD | an order there stops the run (`NotBooked::NoCapacity`), never borrowing a later board's room |
+| first capacity board no later than the first fuel board | taken at its word: the first capacity board is in force from the beginning of time, so `CalendarStartDate` (the first fuel board's date, the start of the calendar for the whole run) needs nothing from capacity and cannot fail | orders before the first capacity board use its room |
 | one new province per old province; one old province per new ward | `mapping.csv` is read as a function: the first row for each key wins | the first row's answer |
 | one merger date | not a promise taken on trust: a second `effective_from` needs a third place per depot, which is code | load stops (`LoadError`) |
 | no two roads join the same pair | nothing depends on it: the shortest path takes the shorter road | none |
@@ -262,8 +261,13 @@ An earlier cut bundled them: `Rulebook { fees, fuel, addressing, routing }` and 
 ### 5.2 An address: names in, looked up when their check comes
 
 ```rust
-pub struct Address { pub province: NormalizedName, pub district: Option<NormalizedName>, pub ward: Option<NormalizedName> }   // normalised by the edge, owned
-pub struct Request<'a> { pub day: OrderDate, pub from: Address<'a>, pub to: Address<'a>, pub weight: Field, pub dims: [Field; 3] }
+pub struct Address { pub province: NormalizedName, pub format: Format }   // normalised by the edge, owned
+pub enum Format {                                                          // spec 2.4, decided by serde at the edge
+    Old { district: NormalizedName, ward: Option<NormalizedName> },        // a district, not absent and not empty
+    New { ward: Option<NormalizedName> },
+}
+pub struct Request { pub day: Date, pub order: Order }                     // admitted by `process` into an `OrderDate`
+pub struct Order { pub from: Address, pub to: Address, pub weight: Field, pub dims: [Field; 3] }
 
 impl Geo {   // shown flat; each lives on its part
     // geo.provinces / geo.wards / geo.depots
@@ -519,7 +523,11 @@ Three kinds of "not ok" are kept apart:
 | --- | --- | --- |
 | rejection (business answer) | `Rejection` | rejected output line, run continues |
 | bad reference data | `anyhow::Error`, with the file as context | engine refuses to start, exit 1 |
-| IO fault, or a fatal `NotProcessed` | `anyhow::Error`, with the order and line as context | run stops, exit 1 |
+| IO fault, or `NotProcessed::Fatal(FatalError)` | `anyhow::Error`, with the order and line as context | run stops, exit 1 |
+
+`NotProcessed` is `Rejected(Rejection) | Fatal(FatalError)`: the type keeps the two kinds apart. `FatalError` gathers the four that stop the run (out of calendar, no hub, weight or money past `u64`), each keeping its own type and message, so the service passes it on with one arm.
+
+The edge's serde types do the parsing that needs no judgement (`raw.rs`): the date, each address in its `Format` with its names normalised, each number as a `Field`. A number past `u64` is kept as an error until the order is evaluated, so a duplicate still replays.
 
 The core's errors stay typed (`NotProcessed`, `GeoError`, the `…Error` structs), because the service matches them: a rejection is a line, everything else stops the run. From the service out (service, CLI, stress generator), errors are only shown, never matched, so they are `anyhow::Error`: `?` plus `.context(..)`, printed once with `{:#}` as a chain (`line 812: order-0042: the price is past … dong`).
 
@@ -527,7 +535,7 @@ What an order gets is `Result<Booking, Rejection>`, with no enum of our own: a r
 
 ## 7. Edge
 
-The edge turns a line into a `Request`, looks nothing up and judges nothing (`edge/build.rs`): every number parsed into a `Field`, every name normalised into an owned `NormalizedName`. What a name means, which miss is a rejection, and in which order, is `Shipment::new`'s (section 5.5).
+The edge turns a line into a `Request`, looks nothing up and judges nothing (`build.rs`): every number parsed into a `Field`, every name normalised into an owned `NormalizedName`. What a name means, which miss is a rejection, and in which order, is `Shipment::new`'s (section 5.5).
 
 | Step | Takes | Builds | Fails with |
 | --- | --- | --- | --- |
@@ -639,7 +647,7 @@ line → serde (order_id) → store.result(id)? ──hit──▶ replay(first 
 ```
 
 - Dedupe runs after the JSON parse (it needs `order_id`) and before the edge checks: a duplicate replays its first line even if its body is now invalid or different, and takes no capacity.
-- Replay cannot be recomputed (capacity has been used since), so the first output line is stored verbatim; `edge::output::replay` flips `duplicate` to `true`.
+- Replay cannot be recomputed (capacity has been used since), so the first output line is stored verbatim; `output::replay` flips `duplicate` to `true`.
 - What is left stays in memory in the core: its first-fit search probes days per order and is worth testing purely. Each booking's result lands in `orders`, so analytics sees all capacity use.
 
 ### Store **[decided]: SQLite** (`rusqlite`, bundled)
@@ -847,7 +855,7 @@ Measurements: section 13, performance log. What is left is a `segtree::MaxTree` 
 - **Modules own stages, `lib.rs` chains them [decided].** Each module holds a stage's vocabulary and its stage function: `pricing::price` (`Shipment → Priced`), `dispatch::fit` (`Priced → Fitted`), `dispatch::book` (`Fitted → Booking`), all free functions of the same shape, `stage(inputs, previous) -> Result<Next, Err>`. `lib.rs` re-exports them and chains them in `process`. An earlier cut put `price` in `lib.rs`; it moved back so each stage sits with the private fields it builds and unpacks, and can be tested alone.
 - Core modules form a chain, each layer on the ones before: `lib.rs` (the story and shared vocabulary) ← `calendar`, `geo` (substrate) ← `leg`, `rules` ← `pricing` ← `capacity`, `dispatch`. Dated facts (`Posted`, `FuelBoard`, `Routing`, `DistanceRule`) live in `rules`; what pricing works on (`Request`, `Parcel`, `Shipment`, `Route`) lives in `pricing`; `geo` holds depots, their places, their names and the mapping's wards, `Address` and roads; `Leg` lives in `leg`, with the lane it is made of. `capacity` and `dispatch` refer to each other (`Capacity` implements dispatch's traits), the one pair that does.
 - TOO_HEAVY is its own stage, `fit` → `Fitted`; `book` takes the `Fitted` and returns a `Booking`.
-- The core has no date text. `YYYY-MM-DD` is a wire format, so parsing and printing live in `edge::text` (used by the edge, the loader and the writer). The core only compares, steps (`next`) and adds `Days`. Core tests use `time::macros::date!`, which checks dates at compile time.
+- The core has no date text. `YYYY-MM-DD` is a wire format, so parsing and printing live in `text` (used by the edge, the loader and the writer). The core only compares, steps (`next`) and adds `Days`. Core tests use `time::macros::date!`, which checks dates at compile time.
 
 ### Where the code differs from the draft
 

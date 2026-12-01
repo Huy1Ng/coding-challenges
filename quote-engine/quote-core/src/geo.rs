@@ -143,12 +143,21 @@ impl Id for WardId {
 
 // ---- Addresses: names as the input gives them, normalised by the edge (spec 2.2); looked up here, each when its check needs it
 
-/// One end of a request: its names, normalised and owned. With a district it is in the old format, without in the new (spec 2.4); absent and empty are both `None`. Plain data: nothing is looked up yet.
+/// One end of a request: its province and the rest of its names in their format, normalised and owned. Plain data: nothing is looked up yet.
 #[derive(Debug)]
 pub struct Address {
     pub province: NormalizedName,
-    pub district: Option<NormalizedName>,
-    pub ward: Option<NormalizedName>,
+    pub format: Format,
+}
+
+/** The format of an address (spec 2.4), decided by the edge as it parses: with a district (not absent, not empty) it is the old format, without it the new one.
+
+A ward may be missing in either. Whether that matters is a check's to say, in its turn: before the merger the ward is not read; from it, a missing ward is UNKNOWN_WARD (old) or UNKNOWN_NEW_ADDRESS (new).
+*/
+#[derive(Debug)]
+pub enum Format {
+    Old { district: NormalizedName, ward: Option<NormalizedName> },
+    New { ward: Option<NormalizedName> },
 }
 
 /// provinces.json has no province of the name. UNKNOWN_PROVINCE on every date, the first check after the fuel board.

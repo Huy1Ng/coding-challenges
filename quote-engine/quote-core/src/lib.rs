@@ -1,10 +1,12 @@
 /*! The functional core: no IO. The data's own tables live here (`geo::Geo`), kept as the files spell them; names are looked up as `NormalizedName`s (spec 2.2, `quote_utils::name`), and every value owns what it holds. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`book(&mut Hubs, ..)`): the caller owns the state and lends it; reaching outside the arguments is not.
 
-The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`vehicle::FuelSchedule`), addressing (`geo::AddressingSchedule`), routing (`routing::RoutingSchedule`), and each hub's daily room (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). Orders start on a day every schedule covers (`calendar::StartingDate`), so on an order's day none is missing.
+The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`vehicle::FuelSchedule`), addressing (`geo::AddressingSchedule`), routing (`routing::RoutingSchedule`), and each hub's daily room (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). Orders start on a day every schedule covers (`calendar::CalendarStartDate`), so on an order's day none is missing.
 
 Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`Shipment::new`: `Request → Shipment`; `pricing::price`: `Shipment → Priced`; `booking::book`: `Priced → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
 */
 #![forbid(unsafe_code)]
+
+use std::fmt;
 
 pub mod booking;
 pub mod calendar;
@@ -21,7 +23,7 @@ pub use pricing::price;
 pub use vehicle::Vehicle;
 
 use booking::{Booking, NotBooked};
-use calendar::{OutOfCalendarError, StartingDate};
+use calendar::{CalendarStartDate, OutOfCalendarError};
 use fees::Fees;
 use geo::{AddressingSchedule, Geo};
 use hub::{CapacitySchedule, Hubs, NoHubError};
@@ -49,7 +51,7 @@ pub struct Days(pub u32);
 /// A ratio, not a unit.
 pub type Percent = u32;
 
-/// Why an order is rejected: all nine reasons, in spec check order, grouped by the stage that raises them. A business answer, not a failure: it becomes an output line. Each stage's error holds only its own: the input six (`Shipment::new`), NO_ROUTE (`price`), TOO_HEAVY (`book`, beside the rooms it reads); NO_PRICE_BOARD is `process`'s, when `StartingDate::admit` refuses the day.
+/// Why an order is rejected: all nine reasons, in spec check order, grouped by the stage that raises them. A business answer, not a failure: it becomes an output line. Each stage's error holds only its own: the input six (`Shipment::new`), NO_ROUTE (`price`), TOO_HEAVY (`book`, beside the rooms it reads); NO_PRICE_BOARD is `process`'s, when `CalendarStartDate::admit` refuses the day.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rejection {
     NoPriceBoard,
@@ -71,15 +73,34 @@ pub enum InputRejection {
 
 // ---- The flow: Request → Shipment → Priced → Booking, one stage per step
 
-/// Why `process` made no booking: a business answer (an output line; the run goes on) or a fatal error (the run stops). Match it with no wildcard, so neither is taken for the other.
+/// Why `process` made no booking: a business answer (an output line; the run goes on) or a fatal error (the run stops). The type keeps the two apart, so neither is taken for the other.
 #[derive(PartialEq, Eq, Debug)]
 pub enum NotProcessed {
     Rejected(Rejection),
+    Fatal(FatalError),
+}
+
+/// What stops the run: no output line would be right. Each kind keeps its own type and message; this only gathers them, so the shell shows one without matching it.
+#[derive(PartialEq, Eq, Debug)]
+pub enum FatalError {
     OutOfCalendar(OutOfCalendarError),
     NoHub(NoHubError),
     WeightOverflow(WeightOverflowError),
     MoneyOverflow(MoneyOverflowError),
 }
+
+impl fmt::Display for FatalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FatalError::OutOfCalendar(e) => e.fmt(f),
+            FatalError::NoHub(e) => e.fmt(f),
+            FatalError::WeightOverflow(e) => e.fmt(f),
+            FatalError::MoneyOverflow(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for FatalError {}
 
 impl From<Rejection> for NotProcessed {
     fn from(r: Rejection) -> NotProcessed {
@@ -91,7 +112,7 @@ impl From<NotShippable> for NotProcessed {
     fn from(n: NotShippable) -> NotProcessed {
         match n {
             NotShippable::Rejected(r) => NotProcessed::Rejected(Rejection::Input(r)),
-            NotShippable::WeightOverflow(e) => NotProcessed::WeightOverflow(e),
+            NotShippable::WeightOverflow(e) => NotProcessed::Fatal(FatalError::WeightOverflow(e)),
         }
     }
 }
@@ -100,7 +121,7 @@ impl From<NotPriced> for NotProcessed {
     fn from(n: NotPriced) -> NotProcessed {
         match n {
             NotPriced::NoRoute => NotProcessed::Rejected(Rejection::NoRoute),
-            NotPriced::MoneyOverflow(m) => NotProcessed::MoneyOverflow(m),
+            NotPriced::MoneyOverflow(m) => NotProcessed::Fatal(FatalError::MoneyOverflow(m)),
         }
     }
 }
@@ -112,7 +133,7 @@ impl From<NotPriced> for NotProcessed {
 )]
 pub fn process(
     fees: &Fees,
-    start: &StartingDate,
+    start: &CalendarStartDate,
     fuel: &FuelSchedule,
     addressing: &AddressingSchedule,
     routing: &RoutingSchedule,
@@ -127,8 +148,8 @@ pub fn process(
     let priced = price(fees, fuel, routing, shipment)?; // NO_ROUTE
     book(hubs, capacity, addressing, priced).map_err(|n| match n {
         NotBooked::TooHeavy => NotProcessed::Rejected(Rejection::TooHeavy),
-        NotBooked::NoHub(refused) => NotProcessed::NoHub(NoHubError::new(geo, refused)), // named here: `geo` is at hand
-        NotBooked::OutOfCalendar(e) => NotProcessed::OutOfCalendar(e),
+        NotBooked::NoHub(refused) => NotProcessed::Fatal(FatalError::NoHub(NoHubError::new(geo, refused))), // named here: `geo` is at hand
+        NotBooked::OutOfCalendar(e) => NotProcessed::Fatal(FatalError::OutOfCalendar(e)),
     })
 }
 
@@ -147,8 +168,8 @@ mod tests {
 
     use super::*;
     use fees::{Blocks, Lanes, Service, SurchargeRate};
-    use geo::Address;
     use geo::build::{MappingRow, ProvinceRow};
+    use geo::{Address, Format};
     use hub::Capacity;
     use pricing::{Field, Order};
     use routing::ByRoad;
@@ -206,14 +227,13 @@ mod tests {
         rooms.motorbike(ho_chi_minh, Grams(60_000)).unwrap();
         rooms.truck(binh_duong.region(), Grams(500_000)).unwrap();
         let capacity = CapacitySchedule::collect((date!(2025 - 06 - 01), rooms.finish()), []).unwrap(); // one entry, in force from before the fuel prices
-        let start = StartingDate::new(&fuel, &capacity).unwrap(); // 06-26: the first fuel prices
+        let start = CalendarStartDate::new(&fuel); // 06-26: the first fuel prices
         let mut hubs = Hubs::default();
 
         // The order, as the edge builds it from JSON: names normalised, nothing looked up. Before the merger no check reads the wards.
         let end = |province, district, ward| Address {
             province: normalized(province),
-            district: Some(normalized(district)),
-            ward: Some(normalized(ward)),
+            format: Format::Old { district: normalized(district), ward: Some(normalized(ward)) },
         };
         let order = Order {
             from: end("Bình Dương", "Thủ Dầu Một", "Phú Cường"),

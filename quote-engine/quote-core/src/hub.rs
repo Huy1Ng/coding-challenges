@@ -109,7 +109,7 @@ impl Capacity {
 
 // ---- CapacitySchedule: capacity by date
 
-/// Capacity by date: each `Capacity` from the date it takes effect until the next. It starts no later than the starting date (`calendar::StartingDate` refuses one that does), so every day an order can reach has one in force.
+/// Capacity by date: each `Capacity` from the date it takes effect until the next, and the first from the beginning of time: spec 2.1 promises it is posted no later than the first fuel prices (`calendar::CalendarStartDate`), so this is its own room on every order date.
 #[derive(Debug)]
 pub struct CapacitySchedule {
     start: Date,
@@ -178,12 +178,12 @@ impl CapacitySchedule {
         Ok(CapacitySchedule { start, first, later })
     }
 
-    /// The date of the first capacity.
+    /// The date of the first capacity: the walk grows no further back than it, nor than the day it looks for.
     pub(crate) fn start(&self) -> Date {
         self.start
     }
 
-    /// The capacity in force on `day`: the latest on or before it. `day` is never before `start`: the walk starts on an order date, and fills no day before `start`.
+    /// The capacity in force on `day`: the latest on or before it; before every later one, the first.
     fn on(&self, day: Date) -> &Capacity {
         let CapacitySchedule { first, later, .. } = self;
         later.range(..=day).next_back().map_or(first, |(_, capacity)| capacity)
@@ -275,7 +275,7 @@ impl Used {
     fn reach(&mut self, rooms: &Rooms, day: Date) -> Result<(), NotBooked> {
         if day < self.first {
             let doubled =
-                (self.first.to_julian_day() - self.left.len() as i32).max(rooms.capacity.start().to_julian_day()); // no order day is earlier
+                (self.first.to_julian_day() - self.left.len() as i32).max(rooms.capacity.start().to_julian_day()); // the day itself is kept below
             let first = Date::from_julian_day(day.to_julian_day().min(doubled)).map_err(|_| OutOfCalendarError)?;
             let mut left = MaxTree::default();
             let mut d = first;
@@ -335,12 +335,9 @@ mod tests {
     use time::macros::date;
 
     use super::*;
-    use crate::Dong;
-    use crate::calendar::{NoCapacityOn, StartingDate};
     use crate::geo::Geo;
     use crate::geo::build::{MappingRow, ProvinceRow};
     use crate::pricing::Parcel;
-    use crate::vehicle::{FuelPrices, FuelSchedule};
     use quote_utils::name::NormalizedName;
 
     fn grams(g: u64) -> ChargeableGrams {
@@ -451,17 +448,6 @@ mod tests {
         assert_eq!(world.take(Vehicle::Motorbike, depot, 10_000, day), Ok(date!(2025 - 06 - 27)));
         let none = NoHub { hub: HubOf::Motorbike(depot.legacy), day: date!(2025 - 06 - 28) };
         assert_eq!(world.take(Vehicle::Motorbike, depot, 10_000, day), Err(NotBooked::NoHub(none)));
-    }
-
-    /// Spec 2.1: the first capacity board is no later than the first fuel board, so every order date has room in force.
-    #[test]
-    fn capacity_that_starts_after_the_fuel_prices_is_refused() {
-        let prices = || FuelPrices { petrol: Dong(20_000), diesel: Dong(18_000) };
-        let fuel = FuelSchedule::collect((date!(2025 - 06 - 26), prices()), []).unwrap();
-        let late = CapacitySchedule::collect((date!(2025 - 06 - 27), capacity(Some(1), 1)), []).unwrap();
-        assert_eq!(StartingDate::new(&fuel, &late).err(), Some(NoCapacityOn(date!(2025 - 06 - 26))));
-        let early = CapacitySchedule::collect((JUNE, capacity(Some(1), 1)), []).unwrap();
-        assert!(StartingDate::new(&fuel, &early).is_ok());
     }
 
     #[test]

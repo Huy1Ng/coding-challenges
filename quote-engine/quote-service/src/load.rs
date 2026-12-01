@@ -12,8 +12,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::edge::text::Ymd;
-use quote_core::calendar::{NoCapacityOn, StartingDate};
+use crate::text::Ymd;
+use quote_core::calendar::CalendarStartDate;
 use quote_core::fees::{Blocks, Fees, Lanes, Service, SurchargeRate};
 use quote_core::geo::build::{MappingRow, ProvinceRow, Road};
 use quote_core::geo::{AddressingSchedule, Geo, Province, Region};
@@ -28,7 +28,7 @@ use time::Date;
 /// Everything in the data folder that a run only reads, compiled: one part per core concern. The core never sees this bundle, only its parts.
 pub struct DataFolder {
     pub fees: Fees,
-    pub start: StartingDate,
+    pub start: CalendarStartDate,
     pub fuel: FuelSchedule,
     pub addressing: AddressingSchedule,
     pub routing: RoutingSchedule,
@@ -67,10 +67,7 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let fees = fees(json(dir, "fees.json")?)?;
     let fuel = fuel_boards(json(dir, "fuel-prices.json")?)?;
     let capacity = capacity(json(dir, "capacity.json")?, &province, &region)?;
-    let start = StartingDate::new(&fuel, &capacity).map_err(|e| {
-        let NoCapacityOn(day) = e;
-        anyhow!("capacity.json: nothing in force on {}, when fuel prices start (spec 2.1)", Ymd(day))
-    })?;
+    let start = CalendarStartDate::new(&fuel);
 
     let addressing = AddressingSchedule::new(merge_date);
     let routing = RoutingSchedule::new(roads.from, roads.by_road);
@@ -86,7 +83,7 @@ fn json<T: DeserializeOwned>(dir: &Path, file: &str) -> Result<T> {
 }
 
 fn day(s: &str) -> Result<Date> {
-    crate::edge::text::day(s).with_context(|| format!("not a date: {s}"))
+    crate::text::day(s).with_context(|| format!("not a date: {s}"))
 }
 
 fn kg(kg: u64) -> Result<Grams> {
@@ -178,7 +175,7 @@ struct FuelBoardFile {
     diesel: u64,
 }
 
-/// The first board's date is the starting date: an order before it is NO_PRICE_BOARD.
+/// The first board's date is the calendar start date: an order before it is NO_PRICE_BOARD.
 /// The boards in any order in the file; none posted before the first.
 fn fuel_boards(files: Vec<FuelBoardFile>) -> Result<FuelSchedule> {
     let mut rows = Vec::with_capacity(files.len());

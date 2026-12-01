@@ -13,8 +13,8 @@ use time::Date;
 use super::calendar::OrderDate;
 use super::fees::{Blocks, Fees, Service, SurchargeRate};
 use super::geo::{
-    Address, Addressing, AddressingSchedule, Depot, Geo, Province, UnknownNewAddress, UnknownProvince, UnknownWard,
-    Ward,
+    Address, Addressing, AddressingSchedule, Depot, Format, Geo, Province, UnknownNewAddress, UnknownProvince,
+    UnknownWard, Ward,
 };
 use super::leg::{Lane, Leg};
 use super::routing::{Routing, RoutingSchedule};
@@ -127,7 +127,7 @@ impl Dims {
 
 // ---- Shipments
 
-/// One input line, parsed and its names normalised by the edge: its day, and the order. Plain data: nothing trusts the day until `StartingDate::admit` does, and the order until `Shipment::new` accepts it. Split so the day exists once: `process` admits it, and the order goes on without it.
+/// One input line, parsed and its names normalised by the edge: its day, and the order. Plain data: nothing trusts the day until `CalendarStartDate::admit` does, and the order until `Shipment::new` accepts it. Split so the day exists once: `process` admits it, and the order goes on without it.
 #[derive(Debug)]
 pub struct Request {
     pub day: Date,
@@ -189,9 +189,9 @@ enum Pending {
 }
 
 impl Shipment {
-    /** `day` is the request's day, admitted: on or after the starting date (NO_PRICE_BOARD comes before every check here).
+    /** `day` is the request's day, admitted: on or after the calendar start date (NO_PRICE_BOARD comes before every check here).
 
-    In spec order: UNKNOWN_PROVINCE; MISSING_DISTRICT (legacy only); BAD_WEIGHT; BAD_DIMENSIONS; UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS (current only, `from` first). Each check looks at both ends before the next starts. NO_PRICE_BOARD comes before all of them, in `process`, when `StartingDate::admit` refuses the day.
+    In spec order: UNKNOWN_PROVINCE; MISSING_DISTRICT (legacy only); BAD_WEIGHT; BAD_DIMENSIONS; UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS (current only, `from` first). Each check looks at both ends before the next starts. NO_PRICE_BOARD comes before all of them, in `process`, when `CalendarStartDate::admit` refuses the day.
 
     The side of the merger is the one in force on `day`, read here, so a missing district matters before the merger and an unknown ward from it on.
     */
@@ -215,19 +215,21 @@ impl Shipment {
 /// Before the merger: the depot and district; the ward is not read. MISSING_DISTRICT for a new-format address, known or not.
 fn legacy<'a>(geo: &Geo, end: &'a (Province, Address)) -> Result<(Depot, &'a NormalizedName), InputRejection> {
     let (province, address) = end;
-    let district = address.district.as_ref().ok_or(InputRejection::MissingDistrict)?;
+    let Format::Old { district, .. } = &address.format else {
+        return Err(InputRejection::MissingDistrict);
+    };
     Ok((geo.depots.get(*province), district))
 }
 
 /// From the merger on: the depot and the new ward. With a district, the province is the depot and the mapping converts the old ward (UNKNOWN_WARD); without, the province's new ward leads to the depot it came from (UNKNOWN_NEW_ADDRESS). The last check, so it takes the end: its names become the lookup keys.
 fn current(geo: &Geo, end: (Province, Address)) -> Result<(Depot, Ward), InputRejection> {
-    let (province, Address { district, ward, .. }) = end;
-    match district {
-        Some(district) => {
+    let (province, Address { format, .. }) = end;
+    match format {
+        Format::Old { district, ward } => {
             let depot = geo.depots.get(province);
             Ok((depot, geo.wards.convert(depot, district, ward)?))
         }
-        None => Ok(geo.wards.query(province, ward)?),
+        Format::New { ward } => Ok(geo.wards.query(province, ward)?),
     }
 }
 

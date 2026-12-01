@@ -1,4 +1,4 @@
-//! Vehicles (spec 2.2 step 3, 2.5): a motorbike or a truck, and the fuel each burns. A motorbike burns petrol and a truck diesel, always, so a fuel price is read by vehicle. `FuelSchedule` is fuel prices by date (spec 2.4), read on the order date with `FuelSchedule::on`. Its first prices' date is the starting date: an order before it is NO_PRICE_BOARD.
+//! Vehicles (spec 2.2 step 3, 2.5): a motorbike or a truck, and the fuel each burns. A motorbike burns petrol and a truck diesel, always, so a fuel price is read by vehicle. `FuelSchedule` is fuel prices by date (spec 2.4), read on the order date with `FuelSchedule::on`. Its first prices' date is the calendar start date: an order before it is NO_PRICE_BOARD.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -33,7 +33,7 @@ impl FuelPrices {
     }
 }
 
-/// Fuel prices by date: each set of prices from the date it takes effect until the next. The first set's date is the starting date (`calendar::StartingDate`): no order is admitted before it, so on an order date there are always prices.
+/// Fuel prices by date: each set of prices from the date it takes effect until the next. The first set's date is the calendar start date (`calendar::CalendarStartDate`): no order is admitted before it, so on an order date there are always prices.
 #[derive(Debug)]
 pub struct FuelSchedule {
     start: Date,
@@ -69,7 +69,7 @@ impl FuelSchedule {
         Ok(FuelSchedule { start, first, later })
     }
 
-    /// The date of the first prices: the starting date.
+    /// The date of the first prices: the calendar start date.
     pub(crate) fn start(&self) -> Date {
         self.start
     }

@@ -5,8 +5,8 @@ use std::io::{self, Write};
 
 use anyhow::Context;
 
-use super::reason;
-use super::text::Ymd;
+use crate::reason;
+use crate::text::Ymd;
 use quote_core::booking::Booking;
 use quote_core::pricing::Distance;
 use quote_core::{Dong, Grams, Km, Rejection};
