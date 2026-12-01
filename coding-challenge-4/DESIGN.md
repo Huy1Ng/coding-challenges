@@ -199,12 +199,12 @@ pub struct DataFolder {                           // load.rs: what a run only re
 | Step | Takes |
 | --- | --- |
 | `fuel_board(&fuel, day)` | `Schedule<Posted>` |
-| `Shipment::new(*addressing.on(day), &geo, request)` | the side of the merger on the order day, `Geo` |
-| `price(&fees, board, *routing.on(day), shipment)` | `Fees`, the fuel board and the routing on the order day |
+| `Shipment::new(day, &addressing, &geo, order)` | `AddressingSchedule`, read on the order day; `Geo` |
+| `price(&fees, &fuel, &routing, shipment)` | `Fees`; `FuelSchedule` and `RoutingSchedule`, read on the shipment's day |
 | `fit(&capacity, priced)` | `impl CheckCapacity`: the boards only |
 | `book(&mut capacity, fitted)` | `impl TakeCapacity`: what is left |
 
-`process` does the three lookups side by side, on `request.day`, so the values a step gets are all in force on one day.
+`process` admits the day once; each stage borrows the schedules it reads and looks them up on the order's own day, so no stage can be handed another day's value.
 
 Two data files split by use:
 - `mapping.csv`: the date becomes `Schedule<Addressing>`; the rows, as the file spells them, go to `Geo::build`, which moves each depot to its new province (its `current` place) and numbers the new wards. A second `effective_from` stops the load: a second redraw needs a third place on `Depot`, which is code.
@@ -255,7 +255,7 @@ pub fn fuel_board(fuel: &Schedule<Posted>, day: OrderDate) -> Result<FuelBoard, 
 impl<T> Schedule<T> { pub fn on(&self, day: Date) -> &T; }   // the latest change on or before `day`, else `first`
 ```
 
-`process` looks up the fuel board, the side of the merger and the routing on `request.day`, and gives each step only the value it reads: `Shipment::new` an `Addressing`, `price` a `FuelBoard` and a `Routing`. The order date then travels in the values: `Request.day → Shipment.day → Priced.day`, one source.
+Reference data is borrowed so that each stage can look up what it needs itself: `Shipment::new` reads `AddressingSchedule` and `price` reads `FuelSchedule` and `RoutingSchedule`, each on the day the order carries. The edge hands over `Request { day, order }`; `process` admits the day (`OrderDate`) and passes the `Order` on without one, so the date has one source: `OrderDate → Shipment.day → Priced.day`. An earlier cut looked the three values up in `process` and passed them beside the shipment, which a caller running the stages one by one could take from the wrong day, and `Shipment::new` dropped a second copy of the day kept in `Request`.
 
 An earlier cut bundled them: `Rulebook { fees, fuel, addressing, routing }` and `Terms { day, fuel, addressing, routing }`, the rules in force on one day. Each step read one or two of its four fields, and `Terms.day` was a second copy of `Request.day`, which a caller running the steps one by one could make disagree.
 

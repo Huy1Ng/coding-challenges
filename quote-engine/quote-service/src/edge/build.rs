@@ -2,19 +2,14 @@
 
 use super::raw::{NumberTooLargeError, RawAddress, RawOrder, field};
 use quote_core::geo::Address;
-use quote_core::pricing::Request;
+use quote_core::pricing::{Order, Request};
 use quote_utils::name::NormalizedName;
 
 /// Every number parsed and every name normalised, whatever the order's date. A number past `u64` stops the run here, so it is never hidden behind a reason.
 pub fn request(raw: &RawOrder) -> Result<Request, NumberTooLargeError> {
     let [weight, l, w, h] = [&raw.weight_g, &raw.length_cm, &raw.width_cm, &raw.height_cm].map(|v| field(v.as_ref()));
-    Ok(Request {
-        day: raw.created_at,
-        from: address(&raw.from),
-        to: address(&raw.to),
-        weight: weight?,
-        dims: [l?, w?, h?],
-    })
+    let order = Order { from: address(&raw.from), to: address(&raw.to), weight: weight?, dims: [l?, w?, h?] };
+    Ok(Request { day: raw.created_at, order })
 }
 
 /// One end, its names normalised (spec 2.2). Absent and empty are both `None` (`RawAddress`).

@@ -20,8 +20,6 @@ pub use booking::book;
 pub use pricing::price;
 pub use vehicle::Vehicle;
 
-use time::Date;
-
 use booking::{Booking, NotBooked};
 use calendar::{OutOfCalendarError, StartingDate};
 use fees::Fees;
@@ -107,7 +105,7 @@ impl From<NotPriced> for NotProcessed {
     }
 }
 
-/// The whole flow for one order; each step raises its own reasons, in spec order. The schedules are borrowed; each step takes the value in force on the order's day, looked up here, side by side. Only `book` takes `hubs`, and the schedules its walk reads past the order's day: every step before it is pure.
+/// The whole flow for one order; each step raises its own reasons, in spec order. The order's day is admitted once, here, and travels inside the order (`Shipment`, then `Priced`); the schedules are borrowed, so each stage looks up what is in force on that day itself, and no stage can be handed another day's value. Only `book` takes `hubs`: every step before it is pure.
 #[expect(
     clippy::too_many_arguments,
     reason = "each schedule is its own argument, so the signature lists what the flow reads"
@@ -123,11 +121,9 @@ pub fn process(
     hubs: &mut Hubs,
     request: Request,
 ) -> Result<Booking, NotProcessed> {
-    let day = start.admit(request.day).ok_or(Rejection::NoPriceBoard)?; // NO_PRICE_BOARD
-    let on = Date::from(&day);
-    let fuel = fuel.on(&day);
-    let routing = routing.on(on);
-    let shipment = Shipment::new(day, addressing.on(on), geo, request)?; // UNKNOWN_PROVINCE … UNKNOWN_NEW_ADDRESS
+    let Request { day, order } = request;
+    let day = start.admit(day).ok_or(Rejection::NoPriceBoard)?; // NO_PRICE_BOARD
+    let shipment = Shipment::new(day, addressing, geo, order)?; // UNKNOWN_PROVINCE … UNKNOWN_NEW_ADDRESS
     let priced = price(fees, fuel, routing, shipment)?; // NO_ROUTE
     book(hubs, capacity, addressing, priced).map_err(|n| match n {
         NotBooked::TooHeavy => NotProcessed::Rejected(Rejection::TooHeavy),
@@ -154,7 +150,7 @@ mod tests {
     use geo::Address;
     use geo::build::{MappingRow, ProvinceRow};
     use hub::Capacity;
-    use pricing::Field;
+    use pricing::{Field, Order};
     use routing::ByRoad;
     use vehicle::FuelPrices;
 
@@ -219,13 +215,13 @@ mod tests {
             district: Some(normalized(district)),
             ward: Some(normalized(ward)),
         };
-        let request = Request {
-            day: date!(2025 - 06 - 30),
+        let order = Order {
             from: end("Bình Dương", "Thủ Dầu Một", "Phú Cường"),
             to: end("TP Hồ Chí Minh", "Q.1", "Bến Nghé"), // another district
             weight: Field::Positive(NonZeroU64::new(1500).unwrap()),
             dims: [Field::Absent, Field::Absent, Field::Absent],
         };
+        let request = Request { day: date!(2025 - 06 - 30), order };
 
         let booking =
             process(&fees, &start, &fuel, &addressing, &routing, &capacity, &geo, &mut hubs, request).unwrap();

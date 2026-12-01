@@ -12,10 +12,13 @@ use time::Date;
 
 use super::calendar::OrderDate;
 use super::fees::{Blocks, Fees, Service, SurchargeRate};
-use super::geo::{Address, Addressing, Depot, Geo, Province, UnknownNewAddress, UnknownProvince, UnknownWard, Ward};
+use super::geo::{
+    Address, Addressing, AddressingSchedule, Depot, Geo, Province, UnknownNewAddress, UnknownProvince, UnknownWard,
+    Ward,
+};
 use super::leg::{Lane, Leg};
-use super::routing::Routing;
-use super::vehicle::FuelPrices;
+use super::routing::{Routing, RoutingSchedule};
+use super::vehicle::FuelSchedule;
 use super::{Days, Dong, Grams, InputRejection, Km, Vehicle};
 
 // Every value is exact, or the step says why it is not. The few saturating steps are exact too: each bound is the spec's own answer (nothing over the first block, no step below the reference, the cap). A volume weight past `u64::MAX` grams is `WeightOverflowError`, and a price past `u64::MAX` dong is `MoneyOverflowError`: both fatal, and both raised where they arise.
@@ -124,10 +127,16 @@ impl Dims {
 
 // ---- Shipments
 
-/// One input line, parsed and its names normalised by the edge. Plain data: nothing trusts it until `Shipment::new` accepts it; its day, until `StartingDate::admit` does.
+/// One input line, parsed and its names normalised by the edge: its day, and the order. Plain data: nothing trusts the day until `StartingDate::admit` does, and the order until `Shipment::new` accepts it. Split so the day exists once: `process` admits it, and the order goes on without it.
 #[derive(Debug)]
 pub struct Request {
     pub day: Date,
+    pub order: Order,
+}
+
+/// What an input line asks to send: the two ends and the parcel, with no day.
+#[derive(Debug)]
+pub struct Order {
     pub from: Address,
     pub to: Address,
     pub weight: Field,
@@ -180,14 +189,15 @@ enum Pending {
 }
 
 impl Shipment {
-    /** `day` is `request.day`, admitted: on or after the starting date (NO_PRICE_BOARD comes before every check here).
+    /** `day` is the request's day, admitted: on or after the starting date (NO_PRICE_BOARD comes before every check here).
 
     In spec order: UNKNOWN_PROVINCE; MISSING_DISTRICT (legacy only); BAD_WEIGHT; BAD_DIMENSIONS; UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS (current only, `from` first). Each check looks at both ends before the next starts. NO_PRICE_BOARD comes before all of them, in `process`, when `StartingDate::admit` refuses the day.
 
-    `addressing` is the side of the merger on `request.day`, so a missing district matters before the merger and an unknown ward from it on.
+    The side of the merger is the one in force on `day`, read here, so a missing district matters before the merger and an unknown ward from it on.
     */
-    pub fn new(day: OrderDate, addressing: Addressing, geo: &Geo, request: Request) -> Result<Self, NotShippable> {
-        let Request { from, to, weight, dims, .. } = request; // its day is `day`, admitted
+    pub fn new(day: OrderDate, addressing: &AddressingSchedule, geo: &Geo, order: Order) -> Result<Self, NotShippable> {
+        let Order { from, to, weight, dims } = order;
+        let addressing = addressing.on(Date::from(&day));
         let (from, to) = ((geo.provinces.query(&from.province)?, from), (geo.provinces.query(&to.province)?, to));
         let pending = match addressing {
             Addressing::Legacy => Pending::Legacy(Leg::legacy(geo, legacy(geo, &from)?, legacy(geo, &to)?)),
@@ -354,9 +364,10 @@ impl From<MoneyOverflowError> for NotPriced {
     }
 }
 
-/// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. `fuel` and `routing` are those in force on the shipment's date. Rejects with NO_ROUTE; a price past `u64::MAX` stops the run.
-pub fn price(fees: &Fees, fuel: FuelPrices, routing: Routing, s: Shipment) -> Result<Priced, NotPriced> {
+/// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. Reads the fuel prices and the routing in force on the shipment's own day. Rejects with NO_ROUTE; a price past `u64::MAX` stops the run.
+pub fn price(fees: &Fees, fuel: &FuelSchedule, routing: &RoutingSchedule, s: Shipment) -> Result<Priced, NotPriced> {
     let Shipment { day, leg, chargeable } = s;
+    let (fuel, routing) = (fuel.on(&day), routing.on(Date::from(&day)));
     let lane = leg.lane();
     let service = fees.lanes.get(lane);
     let Routed { distance, vehicle, extra_days } = route(routing, &leg, service.vehicle)?;
