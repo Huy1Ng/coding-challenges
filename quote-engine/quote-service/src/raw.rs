@@ -16,7 +16,7 @@ use time::Date;
 pub struct RawOrder<'a> {
     #[serde(borrow)]
     pub order_id: Cow<'a, str>,
-    #[serde(deserialize_with = "day")]
+    #[serde(deserialize_with = "crate::text::date")]
     pub created_at: Date, // spec 2.7: always a real date
     #[serde(deserialize_with = "address")]
     pub from: Address,
@@ -96,11 +96,6 @@ fn positive_whole(v: &Value) -> Result<Option<NonZeroU64>, NumberTooLargeError> 
         return Err(NumberTooLargeError);
     }
     Ok(NonZeroU64::new(f as u64)) // whole and below 2⁶⁴: exact
-}
-
-fn day<'de, D: Deserializer<'de>>(d: D) -> Result<Date, D::Error> {
-    let s = <Cow<'de, str>>::deserialize(d)?;
-    crate::text::day(&s).ok_or_else(|| serde::de::Error::custom(format!("not a date: {s}")))
 }
 
 #[cfg(test)]

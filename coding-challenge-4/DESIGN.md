@@ -85,7 +85,7 @@ How it is shown: side-by-side snippets in the README (one function with raw stri
          any other NotBooked: io::Error, the run stops
 ```
 
-All nine rejections come from the core, in spec order. The edge parses the line and turns every name into a `NormalizedName`, but looks nothing up and judges nothing: an invalid number is kept as a value (`Field::Invalid`), and each name is looked up by the core when its check comes (`Shipment::new`, through `Geo`). The edge only spells the reasons (`edge/reason.rs`). `book` is the only stateful step, and it rejects nothing.
+All nine rejections come from the core, in spec order. The edge parses the line and turns every name into a `NormalizedName`, but looks nothing up and judges nothing: an invalid number is kept as a value (`Field::Invalid`), and each name is looked up by the core when its check comes (`Shipment::new`, through `Geo`). The edge only spells the reasons (`output.rs`). `book` is the only stateful step, and it rejects nothing.
 
 Crate layout: a Cargo workspace of five crates, dependencies in one direction, `quote-cli` → `quote-service` → `quote-core` → `segtree`, and `quote-utils` (pure helpers: the name rule) under both the service and the core. The core is its own crate so that "no IO" is enforced by its `Cargo.toml` (its only dependencies are `time`, which is pure, `segtree` and `quote-utils`) and `pub` means public: the service sees only the steps (`fuel_board`, `Shipment::new`, `price`, `fit`, `book`, `process`) and the types and constructors it needs. Lints, the release profile and dependency versions live once in the workspace `Cargo.toml`; `clippy.toml` and `rustfmt.toml` at the workspace root apply to all of them.
 
@@ -123,15 +123,14 @@ quote-engine/              (repo root: ../quote-engine)
   segtree/         MaxTree: "the first index from i with a value at least x" in O(log n)
   quote-utils/     pure helpers both layers use; no dependencies
     src/name.rs    spec 2.2, "same name": NormalizedName (owned; From<&str>, the only maker, normalises)
-  quote-service/   everything around the core (rusqlite, serde, serde_json)
+  quote-service/   everything around the core (rusqlite, serde, serde_json, csv, anyhow)
     src/lib.rs     Engine { data, capacity, store }: dedupe → evaluate → write → record (spec 2.8)
     store.rs       SQLite: orders (order_id UNIQUE, ask, result as JSON text; rowid = arrival order)
-    load.rs        the shell that reads the data folder once: DataFolder, Capacity
+    load.rs        reads the data folder once into DataFolder; serde (JSON) and csv parse each file straight into typed shapes
     raw.rs         the edge: RawOrder<'a> (serde): the date, both Addresses in their Format, each number as a Field
-    text.rs        the date wire format: parse and print YYYY-MM-DD
-    reason.rs      the spelling of each Rejection
+    text.rs        the date wire format: parse (also as a serde `deserialize_with`) and print YYYY-MM-DD
     build.rs       RawOrder → Request
-    output.rs      the output line: write, replay (duplicate: true)
+    output.rs      the output line, built as a String (cannot fail): line, replay (duplicate: true); the spelling of lanes and reasons
     tests/         worked examples, duplicates, check order, mixed formats
       spec/        vendored from the challenge: data/ and worked-examples.json
   quote-cli/       the binary `quote-engine`: args, stdin/stdout loop, flush policy
@@ -515,7 +514,7 @@ pub enum InputRejection {                                  // the six Shipment::
 
 Each stage's error holds only the reasons that stage can raise: `NotShippable::Rejected(InputRejection)`, `NotPriced::NoRoute`, `NotBooked::TooHeavy`. `process` wraps each into `Rejection`, one arm apiece, so no stage's type admits another stage's reason and no name is copied between enums.
 
-`Rejection` sits in the `Err` slot of `Result` so that `?` short-circuits the chain, the same pattern as `std::sync::mpsc::TryRecvError::Empty`. It is a business answer, not a failure: it becomes a normal output line and the run continues. All nine live in the core, because every check runs there; the edge only spells them (`edge/reason.rs`).
+`Rejection` sits in the `Err` slot of `Result` so that `?` short-circuits the chain, the same pattern as `std::sync::mpsc::TryRecvError::Empty`. It is a business answer, not a failure: it becomes a normal output line and the run continues. All nine live in the core, because every check runs there; the edge only spells them (`output.rs`).
 
 Three kinds of "not ok" are kept apart:
 
@@ -881,7 +880,7 @@ Measurements: section 13, performance log. What is left is a `segtree::MaxTree` 
 | `Calendar { fuel, merger, roads, road_rules }`; `Geo { provinces, km }` | `calendar` (time), `Geo` (roads between depots), `Schedule<Addressing>`, `Schedule<Posted>`, `Schedule<Routing>`, `Fees` | one layer per part: substrate, containers, facts (section 4). The merger was held twice (`Calendar`, `Hubs`) and compared twice; now one schedule, built once |
 | `ProvinceId` for places and provinces; `Boundaries { merger, Vec<Province { region, merge_into }> }`, `AddressForm { Old, New }`; later `Edition { Legacy, Wards2025 }` with a `Scheme` trait | `Province` (with its `Region`) as a value; `Depot { legacy, current }`, identified by its legacy province; `Addressing { Legacy, Current }` | all a drawing of the map says about a depot is where it sits, so the depot holds both places; a second redraw is refused at load, since it needs a third place (section 4) |
 | `Timeline<T>` of `(Date, T)` tuples, `at`, `at_or_first`, `days`; `Rules`; `HubRoom`; `RoadRules` | `Schedule<T> { first, later: BTreeMap<Date, T> }`, `on`, `starts`, `change_after`, `last_start`; `CapacityBoard`; `DistanceRule` | named fields instead of `.0`/`.1`; the spec's "board" is the value, so the entry is not a board; the distance rule is one rule |
-| `Reason` in core (`outcome.rs`), then `Reason` (nine) at the edge with `Rejection` (three) in the core | `Rejection`, all nine, in the core; `edge/reason.rs` only spells them | every check runs in the core (section 7) |
+| `Reason` in core (`outcome.rs`), then `Reason` (nine) at the edge with `Rejection` (three) in the core | `Rejection`, all nine, in the core; `output.rs` only spells them | every check runs in the core (section 7) |
 | `Rulebook { fees, fuel, addressing, routing }` → `Terms { day, fuel, addressing, routing }` | each step takes the concrete value it reads: `fuel_board`, `Shipment::new(Addressing, ..)`, `price(&Fees, FuelBoard, Routing, ..)` | each step read one or two of the four fields, and `Terms.day` was a second copy of the order day (section 5.1) |
 | `End { province: Option<Depot>, ward: Ward }` ×2 + `districts: Option<(DistrictId, DistrictId)>`; `Address<L> { depot, locality }` with `Locality`, `LegacyAddress`, `CurrentAddress`; `Leg::new<L>` | `Address<'a>` (three normalised names) per end, looked up by `Geo` when each check comes; `Leg::legacy`, `Leg::current` | the three fields could hold combinations that cannot happen, `End.province` held a depot, and the generic tied together what one `match` arm already held (sections 5.2, 5.3) |
 | `Fitted` with its own copy of `Priced`'s nine fields | `Fitted(Priced)` | the same value, now known to fit; the field list is written once |

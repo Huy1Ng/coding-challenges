@@ -10,9 +10,6 @@ use quote_service::orders::Orders;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// Blocks that need the real name normaliser (DESIGN §7). This test fails if one of them starts passing, so the list cannot go stale.
-const PENDING: &[&str] = &[];
-
 #[derive(Deserialize)]
 struct Block {
     name: String,
@@ -27,7 +24,6 @@ fn worked_examples() {
         serde_json::from_str(&fs::read_to_string(root.join("tests/spec/worked-examples.json")).unwrap()).unwrap();
 
     let mut wrong = Vec::new();
-    let mut fixed = Vec::new();
     for block in &blocks {
         let mut engine = Engine::load(&root.join("tests/spec/data"), Orders::in_memory().unwrap()).unwrap();
         let mut diffs = Vec::new();
@@ -39,12 +35,9 @@ fn worked_examples() {
                 diffs.push(format!("  expected {expected}\n  got      {got}"));
             }
         }
-        match (diffs.is_empty(), PENDING.contains(&block.name.as_str())) {
-            (false, false) => wrong.push(format!("{}\n{}", block.name, diffs.join("\n"))),
-            (true, true) => fixed.push(block.name.clone()),
-            _ => {}
+        if !diffs.is_empty() {
+            wrong.push(format!("{}\n{}", block.name, diffs.join("\n")));
         }
     }
     assert!(wrong.is_empty(), "wrong blocks:\n{}", wrong.join("\n"));
-    assert!(fixed.is_empty(), "now passing, remove from PENDING: {fixed:?}");
 }

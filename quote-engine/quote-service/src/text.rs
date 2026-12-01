@@ -1,13 +1,21 @@
 //! The wire format for dates: `YYYY-MM-DD`, in the input, the data files and the output.
 
+use std::borrow::Cow;
 use std::fmt;
 
+use serde::{Deserialize, Deserializer};
 use time::Date;
 use time::macros::format_description;
 
 /// Parses `YYYY-MM-DD`, and only real dates.
 pub fn day(s: &str) -> Option<Date> {
     Date::parse(s, format_description!("[year]-[month]-[day]")).ok()
+}
+
+/// For serde (`deserialize_with`): a `YYYY-MM-DD` string as a real `Date`, in the input and every data file.
+pub fn date<'de, D: Deserializer<'de>>(d: D) -> Result<Date, D::Error> {
+    let s = <Cow<'de, str>>::deserialize(d)?;
+    day(&s).ok_or_else(|| serde::de::Error::custom(format!("not a date: {s}")))
 }
 
 /// Prints a `Date` as `YYYY-MM-DD`.

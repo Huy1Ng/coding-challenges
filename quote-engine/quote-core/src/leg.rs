@@ -15,17 +15,6 @@ pub enum Lane {
     CrossRegion,
 }
 
-impl Lane {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Lane::Local => "LOCAL",
-            Lane::SameProvince => "SAME_PROVINCE",
-            Lane::SameRegion => "SAME_REGION",
-            Lane::CrossRegion => "CROSS_REGION",
-        }
-    }
-}
-
 /// Different provinces: by region. The same province: LOCAL when the locality (a district name before the merger, a ward of the mapping from it on) is the same too.
 fn lane(from: Province, to: Province, same_locality: bool) -> Lane {
     if from != to {

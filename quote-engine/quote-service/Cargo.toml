@@ -6,6 +6,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+csv.workspace = true
 quote-core.workspace = true
 quote-utils.workspace = true
 rusqlite.workspace = true

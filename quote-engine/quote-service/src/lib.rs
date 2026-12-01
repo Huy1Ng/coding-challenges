@@ -1,6 +1,6 @@
 /*! Merger Day quote engine: everything around `quote-core`. See DESIGN.md.
 
-- the edge, parsing and normalising only (every lookup and every reason is the core's): `raw`, an input line as serde parses it; `build`, `RawOrder` → `Request`; `output` and `reason`, the output line; `text`, dates as the wire spells them.
+- the edge, parsing and normalising only (every lookup and every reason is the core's): `raw`, an input line as serde parses it; `build`, `RawOrder` → `Request`; `output`, the output line and the spelling of what the core names; `text`, dates as the wire spells them.
 - `load`: the shell that reads the data folder once.
 - `orders`: the SQLite record of every order's first outcome: the dedupe key.
 - `Engine` (this file): the application layer (spec 2.8, "Running as a Service"), between the edge, the core and the record. It owns the state a run changes, the hubs and the record, and keeps one invariant across them:
@@ -14,7 +14,6 @@ pub mod load;
 pub mod orders;
 pub mod output;
 pub mod raw;
-pub mod reason;
 pub mod text;
 
 use std::path::Path;
@@ -50,15 +49,16 @@ impl Engine {
     pub fn handle(&mut self, line: &str, out: &mut Vec<u8>) -> Result<()> {
         let raw: RawOrder = serde_json::from_str(line)?;
         if let Some(first) = self.orders.result(&raw.order_id)? {
-            return output::replay(out, &first);
+            out.extend_from_slice(output::replay(&first)?.as_bytes());
+            out.push(b'\n');
+            return Ok(());
         }
         let order_id = raw.order_id.clone(); // borrowed from the line: a copy of the pointer
         let outcome = evaluate(&self.data, &mut self.hubs, raw).with_context(|| format!("order {order_id}"))?;
-        let start = out.len();
-        output::write(out, &order_id, outcome, false)?;
-        let written =
-            out.get(start..).and_then(|b| std::str::from_utf8(b).ok()).context("the output line is not UTF-8")?;
-        self.orders.record(&order_id, line, written.trim_end())?;
+        let answer = output::line(&order_id, outcome, false);
+        self.orders.record(&order_id, line, &answer)?;
+        out.extend_from_slice(answer.as_bytes());
+        out.push(b'\n');
         Ok(())
     }
 
