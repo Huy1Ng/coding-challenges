@@ -16,7 +16,7 @@ use super::geo::{Address, Addressing, Depot, Geo, Province, UnknownNewAddress, U
 use super::leg::{Lane, Leg};
 use super::routing::Routing;
 use super::vehicle::FuelPrices;
-use super::{Days, Dong, Grams, Km, Rejection, Vehicle};
+use super::{Days, Dong, Grams, InputRejection, Km, Vehicle};
 
 // Every value is exact, or the step says why it is not. The few saturating steps are exact too: each bound is the spec's own answer (nothing over the first block, no step below the reference, the cap). A volume weight past `u64::MAX` grams is `WeightOverflowError`, and a price past `u64::MAX` dong is `MoneyOverflowError`: both fatal, and both raised where they arise.
 
@@ -83,16 +83,16 @@ impl std::error::Error for WeightOverflowError {}
 
 impl Parcel {
     /// BAD_WEIGHT, then BAD_DIMENSIONS: a positive weight, and all three dimensions or none.
-    pub fn new(weight: Field, dims: [Field; 3]) -> Result<Self, Rejection> {
+    pub fn new(weight: Field, dims: [Field; 3]) -> Result<Self, InputRejection> {
         let Field::Positive(weight) = weight else {
-            return Err(Rejection::BadWeight);
+            return Err(InputRejection::BadWeight);
         };
         match dims {
             [Field::Absent, Field::Absent, Field::Absent] => Ok(Parcel::WeightOnly(weight)),
             [Field::Positive(l), Field::Positive(w), Field::Positive(h)] => {
                 Ok(Parcel::Measured { weight, dims: Dims::new(l, w, h) })
             }
-            _ => Err(Rejection::BadDimensions),
+            _ => Err(InputRejection::BadDimensions),
         }
     }
 
@@ -144,32 +144,32 @@ pub struct Shipment {
 /// Why `Shipment::new` made no shipment: a rejection (an output line; the run goes on) or a volume weight past `u64` grams (the run stops). Match it with no wildcard, so neither is taken for the other.
 #[derive(PartialEq, Eq, Debug)]
 pub enum NotShippable {
-    Rejected(Rejection),
+    Rejected(InputRejection),
     WeightOverflow(WeightOverflowError),
 }
 
-impl From<Rejection> for NotShippable {
-    fn from(r: Rejection) -> NotShippable {
+impl From<InputRejection> for NotShippable {
+    fn from(r: InputRejection) -> NotShippable {
         NotShippable::Rejected(r)
     }
 }
 
-impl From<UnknownWard> for Rejection {
-    fn from(_unknown: UnknownWard) -> Rejection {
-        Rejection::UnknownWard
+impl From<UnknownWard> for InputRejection {
+    fn from(_unknown: UnknownWard) -> InputRejection {
+        InputRejection::UnknownWard
     }
 }
 
-impl From<UnknownNewAddress> for Rejection {
-    fn from(_unknown: UnknownNewAddress) -> Rejection {
-        Rejection::UnknownNewAddress
+impl From<UnknownNewAddress> for InputRejection {
+    fn from(_unknown: UnknownNewAddress) -> InputRejection {
+        InputRejection::UnknownNewAddress
     }
 }
 
 /// UNKNOWN_PROVINCE.
 impl From<UnknownProvince> for NotShippable {
     fn from(_unknown: UnknownProvince) -> NotShippable {
-        NotShippable::Rejected(Rejection::UnknownProvince)
+        NotShippable::Rejected(InputRejection::UnknownProvince)
     }
 }
 
@@ -203,14 +203,14 @@ impl Shipment {
 }
 
 /// Before the merger: the depot and district; the ward is not read. MISSING_DISTRICT for a new-format address, known or not.
-fn legacy<'a>(geo: &Geo, end: &'a (Province, Address)) -> Result<(Depot, &'a NormalizedName), Rejection> {
+fn legacy<'a>(geo: &Geo, end: &'a (Province, Address)) -> Result<(Depot, &'a NormalizedName), InputRejection> {
     let (province, address) = end;
-    let district = address.district.as_ref().ok_or(Rejection::MissingDistrict)?;
+    let district = address.district.as_ref().ok_or(InputRejection::MissingDistrict)?;
     Ok((geo.depots.get(*province), district))
 }
 
 /// From the merger on: the depot and the new ward. With a district, the province is the depot and the mapping converts the old ward (UNKNOWN_WARD); without, the province's new ward leads to the depot it came from (UNKNOWN_NEW_ADDRESS). The last check, so it takes the end: its names become the lookup keys.
-fn current(geo: &Geo, end: (Province, Address)) -> Result<(Depot, Ward), Rejection> {
+fn current(geo: &Geo, end: (Province, Address)) -> Result<(Depot, Ward), InputRejection> {
     let (province, Address { district, ward, .. }) = end;
     match district {
         Some(district) => {
@@ -238,11 +238,11 @@ struct Routed {
 }
 
 /// Before the distance rule starts, by lane: the lane's vehicle, no extra days. From then, by road distance between the two depots (NO_ROUTE if none).
-fn route(routing: Routing, leg: &Leg, by_lane: Vehicle) -> Result<Routed, Rejection> {
+fn route(routing: Routing, leg: &Leg, by_lane: Vehicle) -> Result<Routed, NotPriced> {
     match routing {
         Routing::ByLane => Ok(Routed { distance: Distance::ByLane, vehicle: by_lane, extra_days: Days(0) }),
         Routing::ByRoad(by_road) => {
-            let km = leg.km().ok_or(Rejection::NoRoute)?;
+            let km = leg.km().ok_or(NotPriced::NoRoute)?;
             Ok(Routed {
                 distance: Distance::ByRoad(km),
                 vehicle: by_road.vehicle(km),
@@ -344,7 +344,7 @@ pub struct Priced {
 /// Why `price` made no `Priced`: NO_ROUTE (an output line), or a price past `u64::MAX` (the run stops).
 #[derive(PartialEq, Eq, Debug)]
 pub enum NotPriced {
-    Rejected(Rejection),
+    NoRoute,
     MoneyOverflow(MoneyOverflowError),
 }
 
@@ -359,8 +359,7 @@ pub fn price(fees: &Fees, fuel: FuelPrices, routing: Routing, s: Shipment) -> Re
     let Shipment { day, leg, chargeable } = s;
     let lane = leg.lane();
     let service = fees.lanes.get(lane);
-    let Routed { distance, vehicle, extra_days } =
-        route(routing, &leg, service.vehicle).map_err(NotPriced::Rejected)?;
+    let Routed { distance, vehicle, extra_days } = route(routing, &leg, service.vehicle)?;
     let base = base_fee(service, &fees.blocks, &chargeable)?; // step 2
     let surcharge = surcharge(base, fuel.of(vehicle), fees.surcharge_from.of(vehicle), &fees.surcharge)?; // step 3
     let price = Price::new(base, surcharge)?; // step 4
@@ -440,12 +439,15 @@ mod tests {
         let p = |x| Field::Positive(n(x));
         assert!(matches!(Parcel::new(p(1), [Field::Absent, Field::Absent, Field::Absent]), Ok(Parcel::WeightOnly(_))));
         assert!(matches!(Parcel::new(p(1), [p(1), p(2), p(3)]), Ok(Parcel::Measured { .. })));
-        assert_eq!(Parcel::new(p(1), [p(1), Field::Absent, Field::Absent]).err(), Some(Rejection::BadDimensions));
-        assert_eq!(Parcel::new(p(1), [p(1), p(2), Field::Invalid]).err(), Some(Rejection::BadDimensions));
-        assert_eq!(Parcel::new(Field::Invalid, [p(1), Field::Absent, Field::Absent]).err(), Some(Rejection::BadWeight)); // the weight first
+        assert_eq!(Parcel::new(p(1), [p(1), Field::Absent, Field::Absent]).err(), Some(InputRejection::BadDimensions));
+        assert_eq!(Parcel::new(p(1), [p(1), p(2), Field::Invalid]).err(), Some(InputRejection::BadDimensions));
+        assert_eq!(
+            Parcel::new(Field::Invalid, [p(1), Field::Absent, Field::Absent]).err(),
+            Some(InputRejection::BadWeight)
+        ); // the weight first
         assert_eq!(
             Parcel::new(Field::Absent, [Field::Absent, Field::Absent, Field::Absent]).err(),
-            Some(Rejection::BadWeight)
+            Some(InputRejection::BadWeight)
         );
     }
 

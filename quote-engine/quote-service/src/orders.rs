@@ -5,6 +5,7 @@ One row per order. A repeat is not a new order: the service replays the first re
 
 use std::path::Path;
 
+use anyhow::bail;
 use rusqlite::{Connection, OptionalExtension, Result, params};
 
 const SCHEMA: &str = "
@@ -29,23 +30,23 @@ impl Orders {
     }
 
     /// A file in the system temp folder, deleted when the record is dropped. The default: as private to the run as `in_memory`, but the data sits in the page cache instead of the heap.
-    pub fn temp() -> std::io::Result<Orders> {
+    pub fn temp() -> anyhow::Result<Orders> {
         let file = tempfile::Builder::new().prefix("quote-engine-").suffix(".db").tempfile()?;
-        let conn = Connection::open(file.path()).map_err(std::io::Error::other)?;
-        Orders::init(conn, Some(file)).map_err(std::io::Error::other)
+        let conn = Connection::open(file.path())?;
+        Ok(Orders::init(conn, Some(file))?)
     }
 
     /// A new database file. An existing file is refused: a run starts from empty state and never reads an earlier run.
-    pub fn create(path: &Path) -> Result<Orders> {
+    pub fn create(path: &Path) -> anyhow::Result<Orders> {
         let conn = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
         )?;
         let tables: u32 = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
         if tables > 0 {
-            return Err(rusqlite::Error::InvalidPath(path.to_owned()));
+            bail!("{}: not empty; a run starts from an empty store", path.display());
         }
-        Orders::init(conn, None)
+        Ok(Orders::init(conn, None)?)
     }
 
     /// The store lives for one run, and a crashed run is rerun from line 1, so it needs no journal and no fsync.

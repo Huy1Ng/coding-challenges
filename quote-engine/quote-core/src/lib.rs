@@ -51,18 +51,24 @@ pub struct Days(pub u32);
 /// A ratio, not a unit.
 pub type Percent = u32;
 
-/// Why an order is rejected: all nine reasons, in spec check order. A business answer, not a failure: it becomes an output line. TOO_HEAVY, the last, is the hub's, beside the rooms it reads.
+/// Why an order is rejected: all nine reasons, in spec check order, grouped by the stage that raises them. A business answer, not a failure: it becomes an output line. Each stage's error holds only its own: the input six (`Shipment::new`), NO_ROUTE (`price`), TOO_HEAVY (`book`, beside the rooms it reads); NO_PRICE_BOARD is `process`'s, when `StartingDate::admit` refuses the day.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rejection {
     NoPriceBoard,
+    Input(InputRejection),
+    NoRoute,
+    TooHeavy,
+}
+
+/// The six input reasons, in spec check order: the ones `Shipment::new` raises.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InputRejection {
     UnknownProvince,
     MissingDistrict,
     BadWeight,
     BadDimensions,
     UnknownWard,
     UnknownNewAddress,
-    NoRoute,
-    TooHeavy,
 }
 
 // ---- The flow: Request → Shipment → Priced → Booking, one stage per step
@@ -86,7 +92,7 @@ impl From<Rejection> for NotProcessed {
 impl From<NotShippable> for NotProcessed {
     fn from(n: NotShippable) -> NotProcessed {
         match n {
-            NotShippable::Rejected(r) => NotProcessed::Rejected(r),
+            NotShippable::Rejected(r) => NotProcessed::Rejected(Rejection::Input(r)),
             NotShippable::WeightOverflow(e) => NotProcessed::WeightOverflow(e),
         }
     }
@@ -95,7 +101,7 @@ impl From<NotShippable> for NotProcessed {
 impl From<NotPriced> for NotProcessed {
     fn from(n: NotPriced) -> NotProcessed {
         match n {
-            NotPriced::Rejected(r) => NotProcessed::Rejected(r),
+            NotPriced::NoRoute => NotProcessed::Rejected(Rejection::NoRoute),
             NotPriced::MoneyOverflow(m) => NotProcessed::MoneyOverflow(m),
         }
     }
@@ -124,7 +130,7 @@ pub fn process(
     let shipment = Shipment::new(day, addressing.on(on), geo, request)?; // UNKNOWN_PROVINCE … UNKNOWN_NEW_ADDRESS
     let priced = price(fees, fuel, routing, shipment)?; // NO_ROUTE
     book(hubs, capacity, addressing, priced).map_err(|n| match n {
-        NotBooked::Rejected(r) => NotProcessed::Rejected(r), // TOO_HEAVY
+        NotBooked::TooHeavy => NotProcessed::Rejected(Rejection::TooHeavy),
         NotBooked::NoHub(refused) => NotProcessed::NoHub(NoHubError::new(geo, refused)), // named here: `geo` is at hand
         NotBooked::OutOfCalendar(e) => NotProcessed::OutOfCalendar(e),
     })

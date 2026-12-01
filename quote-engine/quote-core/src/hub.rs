@@ -16,7 +16,7 @@ use crate::booking::{NotBooked, PickupDate};
 use crate::calendar::{OrderDate, OutOfCalendarError};
 use crate::geo::{AddressingSchedule, Depot, Geo, Province, Region};
 use crate::pricing::ChargeableGrams;
-use crate::{Grams, Rejection, Vehicle};
+use crate::{Grams, Vehicle};
 
 /// Which hub: a province's, for motorbikes, or a region's, for trucks. Named by the place it serves, so no id leaks.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -223,7 +223,7 @@ impl Hubs {
         let hub_on = |d: Date| HubOf::of(vehicle, addressing.on(d).province(origin));
 
         if Grams(g.get()) > capacity.room(hub_on(day), day)? {
-            return Err(NotBooked::Rejected(Rejection::TooHeavy));
+            return Err(NotBooked::TooHeavy);
         }
 
         let mut from = day;
@@ -413,8 +413,8 @@ mod tests {
     fn a_parcel_heavier_than_the_room_on_its_order_day_is_too_heavy() {
         let (mut world, depot) = shrinking();
         let mut take = |g, day| world.take(Vehicle::Motorbike, depot, g, day);
-        assert_eq!(take(60_001, date!(2025 - 06 - 26)), Err(NotBooked::Rejected(Rejection::TooHeavy))); // 60 kg that day
-        assert_eq!(take(11_000, date!(2025 - 06 - 28)), Err(NotBooked::Rejected(Rejection::TooHeavy))); // 10 kg that day
+        assert_eq!(take(60_001, date!(2025 - 06 - 26)), Err(NotBooked::TooHeavy)); // 60 kg that day
+        assert_eq!(take(11_000, date!(2025 - 06 - 28)), Err(NotBooked::TooHeavy)); // 10 kg that day
         assert_eq!(take(60_000, date!(2025 - 06 - 26)), Ok(date!(2025 - 06 - 26))); // the rejected parcels took no room
     }
 
@@ -543,7 +543,7 @@ mod tests {
     #[test]
     fn too_heavy_reads_the_hub_of_the_order_date_not_the_one_it_merges_into() {
         let (mut world, [bd, _]) = merging();
-        let too_heavy = Err(NotBooked::Rejected(Rejection::TooHeavy));
+        let too_heavy = Err(NotBooked::TooHeavy);
         assert_eq!(world.take(Vehicle::Motorbike, bd, 20_000, date!(2025 - 06 - 30)), too_heavy);
         assert_eq!(world.take(Vehicle::Motorbike, bd, 20_000, MERGER), Ok(MERGER)); // from the merger, its hub is Hồ Chí Minh's
     }

@@ -502,10 +502,14 @@ Everything up to `Fitted` is pure. `book` rejects nothing: its only error is `Ou
 
 ```rust
 pub enum Rejection {                                       // lib.rs: all nine, in spec check order
-    NoPriceBoard, UnknownProvince, MissingDistrict, BadWeight, BadDimensions,
-    UnknownWard, UnknownNewAddress, NoRoute, TooHeavy,
+    NoPriceBoard, Input(InputRejection), NoRoute, TooHeavy,
+}
+pub enum InputRejection {                                  // the six Shipment::new raises
+    UnknownProvince, MissingDistrict, BadWeight, BadDimensions, UnknownWard, UnknownNewAddress,
 }
 ```
+
+Each stage's error holds only the reasons that stage can raise: `NotShippable::Rejected(InputRejection)`, `NotPriced::NoRoute`, `NotBooked::TooHeavy`. `process` wraps each into `Rejection`, one arm apiece, so no stage's type admits another stage's reason and no name is copied between enums.
 
 `Rejection` sits in the `Err` slot of `Result` so that `?` short-circuits the chain, the same pattern as `std::sync::mpsc::TryRecvError::Empty`. It is a business answer, not a failure: it becomes a normal output line and the run continues. All nine live in the core, because every check runs there; the edge only spells them (`edge/reason.rs`).
 
@@ -514,8 +518,10 @@ Three kinds of "not ok" are kept apart:
 | Kind | Type | Effect |
 | --- | --- | --- |
 | rejection (business answer) | `Rejection` | rejected output line, run continues |
-| bad reference data | `LoadError` | engine refuses to start, exit 1 |
-| IO fault, or a fatal `NotBooked` | `io::Error` | run stops, exit 1 |
+| bad reference data | `anyhow::Error`, with the file as context | engine refuses to start, exit 1 |
+| IO fault, or a fatal `NotProcessed` | `anyhow::Error`, with the order and line as context | run stops, exit 1 |
+
+The core's errors stay typed (`NotProcessed`, `GeoError`, the `…Error` structs), because the service matches them: a rejection is a line, everything else stops the run. From the service out (service, CLI, stress generator), errors are only shown, never matched, so they are `anyhow::Error`: `?` plus `.context(..)`, printed once with `{:#}` as a chain (`line 812: order-0042: the price is past … dong`).
 
 What an order gets is `Result<Booking, Rejection>`, with no enum of our own: a rejection is the `Err` value, like everywhere else in the pipeline. The writer prints it and the store records the printed line by `order_id`.
 

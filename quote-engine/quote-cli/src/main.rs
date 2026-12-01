@@ -1,11 +1,11 @@
 //! `run.sh [data-dir] [--db file]`: JSONL orders on stdin, JSONL quotes on stdout. Without `--db` the record of orders is a temp file, deleted at exit.
 #![forbid(unsafe_code)]
 
-use std::error::Error;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use anyhow::{Context, Result, bail};
 use quote_service::Engine;
 use quote_service::orders::Orders;
 
@@ -13,24 +13,24 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {e:#}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
+fn run() -> Result<()> {
     let (mut dir, mut db) = (PathBuf::from("./data"), None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--db" => db = Some(PathBuf::from(args.next().ok_or("--db needs a file")?)),
+            "--db" => db = Some(PathBuf::from(args.next().context("--db needs a file")?)),
             _ => dir = PathBuf::from(arg),
         }
     }
     let orders = match db {
         Some(path) if path.exists() => {
-            return Err(format!("{}: exists; a run starts from an empty store", path.display()).into());
+            bail!("{}: exists; a run starts from an empty store", path.display());
         }
         Some(path) => Orders::create(&path)?,
         None => Orders::temp()?,
@@ -45,7 +45,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         n += 1;
         if !line.trim().is_empty() {
             buf.clear();
-            engine.handle(line.trim_end(), &mut buf).map_err(|e| format!("line {n}: {e}"))?;
+            engine.handle(line.trim_end(), &mut buf).with_context(|| format!("line {n}"))?;
             output.write_all(&buf)?;
         }
         line.clear();

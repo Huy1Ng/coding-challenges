@@ -4,11 +4,11 @@ A data folder that breaks the spec's promises stops the engine here, before the 
 */
 
 use std::collections::HashMap;
-use std::fmt::{self, Debug};
 use std::fs;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -24,24 +24,6 @@ use quote_core::vehicle::{DuplicatedFuelPrices, FuelPrices, FuelSchedule};
 use quote_core::{Days, Dong, Grams, Km, Vehicle};
 use quote_utils::name::NormalizedName;
 use time::Date;
-
-#[derive(Debug)]
-pub struct LoadError(String);
-
-impl fmt::Display for LoadError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let LoadError(msg) = self;
-        write!(f, "data folder: {msg}")
-    }
-}
-
-impl std::error::Error for LoadError {}
-
-type Result<T> = std::result::Result<T, LoadError>;
-
-fn fail<T>(msg: impl Into<String>) -> Result<T> {
-    Err(LoadError(msg.into()))
-}
 
 /// Everything in the data folder that a run only reads, compiled: one part per core concern. The core never sees this bundle, only its parts.
 pub struct DataFolder {
@@ -60,7 +42,7 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
     let region_of: HashMap<String, String> = json(dir, "regions.json")?;
     let regions = names
         .iter()
-        .map(|p| region_of.get(p).ok_or_else(|| LoadError(format!("regions.json: no region for {p}"))))
+        .map(|p| region_of.get(p).with_context(|| format!("regions.json: no region for {p}")))
         .collect::<Result<Vec<&String>>>()?;
     let provinces: Vec<ProvinceRow> =
         names.iter().zip(&regions).map(|(name, region)| ProvinceRow { name, region }).collect();
@@ -77,18 +59,17 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
         .collect();
     let roads = roads(json(dir, "roads.json")?)?;
     let edges: Vec<Road> = roads.edges.iter().map(|(from, to, km)| Road { from, to, km: *km }).collect();
-    let geo = Geo::build(&provinces, &mapping, &edges).map_err(|e| LoadError(e.to_string()))?;
+    let geo = Geo::build(&provinces, &mapping, &edges)?;
 
-    let province = |name: &str| {
-        geo.provinces.query(&NormalizedName::from(name)).map_err(|_| LoadError(format!("unknown province {name}")))
-    };
-    let region = |name: &str| geo.regions.query(name).map_err(|_| LoadError(format!("unknown region {name}")));
+    let province =
+        |name: &str| geo.provinces.query(&NormalizedName::from(name)).map_err(|_| anyhow!("unknown province {name}"));
+    let region = |name: &str| geo.regions.query(name).map_err(|_| anyhow!("unknown region {name}"));
     let fees = fees(json(dir, "fees.json")?)?;
     let fuel = fuel_boards(json(dir, "fuel-prices.json")?)?;
     let capacity = capacity(json(dir, "capacity.json")?, &province, &region)?;
     let start = StartingDate::new(&fuel, &capacity).map_err(|e| {
         let NoCapacityOn(day) = e;
-        LoadError(format!("capacity.json: nothing in force on {}, when fuel prices start (spec 2.1)", Ymd(day)))
+        anyhow!("capacity.json: nothing in force on {}, when fuel prices start (spec 2.1)", Ymd(day))
     })?;
 
     let addressing = AddressingSchedule::new(merge_date);
@@ -97,19 +78,19 @@ pub fn load(dir: &Path) -> Result<DataFolder> {
 }
 
 fn read(dir: &Path, file: &str) -> Result<String> {
-    fs::read_to_string(dir.join(file)).map_err(|e| LoadError(format!("{file}: {e}")))
+    fs::read_to_string(dir.join(file)).with_context(|| file.to_owned())
 }
 
 fn json<T: DeserializeOwned>(dir: &Path, file: &str) -> Result<T> {
-    serde_json::from_str(&read(dir, file)?).map_err(|e| LoadError(format!("{file}: {e}")))
+    serde_json::from_str(&read(dir, file)?).with_context(|| file.to_owned())
 }
 
 fn day(s: &str) -> Result<Date> {
-    crate::edge::text::day(s).ok_or_else(|| LoadError(format!("not a date: {s}")))
+    crate::edge::text::day(s).with_context(|| format!("not a date: {s}"))
 }
 
 fn kg(kg: u64) -> Result<Grams> {
-    kg.checked_mul(1000).map(Grams).ok_or_else(|| LoadError(format!("{kg} kg is too large")))
+    kg.checked_mul(1000).map(Grams).with_context(|| format!("{kg} kg is too large"))
 }
 
 #[derive(Deserialize)]
@@ -154,7 +135,7 @@ enum TruckFuel {
 fn fees(f: FeesFile) -> Result<Fees> {
     let service = |l: Lane| -> Result<Service> {
         let Some(x) = f.lanes.get(l.as_str()) else {
-            return fail(format!("fees.json: no lane {}", l.as_str()));
+            bail!("fees.json: no lane {}", l.as_str());
         };
         Ok(Service {
             first_block_fee: Dong(x.first_block),
@@ -167,7 +148,7 @@ fn fees(f: FeesFile) -> Result<Fees> {
     let MotorbikeFuel::Petrol { reference_price: petrol } = f.fuel.motorbike;
     let TruckFuel::Diesel { reference_price: diesel } = f.fuel.truck;
     let Some(extra) = NonZeroU64::new(f.extra_block_g) else {
-        return fail("fees.json: extra_block_g must be positive");
+        bail!("fees.json: extra_block_g must be positive");
     };
     Ok(Fees {
         blocks: Blocks::new(Grams(f.first_block_g), extra),
@@ -186,7 +167,7 @@ fn vehicle(s: &str) -> Result<Vehicle> {
     match s {
         "motorbike" => Ok(Vehicle::Motorbike),
         "truck" => Ok(Vehicle::Truck),
-        other => fail(format!("fees.json: unknown vehicle {other}")),
+        other => bail!("fees.json: unknown vehicle {other}"),
     }
 }
 
@@ -206,11 +187,11 @@ fn fuel_boards(files: Vec<FuelBoardFile>) -> Result<FuelSchedule> {
     }
     let mut rows = rows.into_iter();
     let Some(first) = rows.next() else {
-        return fail("fuel-prices.json: no boards");
+        bail!("fuel-prices.json: no boards");
     };
     FuelSchedule::collect(first, rows).map_err(|e| {
         let DuplicatedFuelPrices(day) = e;
-        LoadError(format!("fuel-prices.json: two boards on {}", Ymd(day)))
+        anyhow!("fuel-prices.json: two boards on {}", Ymd(day))
     })
 }
 
@@ -232,20 +213,20 @@ fn capacity(
         let mut capacity = Capacity::builder();
         let on = |name: &str| format!("capacity.json: {name} twice on the board of {}", Ymd(day));
         for (name, n) in b.motorbike_kg_per_day {
-            capacity.motorbike(province(&name)?, kg(n)?).map_err(|_| LoadError(on(&name)))?;
+            capacity.motorbike(province(&name)?, kg(n)?).map_err(|_| anyhow!(on(&name)))?;
         }
         for (name, n) in b.truck_kg_per_day {
-            capacity.truck(region(&name)?, kg(n)?).map_err(|_| LoadError(on(&name)))?;
+            capacity.truck(region(&name)?, kg(n)?).map_err(|_| anyhow!(on(&name)))?;
         }
         rows.push((day, capacity.finish()));
     }
     let mut rows = rows.into_iter();
     let Some(first) = rows.next() else {
-        return fail("capacity.json: no boards");
+        bail!("capacity.json: no boards");
     };
     CapacitySchedule::collect(first, rows).map_err(|e| {
         let DuplicatedCapacity(day) = e;
-        LoadError(format!("capacity.json: two boards on {}", Ymd(day)))
+        anyhow!("capacity.json: two boards on {}", Ymd(day))
     })
 }
 
@@ -259,9 +240,8 @@ struct Mapping {
 fn mapping(csv: &str) -> Result<Mapping> {
     let mut lines = csv.lines().filter(|l| !l.trim().is_empty());
     let header: Vec<&str> = lines.next().unwrap_or_default().split(',').map(str::trim).collect();
-    let col = |name: &str| {
-        header.iter().position(|h| *h == name).ok_or_else(|| LoadError(format!("mapping.csv: no column {name}")))
-    };
+    let col =
+        |name: &str| header.iter().position(|h| *h == name).with_context(|| format!("mapping.csv: no column {name}"));
     let [op, od, ow, np, nw, eff] = [
         col("old_province")?,
         col("old_district")?,
@@ -276,21 +256,18 @@ fn mapping(csv: &str) -> Result<Mapping> {
     for line in lines {
         let f: Vec<&str> = line.split(',').map(str::trim).collect();
         if f.len() != header.len() {
-            return fail(format!("mapping.csv: bad row {line}"));
+            bail!("mapping.csv: bad row {line}");
         }
-        let field = |i: usize| f.get(i).copied().ok_or_else(|| LoadError(format!("mapping.csv: bad row {line}")));
+        let field = |i: usize| f.get(i).copied().with_context(|| format!("mapping.csv: bad row {line}"));
         let date = day(field(eff)?)?;
         if *merge_date.get_or_insert(date) != date {
-            return fail(format!(
-                "mapping.csv: a second effective_from {}: a second redraw needs code (geo::Depot)",
-                Ymd(date)
-            ));
+            bail!("mapping.csv: a second effective_from {}: a second redraw needs code (geo::Depot)", Ymd(date));
         }
         rows.push([field(op)?, field(od)?, field(ow)?, field(np)?, field(nw)?].map(str::to_owned));
     }
 
     let Some(merge_date) = merge_date else {
-        return fail("mapping.csv: no rows, so no merger date");
+        bail!("mapping.csv: no rows, so no merger date");
     };
     Ok(Mapping { merge_date, rows })
 }
@@ -321,7 +298,7 @@ struct Roads {
 fn roads(f: RoadsFile) -> Result<Roads> {
     let edges = f.roads.iter().map(|r| (r.from.clone(), r.to.clone(), Km(r.km))).collect();
     let Some(extra_day) = NonZeroU32::new(f.extra_day_km) else {
-        return fail("roads.json: extra_day_km must be positive");
+        bail!("roads.json: extra_day_km must be positive");
     };
     Ok(Roads { from: day(&f.effective_from)?, by_road: ByRoad::new(Km(f.motorbike_max_km), extra_day), edges })
 }

@@ -3,6 +3,8 @@
 use std::fmt::Display;
 use std::io::{self, Write};
 
+use anyhow::Context;
+
 use super::reason;
 use super::text::Ymd;
 use quote_core::booking::Booking;
@@ -47,11 +49,10 @@ pub fn write(out: &mut Vec<u8>, id: &str, outcome: Result<Booking, Rejection>, d
 }
 
 /// `first` is a line from `write` without its newline. A replay prints it again with `duplicate: true`. The key comes after `order_id`, whose quotes are escaped, so the last match is the key.
-pub fn replay(out: &mut Vec<u8>, first: &str) -> io::Result<()> {
-    let (before, after) = first
-        .rsplit_once("\"duplicate\": false")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a stored quote has no duplicate key"))?;
-    writeln!(out, "{before}\"duplicate\": true{after}")
+pub fn replay(out: &mut Vec<u8>, first: &str) -> anyhow::Result<()> {
+    let (before, after) = first.rsplit_once("\"duplicate\": false").context("a stored quote has no duplicate key")?;
+    writeln!(out, "{before}\"duplicate\": true{after}")?;
+    Ok(())
 }
 
 struct OrNull<T>(Option<T>);

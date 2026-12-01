@@ -9,6 +9,7 @@ name = "quote-engine"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
 quote-service.workspace = true
 
 [lints]

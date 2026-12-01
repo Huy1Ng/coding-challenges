@@ -7,11 +7,11 @@ The addresses and the Hà Nội room are those of `coding-challenge-4/load/data`
 */
 #![forbid(unsafe_code)]
 
-use std::fmt;
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 use std::str::FromStr;
 
+use anyhow::{Context, Result, bail};
 use time::Date;
 use time::macros::date;
 
@@ -32,29 +32,17 @@ enum Case {
 
 const CASES: &str = "sale, drift, fragment, far-dates, random-ids";
 
-#[derive(Debug)]
-struct UnknownCaseError(String);
-
-impl fmt::Display for UnknownCaseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let UnknownCaseError(name) = self;
-        write!(f, "unknown case {name:?}; one of: {CASES}")
-    }
-}
-
-impl std::error::Error for UnknownCaseError {}
-
 impl FromStr for Case {
-    type Err = UnknownCaseError;
+    type Err = anyhow::Error;
 
-    fn from_str(s: &str) -> Result<Case, UnknownCaseError> {
+    fn from_str(s: &str) -> Result<Case> {
         match s {
             "sale" => Ok(Case::Sale),
             "drift" => Ok(Case::Drift),
             "fragment" => Ok(Case::Fragment),
             "far-dates" => Ok(Case::FarDates),
             "random-ids" => Ok(Case::RandomIds),
-            _ => Err(UnknownCaseError(s.to_owned())),
+            _ => bail!("unknown case {s:?}; one of: {CASES}"),
         }
     }
 }
@@ -123,18 +111,6 @@ fn mix(x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-#[derive(Debug)]
-struct UsageError(String);
-
-impl fmt::Display for UsageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let UsageError(why) = self;
-        write!(f, "{why}\nusage: quote-stress <{CASES}> <count> [--seed N] [--dup-percent P]")
-    }
-}
-
-impl std::error::Error for UsageError {}
-
 struct Args {
     case: Case,
     count: u64,
@@ -143,25 +119,25 @@ struct Args {
     dup_percent: u64,
 }
 
-fn number(name: &str, value: Option<String>) -> Result<u64, UsageError> {
-    let value = value.ok_or_else(|| UsageError(format!("{name} needs a value")))?;
-    value.parse().map_err(|_| UsageError(format!("{name}: {value:?} is not a whole number")))
+fn number(name: &str, value: Option<String>) -> Result<u64> {
+    let value = value.with_context(|| format!("{name} needs a value"))?;
+    value.parse().with_context(|| format!("{name}: {value:?} is not a whole number"))
 }
 
-fn args() -> Result<Args, Box<dyn std::error::Error>> {
+fn args() -> Result<Args> {
     let mut args = std::env::args().skip(1);
-    let case: Case = args.next().ok_or_else(|| UsageError("no case".to_owned()))?.parse()?;
+    let case: Case = args.next().context("no case")?.parse()?;
     let count = number("count", args.next())?;
     let (mut seed, mut dup_percent) = (1, 5);
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--seed" => seed = number("--seed", args.next())?,
             "--dup-percent" => dup_percent = number("--dup-percent", args.next())?,
-            _ => return Err(UsageError(format!("unknown argument {flag:?}")).into()),
+            _ => bail!("unknown argument {flag:?}"),
         }
     }
     if dup_percent > 100 {
-        return Err(UsageError(format!("--dup-percent {dup_percent} is past 100")).into());
+        bail!("--dup-percent {dup_percent} is past 100");
     }
     Ok(Args { case, count, seed, dup_percent })
 }
@@ -206,8 +182,11 @@ fn order(case: Case, rng: &mut Rng, id: &str) -> Result<String, time::error::Com
     Ok(line)
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let Args { case, count, seed, dup_percent } = args()?;
+fn run() -> Result<()> {
+    let Args { case, count, seed, dup_percent } = match args() {
+        Ok(args) => args,
+        Err(e) => bail!("{e:#}\nusage: quote-stress <{CASES}> <count> [--seed N] [--dup-percent P]"),
+    };
     let mut rng = Rng(seed);
     let mut out = BufWriter::new(io::stdout().lock());
     let mut fresh = 0; // ids issued so far
@@ -228,7 +207,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {e:#}");
             ExitCode::FAILURE
         }
     }

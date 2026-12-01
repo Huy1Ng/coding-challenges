@@ -5,17 +5,17 @@ The hubs are the one piece of state a run changes. The core keeps none of its ow
 
 use time::Date;
 
+use super::Days;
 use super::calendar::OutOfCalendarError;
 use super::geo::AddressingSchedule;
 use super::hub::{CapacitySchedule, Hubs, NoHub};
 use super::leg::Lane;
 use super::pricing::{ChargeableGrams, Distance, Price, Priced};
-use super::{Days, Rejection};
 
 /// Why `book` made no `Booking`: TOO_HEAVY (an output line), or the run stops: a hub with no room listed in capacity.json, or a pickup or promised day past the calendar.
 #[derive(PartialEq, Eq, Debug)]
 pub enum NotBooked {
-    Rejected(Rejection),
+    TooHeavy,
     NoHub(NoHub),
     OutOfCalendar(OutOfCalendarError),
 }
