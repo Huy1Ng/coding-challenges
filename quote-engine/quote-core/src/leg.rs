@@ -37,7 +37,7 @@ fn lane(from: Province, to: Province, same_locality: bool) -> Lane {
 // ---- The leg: what pricing needs from the two addresses, whichever kind they are
 
 /// The lane, the depot the parcel leaves from, and the road distance between the two depots.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Leg {
     lane: Lane,
     from: Depot,
@@ -65,7 +65,7 @@ impl Leg {
         self.lane
     }
 
-    /// The depot the parcel leaves from; dispatch takes room from its province or region.
+    /// The depot the parcel leaves from; `book` takes room from its province or region.
     pub fn origin(&self) -> Depot {
         self.from
     }

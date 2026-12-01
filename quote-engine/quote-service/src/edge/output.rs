@@ -5,7 +5,7 @@ use std::io::{self, Write};
 
 use super::reason;
 use super::text::Ymd;
-use quote_core::dispatch::Booking;
+use quote_core::booking::Booking;
 use quote_core::pricing::Distance;
 use quote_core::{Dong, Grams, Km, Rejection};
 

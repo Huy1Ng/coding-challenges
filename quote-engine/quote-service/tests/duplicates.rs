@@ -4,12 +4,13 @@
 
 use std::path::Path;
 
-use quote_service::{Engine, store::Store};
+use quote_service::Engine;
+use quote_service::orders::Orders;
 use serde_json::{Value, json};
 
 fn engine() -> Engine {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    Engine::load(&root.join("tests/spec/data"), Store::in_memory().unwrap()).unwrap()
+    Engine::load(&root.join("tests/spec/data"), Orders::in_memory().unwrap()).unwrap()
 }
 
 fn order(id: &str, weight_g: Value) -> String {

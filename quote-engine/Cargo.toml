@@ -1,4 +1,4 @@
-# Three crates, one direction of dependency: cli → service → core; `segtree`, a data structure the core's ledger uses; `quote-utils`, pure helpers both the core and the service use. See DESIGN.md §3. `tests` stands apart: it writes stress inputs for `scripts/test_stress.sh`.
+# A functional core and the service around it. Dependencies: cli → service → core. The core owns the logic and the types of the state a run changes (the hubs); the service owns the state's values and all IO (the data folder, stdin and stdout, the SQLite record of orders). `segtree`, the data structure each hub keeps its days in; `quote-utils`, pure helpers the core and the service use. See DESIGN.md §3. `tests` stands apart: it writes stress inputs for `scripts/test_stress.sh`.
 [workspace]
 members = ["quote-core", "quote-service", "quote-cli", "quote-utils", "segtree", "tests"]
 # What `cargo build` and `cargo test` take without `-p` or `--workspace`: the product, not the stress generator.

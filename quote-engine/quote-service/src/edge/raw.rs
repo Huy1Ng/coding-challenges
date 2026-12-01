@@ -53,7 +53,7 @@ impl RawAddress<'_> {
 }
 
 /// A whole number past `u64::MAX` in a weight or a dimension. Not a rejection: no real parcel gets there, so the run stops.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct NumberTooLargeError;
 
 impl fmt::Display for NumberTooLargeError {

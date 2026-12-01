@@ -1,4 +1,4 @@
-# The edge (JSON and names → typed values), the data-folder loader, and the service (dedupe, booking, SQLite store).
+# The periphery: the edge (JSON and names → typed values), the data-folder loader, IO, and the plumbing between the core and the outside world (dedupe, the SQLite record of orders), and the state a run changes.
 [package]
 name = "quote-service"
 version.workspace = true

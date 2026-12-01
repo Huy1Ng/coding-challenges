@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use quote_service::{Engine, store::Store};
+use quote_service::Engine;
+use quote_service::orders::Orders;
 use serde_json::{Value, json};
 
 #[test]
@@ -83,7 +84,7 @@ fn the_first_failing_check_is_the_reason() {
     ];
 
     for (name, line, reason) in cases {
-        let mut engine = Engine::load(&data, Store::in_memory().unwrap()).unwrap();
+        let mut engine = Engine::load(&data, Orders::in_memory().unwrap()).unwrap();
         let mut out = Vec::new();
         engine.handle(&line, &mut out).unwrap();
         let answer: Value = serde_json::from_slice(&out).unwrap();

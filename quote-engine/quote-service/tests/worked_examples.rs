@@ -5,7 +5,8 @@
 use std::fs;
 use std::path::Path;
 
-use quote_service::{Engine, store::Store};
+use quote_service::Engine;
+use quote_service::orders::Orders;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -28,7 +29,7 @@ fn worked_examples() {
     let mut wrong = Vec::new();
     let mut fixed = Vec::new();
     for block in &blocks {
-        let mut engine = Engine::load(&root.join("tests/spec/data"), Store::in_memory().unwrap()).unwrap();
+        let mut engine = Engine::load(&root.join("tests/spec/data"), Orders::in_memory().unwrap()).unwrap();
         let mut diffs = Vec::new();
         for (order, expected) in block.orders.iter().zip(&block.expected) {
             let mut out = Vec::new();

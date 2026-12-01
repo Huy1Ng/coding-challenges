@@ -1,6 +1,6 @@
-/*! Substrate, space: the provinces, regions, depots and wards of the data, their names, and the roads between the depots. All fixed at load, with no dates: the merger's date is `Schedule<Addressing>`'s, and `Geo` answers for both sides of it.
+/*! Substrate, space: the provinces, regions, depots and wards of the data, their names, and the roads between the depots. All fixed at load, with no dates: the merger's date is `AddressingSchedule`'s, and `Geo` answers for both sides of it.
 
-One list of names, provinces.json, gives both the provinces and the depots: each row is a province, and the depot named after it. Before the merger every depot is its own province (63); from it on, it sits in the province mapping.csv moves it to (34, among the same names). Every depot so sits in two provinces, `legacy` and `current` (spec 2.4). Code that knows which applies reads that one. The order date picks the checks and the lane (`Shipment::new`, `Leg::legacy` or `Leg::current`), the pickup day the room (`dispatch`). So an order dated before the merger that slips past it is priced by its legacy places and picked up by its current ones (spec 2.4 rule 6).
+One list of names, provinces.json, gives both the provinces and the depots: each row is a province, and the depot named after it. Before the merger every depot is its own province (63); from it on, it sits in the province mapping.csv moves it to (34, among the same names). Every depot so sits in two provinces, `legacy` and `current` (spec 2.4). Code that knows which applies reads that one. The order date picks the checks and the lane (`Shipment::new`, `Leg::legacy` or `Leg::current`), the pickup day the hub (`hub`). So an order dated before the merger that slips past it is priced by its legacy places and picked up by its current ones (spec 2.4 rule 6).
 
 The values (`Province`, `Region`, `Ward`, `Depot`) are small and `Copy`, and carry their identity: a private id that only `Geo` reads, to index its tables. Callers never hold a raw id: each part of `Geo` answers either by name (`query`: the lookups that can miss, and those misses are the input's: UNKNOWN_PROVINCE, UNKNOWN_WARD, UNKNOWN_NEW_ADDRESS) or by a value it gave out (cannot miss). Ids are minted only by `Geo::build` (`geo::build`), each with its row.
 
@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::num::{NonZeroU8, NonZeroU16, NonZeroU32, TryFromIntError};
 
 use quote_utils::name::NormalizedName;
+use time::Date;
 
 use table::{Id, Table};
 
@@ -21,7 +22,7 @@ mod table;
 
 // ---- The values: small, Copy, each with its identity inside
 
-/// A region of regions.json. It keys truck capacity.
+/// A region of regions.json. It keys a truck hub.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Region {
     id: RegionId,
@@ -58,8 +59,8 @@ pub struct Depot {
     pub current: Province,
 }
 
-/// A side of the merger (spec 2.4): which of a depot's two provinces applies on a day. A `Schedule<Addressing>` keeps it by day: the order day picks the checks (`Shipment::new`), each pickup day the room (`Capacity`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// A side of the merger (spec 2.4): which of a depot's two provinces applies on a day. `AddressingSchedule` gives it by day: the order day picks the checks (`Shipment::new`), each pickup day the hub (`hub`).
+#[derive(PartialEq, Eq, Debug)]
 pub enum Addressing {
     Legacy,
     Current,
@@ -72,6 +73,30 @@ impl Addressing {
             Addressing::Legacy => d.legacy,
             Addressing::Current => d.current,
         }
+    }
+}
+
+/// Addressing by date: legacy until the merge date, current from it on.
+#[derive(Debug)]
+pub struct AddressingSchedule {
+    merge_date: Date,
+}
+
+impl AddressingSchedule {
+    pub fn new(merge_date: Date) -> Self {
+        AddressingSchedule { merge_date }
+    }
+
+    /// The addressing in force on `day`.
+    pub fn on(&self, day: Date) -> Addressing {
+        let AddressingSchedule { merge_date } = self;
+        if day < *merge_date { Addressing::Legacy } else { Addressing::Current }
+    }
+
+    /// The first day after `day` the addressing changes; `None`: it never changes again. The walk for room asks it when a depot's hub may change.
+    pub fn change_after(&self, day: Date) -> Option<Date> {
+        let AddressingSchedule { merge_date } = self;
+        (day < *merge_date).then_some(*merge_date)
     }
 }
 
@@ -119,7 +144,7 @@ impl Id for WardId {
 // ---- Addresses: names as the input gives them, normalised by the edge (spec 2.2); looked up here, each when its check needs it
 
 /// One end of a request: its names, normalised and owned. With a district it is in the old format, without in the new (spec 2.4); absent and empty are both `None`. Plain data: nothing is looked up yet.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Address {
     pub province: NormalizedName,
     pub district: Option<NormalizedName>,
@@ -127,19 +152,19 @@ pub struct Address {
 }
 
 /// provinces.json has no province of the name. UNKNOWN_PROVINCE on every date, the first check after the fuel board.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct UnknownProvince;
 
 /// The mapping converts no old ward of the depot's district and ward. UNKNOWN_WARD from the merger on; before it, wards are not read.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct UnknownWard;
 
 /// The province has no new ward of the name. UNKNOWN_NEW_ADDRESS from the merger on; before it, the missing district rejects it first.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct UnknownNewAddress;
 
 /// No region of the name: only the loader asks, for capacity.json's truck keys.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct UnknownRegion;
 
 // ---- The map: one part per kind of thing
@@ -252,11 +277,11 @@ impl Roads {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use table::{OnTwice, Refused, TableBuilder};
+    use table::{OnDuplicate, Refused, TableBuilder};
 
     #[test]
     fn a_table_past_its_id_width_is_an_error() {
-        let mut regions: TableBuilder<usize, RegionId, ()> = TableBuilder::new("regions", OnTwice::Refuse);
+        let mut regions: TableBuilder<usize, RegionId, ()> = TableBuilder::new("regions", OnDuplicate::Refuse);
         for i in 0..255 {
             regions.insert(i, |_| ()).unwrap();
         }

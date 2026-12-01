@@ -1,4 +1,4 @@
-//! `run.sh [data-dir] [--db file]`: JSONL orders on stdin, JSONL quotes on stdout. Without `--db` the store is a temp file, deleted at exit.
+//! `run.sh [data-dir] [--db file]`: JSONL orders on stdin, JSONL quotes on stdout. Without `--db` the record of orders is a temp file, deleted at exit.
 #![forbid(unsafe_code)]
 
 use std::error::Error;
@@ -6,7 +6,8 @@ use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use quote_service::{Engine, store::Store};
+use quote_service::Engine;
+use quote_service::orders::Orders;
 
 fn main() -> ExitCode {
     match run() {
@@ -27,14 +28,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             _ => dir = PathBuf::from(arg),
         }
     }
-    let store = match db {
+    let orders = match db {
         Some(path) if path.exists() => {
             return Err(format!("{}: exists; a run starts from an empty store", path.display()).into());
         }
-        Some(path) => Store::create(&path)?,
-        None => Store::temp()?,
+        Some(path) => Orders::create(&path)?,
+        None => Orders::temp()?,
     };
-    let mut engine = Engine::load(&dir, store)?;
+    let mut engine = Engine::load(&dir, orders)?;
 
     let mut input = io::stdin().lock();
     let mut output = BufWriter::new(io::stdout().lock());

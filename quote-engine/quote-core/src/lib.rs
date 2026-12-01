@@ -1,28 +1,35 @@
-/*! The functional core: no IO. The data's own tables live here (`geo::Geo`), kept as the files spell them; names are looked up as `NormalizedName`s (spec 2.2, `quote_utils::name`), and every value owns what it holds. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`book(&mut Capacity, ..)`); reaching outside the arguments is not.
+/*! The functional core: no IO. The data's own tables live here (`geo::Geo`), kept as the files spell them; names are looked up as `NormalizedName`s (spec 2.2, `quote_utils::name`), and every value owns what it holds. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`book(&mut Hubs, ..)`): the caller owns the state and lends it; reaching outside the arguments is not.
 
-The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Containers group it in time: effective periods (`calendar::Schedule`). Facts live inside the containers: fees per lane and dated rules (`rules`), capacity per province or region and day, and what this run has used of it (`capacity`).
+The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`vehicle::FuelSchedule`), addressing (`geo::AddressingSchedule`), routing (`routing::RoutingSchedule`), and each hub's daily room (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). Orders start on a day every schedule covers (`calendar::StartingDate`), so on an order's day none is missing.
 
-Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`Shipment::new`: `Request → Shipment`; `pricing::price`: `Shipment → Priced`; `dispatch::book`: `Priced → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
+Each module owns a stage: its vocabulary and the one function from the previous stage's type to its own (`Shipment::new`: `Request → Shipment`; `pricing::price`: `Shipment → Priced`; `booking::book`: `Priced → Booking`). This file is the entry point: it re-exports the stages and chains them in `process`, so the story reads in one place.
 */
 #![forbid(unsafe_code)]
 
+pub mod booking;
 pub mod calendar;
-pub mod capacity;
-pub mod dispatch;
+pub mod fees;
 pub mod geo;
+pub mod hub;
 pub mod leg;
 pub mod pricing;
-pub mod rules;
+pub mod routing;
+pub mod vehicle;
 
-pub use dispatch::book;
+pub use booking::book;
 pub use pricing::price;
+pub use vehicle::Vehicle;
 
-use calendar::{OutOfCalendarError, Schedule};
-use capacity::NoCapacityError;
-use dispatch::{Booking, NotDispatched};
-use geo::{Addressing, Geo};
+use time::Date;
+
+use booking::{Booking, NotBooked};
+use calendar::{OutOfCalendarError, StartingDate};
+use fees::Fees;
+use geo::{AddressingSchedule, Geo};
+use hub::{CapacitySchedule, Hubs, NoHubError};
 use pricing::{MoneyOverflowError, NotPriced, NotShippable, Request, Shipment, WeightOverflowError};
-use rules::{Fees, Posted, Routing, fuel_board};
+use routing::RoutingSchedule;
+use vehicle::FuelSchedule;
 
 /* The shared vocabulary. Each unit is its own type, so a signature that takes `Grams` rejects `Dong`. The field is public: any number is a valid amount, and a body that mixes units unpacks them on purpose (`let Grams(g) = ..`).
 Arithmetic stays on the unpacked numbers, and the types add no operators. Where input or data can push a value past its type, the step checks it and says what that means (a rejection or an error), or saturates where the bound is the spec's own answer (a floor of zero, a cap); elsewhere plain operators, which panic on overflow in every build (`overflow-checks`), so only a bug reaches one.
@@ -44,13 +51,7 @@ pub struct Days(pub u32);
 /// A ratio, not a unit.
 pub type Percent = u32;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Vehicle {
-    Motorbike,
-    Truck,
-}
-
-/// Why an order is rejected: all nine reasons, in spec check order. A business answer, not a failure: it becomes an output line.
+/// Why an order is rejected: all nine reasons, in spec check order. A business answer, not a failure: it becomes an output line. TOO_HEAVY, the last, is the hub's, beside the rooms it reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rejection {
     NoPriceBoard,
@@ -67,58 +68,66 @@ pub enum Rejection {
 // ---- The flow: Request → Shipment → Priced → Booking, one stage per step
 
 /// Why `process` made no booking: a business answer (an output line; the run goes on) or a fatal error (the run stops). Match it with no wildcard, so neither is taken for the other.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NotBooked {
+#[derive(PartialEq, Eq, Debug)]
+pub enum NotProcessed {
     Rejected(Rejection),
     OutOfCalendar(OutOfCalendarError),
-    NoCapacity(NoCapacityError),
+    NoHub(NoHubError),
     WeightOverflow(WeightOverflowError),
     MoneyOverflow(MoneyOverflowError),
 }
 
-impl From<NotShippable> for NotBooked {
-    fn from(n: NotShippable) -> NotBooked {
+impl From<Rejection> for NotProcessed {
+    fn from(r: Rejection) -> NotProcessed {
+        NotProcessed::Rejected(r)
+    }
+}
+
+impl From<NotShippable> for NotProcessed {
+    fn from(n: NotShippable) -> NotProcessed {
         match n {
-            NotShippable::Rejected(r) => NotBooked::Rejected(r),
-            NotShippable::WeightOverflow(e) => NotBooked::WeightOverflow(e),
+            NotShippable::Rejected(r) => NotProcessed::Rejected(r),
+            NotShippable::WeightOverflow(e) => NotProcessed::WeightOverflow(e),
         }
     }
 }
 
-impl From<NotPriced> for NotBooked {
-    fn from(n: NotPriced) -> NotBooked {
+impl From<NotPriced> for NotProcessed {
+    fn from(n: NotPriced) -> NotProcessed {
         match n {
-            NotPriced::Rejected(r) => NotBooked::Rejected(r),
-            NotPriced::MoneyOverflow(m) => NotBooked::MoneyOverflow(m),
+            NotPriced::Rejected(r) => NotProcessed::Rejected(r),
+            NotPriced::MoneyOverflow(m) => NotProcessed::MoneyOverflow(m),
         }
     }
 }
 
-impl From<NotDispatched> for NotBooked {
-    fn from(n: NotDispatched) -> NotBooked {
-        match n {
-            NotDispatched::Rejected(r) => NotBooked::Rejected(r),
-            NotDispatched::NoCapacity(e) => NotBooked::NoCapacity(e),
-            NotDispatched::OutOfCalendar(e) => NotBooked::OutOfCalendar(e),
-        }
-    }
-}
-
-/// The whole flow for one order, in one process; each step raises its own reasons, in spec order. Each step takes the value in force on `request.day`, looked up here, side by side. Across machines, call the steps instead: `fuel_board`, `Shipment::new` and `price` anywhere, `book` where what is used lives.
+/// The whole flow for one order; each step raises its own reasons, in spec order. The schedules are borrowed; each step takes the value in force on the order's day, looked up here, side by side. Only `book` takes `hubs`, and the schedules its walk reads past the order's day: every step before it is pure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each schedule is its own argument, so the signature lists what the flow reads"
+)]
 pub fn process(
     fees: &Fees,
-    fuel: &Schedule<Posted>,
-    addressing: &Schedule<Addressing>,
-    routing: &Schedule<Routing>,
+    start: &StartingDate,
+    fuel: &FuelSchedule,
+    addressing: &AddressingSchedule,
+    routing: &RoutingSchedule,
+    capacity: &CapacitySchedule,
     geo: &Geo,
-    capacity: &mut capacity::Capacity,
+    hubs: &mut Hubs,
     request: Request,
-) -> Result<Booking, NotBooked> {
-    let day = request.day;
-    let board = fuel_board(fuel, day).map_err(NotBooked::Rejected)?; // NO_PRICE_BOARD
-    let shipment = Shipment::new(*addressing.on(day.into()), geo, request)?; // UNKNOWN_PROVINCE … UNKNOWN_NEW_ADDRESS
-    let priced = price(fees, board, *routing.on(day.into()), shipment)?; // NO_ROUTE
-    Ok(book(capacity, priced)?) // TOO_HEAVY
+) -> Result<Booking, NotProcessed> {
+    let day = start.admit(request.day).ok_or(Rejection::NoPriceBoard)?; // NO_PRICE_BOARD
+    let on = Date::from(&day);
+    let fuel = fuel.on(&day);
+    let routing = routing.on(on);
+    let shipment = Shipment::new(day, addressing.on(on), geo, request)?; // UNKNOWN_PROVINCE … UNKNOWN_NEW_ADDRESS
+    let priced = price(fees, fuel, routing, shipment)?; // NO_ROUTE
+    book(hubs, capacity, addressing, priced).map_err(|n| match n {
+        NotBooked::Rejected(r) => NotProcessed::Rejected(r), // TOO_HEAVY
+        NotBooked::NoHub(refused) => NotProcessed::NoHub(NoHubError::new(geo, refused)), // named here: `geo` is at hand
+        NotBooked::OutOfCalendar(e) => NotProcessed::OutOfCalendar(e),
+    })
 }
 
 /// A name as a test's literal, normalised: what the edge hands over for an input name.
@@ -129,19 +138,19 @@ pub(crate) fn normalized(name: &str) -> quote_utils::name::NormalizedName {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap};
     use std::num::{NonZeroU32, NonZeroU64};
 
     use time::Date;
     use time::macros::date;
 
     use super::*;
-    use calendar::OrderDate;
-    use capacity::{Capacity, CapacityBoard};
+    use fees::{Blocks, Lanes, Service, SurchargeRate};
     use geo::Address;
     use geo::build::{MappingRow, ProvinceRow};
+    use hub::Capacity;
     use pricing::Field;
-    use rules::{Blocks, DistanceRule, Fuel, FuelBoard, FuelRule, FuelRules, Lanes, Service, SurchargeRule};
+    use routing::ByRoad;
+    use vehicle::FuelPrices;
 
     /** The whole flow on order-0001 of the worked examples: 1,500 g from Bình Dương to Hồ Chí Minh on 2025-06-30. A tutorial: it builds every input from public constructors, the way `load` and the edge do.
 
@@ -168,13 +177,11 @@ mod tests {
             geo.provinces.query(&normalized("Bình Dương")).unwrap(),
             geo.provinces.query(&normalized("Hồ Chí Minh")).unwrap(),
         );
-        let south = geo.regions.query("Nam").unwrap();
-        let posted = Posted::Board(FuelBoard { petrol: Dong(21_507), diesel: Dong(19_707) });
-        let fuel = Schedule::new(Posted::NotYet, BTreeMap::from([(date!(2025 - 06 - 26), posted)]));
-        let rule = DistanceRule::new(Km(100), NonZeroU32::new(200).unwrap());
-        let routing = Schedule::new(Routing::ByLane, BTreeMap::from([(date!(2025 - 09 - 01), Routing::ByRoad(rule))]));
-        let addressing =
-            Schedule::new(Addressing::Legacy, BTreeMap::from([(date!(2025 - 07 - 01), Addressing::Current)]));
+        let prices = FuelPrices { petrol: Dong(21_507), diesel: Dong(19_707) };
+        let fuel = FuelSchedule::collect((date!(2025 - 06 - 26), prices), []).unwrap();
+        let by_road = ByRoad::new(Km(100), NonZeroU32::new(200).unwrap());
+        let routing = RoutingSchedule::new(date!(2025 - 09 - 01), by_road);
+        let addressing = AddressingSchedule::new(date!(2025 - 07 - 01));
         let service = |first, extra, vehicle, transit| Service {
             first_block_fee: Dong(first),
             per_extra_block_fee: Dong(extra),
@@ -189,16 +196,16 @@ mod tests {
                 same_region: service(30_000, 5_000, Vehicle::Truck, 2),
                 cross_region: service(38_000, 6_000, Vehicle::Truck, 3),
             },
-            fuel: FuelRules {
-                motorbike: FuelRule { fuel: Fuel::Petrol, reference: Dong(20_000) },
-                truck: FuelRule { fuel: Fuel::Diesel, reference: Dong(18_000) },
-            },
-            surcharge: SurchargeRule { per_step: 3, cap: 15 },
+            surcharge_from: FuelPrices { petrol: Dong(20_000), diesel: Dong(18_000) },
+            surcharge: SurchargeRate { per_step: 3, cap: 15 },
         };
-        let motorbike = HashMap::from([(binh_duong, Grams(60_000)), (ho_chi_minh, Grams(60_000))]);
-        let board = CapacityBoard::new(motorbike, HashMap::from([(south, Grams(500_000))]));
-        let boards = Schedule::new(board, BTreeMap::new()); // one board, so it covers every day
-        let mut capacity = Capacity::new(boards, &addressing, geo.depots.all()).unwrap();
+        let mut rooms = Capacity::builder();
+        rooms.motorbike(binh_duong, Grams(60_000)).unwrap();
+        rooms.motorbike(ho_chi_minh, Grams(60_000)).unwrap();
+        rooms.truck(binh_duong.region(), Grams(500_000)).unwrap();
+        let capacity = CapacitySchedule::collect((date!(2025 - 06 - 01), rooms.finish()), []).unwrap(); // one entry, in force from before the fuel prices
+        let start = StartingDate::new(&fuel, &capacity).unwrap(); // 06-26: the first fuel prices
+        let mut hubs = Hubs::default();
 
         // The order, as the edge builds it from JSON: names normalised, nothing looked up. Before the merger no check reads the wards.
         let end = |province, district, ward| Address {
@@ -207,14 +214,15 @@ mod tests {
             ward: Some(normalized(ward)),
         };
         let request = Request {
-            day: OrderDate(date!(2025 - 06 - 30)),
+            day: date!(2025 - 06 - 30),
             from: end("Bình Dương", "Thủ Dầu Một", "Phú Cường"),
             to: end("TP Hồ Chí Minh", "Q.1", "Bến Nghé"), // another district
             weight: Field::Positive(NonZeroU64::new(1500).unwrap()),
-            dims: [Field::Absent; 3],
+            dims: [Field::Absent, Field::Absent, Field::Absent],
         };
 
-        let booking = process(&fees, &fuel, &addressing, &routing, &geo, &mut capacity, request).unwrap();
+        let booking =
+            process(&fees, &start, &fuel, &addressing, &routing, &capacity, &geo, &mut hubs, request).unwrap();
         assert_eq!(booking.lane, leg::Lane::SameRegion); // two provinces, one region
         assert_eq!(booking.price, pricing::Price::new(Dong(35_000), Dong(1_050)).unwrap()); // 30,000 + one extra block; diesel 19,707: one step of 3%
         assert_eq!(Dong::from(booking.price.total()), Dong(36_000));

@@ -8,10 +8,14 @@ use std::num::NonZeroU64;
 
 use quote_utils::name::NormalizedName;
 
+use time::Date;
+
 use super::calendar::OrderDate;
+use super::fees::{Blocks, Fees, Service, SurchargeRate};
 use super::geo::{Address, Addressing, Depot, Geo, Province, UnknownNewAddress, UnknownProvince, UnknownWard, Ward};
 use super::leg::{Lane, Leg};
-use super::rules::{Blocks, Fees, FuelBoard, FuelRule, Routing, Service, SurchargeRule};
+use super::routing::Routing;
+use super::vehicle::FuelPrices;
 use super::{Days, Dong, Grams, Km, Rejection, Vehicle};
 
 // Every value is exact, or the step says why it is not. The few saturating steps are exact too: each bound is the spec's own answer (nothing over the first block, no step below the reference, the cap). A volume weight past `u64::MAX` grams is `WeightOverflowError`, and a price past `u64::MAX` dong is `MoneyOverflowError`: both fatal, and both raised where they arise.
@@ -26,18 +30,18 @@ const TOTAL_STEP: u64 = 1_000;
 // ---- The parcel: a positive weight, and all three dimensions or none
 
 /// Grams in the input, positive.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub enum Parcel {
     WeightOnly(NonZeroU64),
     Measured { weight: NonZeroU64, dims: Dims },
 }
 
 /// Length, width and height in cm, all positive.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Dims([NonZeroU64; 3]);
 
 /// A number of the input (spec 2.7), as parsed.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub enum Field {
     /// Missing or `null`.
     Absent,
@@ -47,14 +51,14 @@ pub enum Field {
 }
 
 /// The weight the spec charges: at least 1 g, since the weight is positive. The field is private and only `Parcel::chargeable` makes one, so code that takes a `ChargeableGrams` cannot be handed a raw weight. It converts into `Grams`, never the other way.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct ChargeableGrams(NonZeroU64);
 
 impl ChargeableGrams {
-    /// The grams, positive: what `Capacity::take` searches a day's room for.
-    pub(crate) fn positive(self) -> NonZeroU64 {
+    /// The grams, positive: what a hub searches a day's room for.
+    pub(crate) fn positive(&self) -> NonZeroU64 {
         let ChargeableGrams(g) = self;
-        g
+        *g
     }
 }
 
@@ -66,7 +70,7 @@ impl From<ChargeableGrams> for Grams {
 }
 
 /// A volume weight past `u64::MAX` grams. Not a rejection: no real parcel gets there, so the run stops.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct WeightOverflowError;
 
 impl fmt::Display for WeightOverflowError {
@@ -94,10 +98,10 @@ impl Parcel {
 
     /// The larger of actual and volume weight (l × w × h / 5, rounded up).
     pub fn chargeable(&self) -> Result<ChargeableGrams, WeightOverflowError> {
-        let grams = match *self {
-            Parcel::WeightOnly(weight) => weight,
+        let grams = match self {
+            Parcel::WeightOnly(weight) => *weight,
             Parcel::Measured { weight, dims } => {
-                NonZeroU64::new(dims.volume_weight()?).map_or(weight, |v| weight.max(v))
+                NonZeroU64::new(dims.volume_weight()?).map_or(*weight, |v| (*weight).max(v))
             } // three positive sides: never 0
         };
         Ok(ChargeableGrams(grams))
@@ -110,7 +114,7 @@ impl Dims {
     }
 
     /// Grams, rounded up. Three `u64` sides multiply past `u128`, so both the volume and the grams are checked.
-    fn volume_weight(self) -> Result<u64, WeightOverflowError> {
+    fn volume_weight(&self) -> Result<u64, WeightOverflowError> {
         let Dims(sides) = self;
         let [l, w, h] = sides.map(|x| u128::from(x.get()));
         let cm3 = l.checked_mul(w).and_then(|lw| lw.checked_mul(h)).ok_or(WeightOverflowError)?;
@@ -120,10 +124,10 @@ impl Dims {
 
 // ---- Shipments
 
-/// One input line, parsed and its names normalised by the edge. Plain data: nothing trusts it until `Shipment::new` accepts it.
-#[derive(Clone, Debug)]
+/// One input line, parsed and its names normalised by the edge. Plain data: nothing trusts it until `Shipment::new` accepts it; its day, until `StartingDate::admit` does.
+#[derive(Debug)]
 pub struct Request {
-    pub day: OrderDate,
+    pub day: Date,
     pub from: Address,
     pub to: Address,
     pub weight: Field,
@@ -138,7 +142,7 @@ pub struct Shipment {
 }
 
 /// Why `Shipment::new` made no shipment: a rejection (an output line; the run goes on) or a volume weight past `u64` grams (the run stops). Match it with no wildcard, so neither is taken for the other.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub enum NotShippable {
     Rejected(Rejection),
     WeightOverflow(WeightOverflowError),
@@ -176,12 +180,14 @@ enum Pending {
 }
 
 impl Shipment {
-    /** In spec order: UNKNOWN_PROVINCE; MISSING_DISTRICT (legacy only); BAD_WEIGHT; BAD_DIMENSIONS; UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS (current only, `from` first). Each check looks at both ends before the next starts. NO_PRICE_BOARD comes before all of them, from `rules::fuel_board`.
+    /** `day` is `request.day`, admitted: on or after the starting date (NO_PRICE_BOARD comes before every check here).
+
+    In spec order: UNKNOWN_PROVINCE; MISSING_DISTRICT (legacy only); BAD_WEIGHT; BAD_DIMENSIONS; UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS (current only, `from` first). Each check looks at both ends before the next starts. NO_PRICE_BOARD comes before all of them, in `process`, when `StartingDate::admit` refuses the day.
 
     `addressing` is the side of the merger on `request.day`, so a missing district matters before the merger and an unknown ward from it on.
     */
-    pub fn new(addressing: Addressing, geo: &Geo, request: Request) -> Result<Self, NotShippable> {
-        let Request { day, from, to, weight, dims } = request;
+    pub fn new(day: OrderDate, addressing: Addressing, geo: &Geo, request: Request) -> Result<Self, NotShippable> {
+        let Request { from, to, weight, dims, .. } = request; // its day is `day`, admitted
         let (from, to) = ((geo.provinces.query(&from.province)?, from), (geo.provinces.query(&to.province)?, to));
         let pending = match addressing {
             Addressing::Legacy => Pending::Legacy(Leg::legacy(geo, legacy(geo, &from)?, legacy(geo, &to)?)),
@@ -218,26 +224,30 @@ fn current(geo: &Geo, end: (Province, Address)) -> Result<(Depot, Ward), Rejecti
 // ---- Routing (spec 2.5): by lane before the distance rule starts, by road distance from then
 
 /// The distance a quote went by: none before the distance rule starts, the road distance between the two depots from then.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub enum Distance {
     ByLane,
     ByRoad(Km),
 }
 
 /// How the order travels. Private, fields too: only `route` builds one and only `price` reads it, so no other code can pick the vehicle by lane for an order dated once the distance rule has started. Vehicle, extra days and distance come from one branch, so they cannot disagree.
-struct Route {
+struct Routed {
     distance: Distance,
     vehicle: Vehicle,
     extra_days: Days,
 }
 
 /// Before the distance rule starts, by lane: the lane's vehicle, no extra days. From then, by road distance between the two depots (NO_ROUTE if none).
-fn route(routing: Routing, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejection> {
+fn route(routing: Routing, leg: &Leg, by_lane: Vehicle) -> Result<Routed, Rejection> {
     match routing {
-        Routing::ByLane => Ok(Route { distance: Distance::ByLane, vehicle: by_lane, extra_days: Days(0) }),
-        Routing::ByRoad(rule) => {
+        Routing::ByLane => Ok(Routed { distance: Distance::ByLane, vehicle: by_lane, extra_days: Days(0) }),
+        Routing::ByRoad(by_road) => {
             let km = leg.km().ok_or(Rejection::NoRoute)?;
-            Ok(Route { distance: Distance::ByRoad(km), vehicle: rule.vehicle(km), extra_days: rule.extra_days(km) })
+            Ok(Routed {
+                distance: Distance::ByRoad(km),
+                vehicle: by_road.vehicle(km),
+                extra_days: by_road.extra_days(km),
+            })
         }
     }
 }
@@ -245,7 +255,7 @@ fn route(routing: Routing, leg: &Leg, by_lane: Vehicle) -> Result<Route, Rejecti
 // ---- The steps
 
 /// A price past `u64::MAX` dong: no output line could print it. Not a rejection: only broken fees get there, so the run stops, whatever the parcel weighs.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct MoneyOverflowError;
 
 impl fmt::Display for MoneyOverflowError {
@@ -257,8 +267,8 @@ impl fmt::Display for MoneyOverflowError {
 impl std::error::Error for MoneyOverflowError {}
 
 /// First block, plus one `per_extra_block_fee` for every started extra block.
-pub fn base_fee(service: &Service, blocks: &Blocks, g: ChargeableGrams) -> Result<Dong, MoneyOverflowError> {
-    let Grams(g) = g.into();
+pub fn base_fee(service: &Service, blocks: &Blocks, g: &ChargeableGrams) -> Result<Dong, MoneyOverflowError> {
+    let g = g.positive().get();
     let Grams(first) = blocks.first;
     let over = g.saturating_sub(first);
     let extra_blocks = over / blocks.extra + u64::from(over % blocks.extra != 0); // started blocks; cannot overflow
@@ -267,19 +277,18 @@ pub fn base_fee(service: &Service, blocks: &Blocks, g: ChargeableGrams) -> Resul
     first.checked_add(extra).map(Dong).ok_or(MoneyOverflowError)
 }
 
-/// `per_step` percent of the base per full step above the reference, capped, rounded down. Past `u64::MAX` only when the cap is above 100%.
-pub fn surcharge(base: Dong, price: Dong, rule: &FuelRule, s: &SurchargeRule) -> Result<Dong, MoneyOverflowError> {
-    let (Dong(base), Dong(price)) = (base, price);
-    let Dong(reference) = rule.reference;
-    let steps = price.saturating_sub(reference) / FUEL_STEP;
-    let percent = steps.saturating_mul(u64::from(s.per_step)).min(u64::from(s.cap));
+/// `rate.per_step` percent of the base per full 1,000 VND that `price` is above `from`, capped at `rate.cap`, rounded down. Past `u64::MAX` only when the cap is above 100%.
+pub fn surcharge(base: Dong, price: Dong, from: Dong, rate: &SurchargeRate) -> Result<Dong, MoneyOverflowError> {
+    let (Dong(base), Dong(price), Dong(from)) = (base, price, from);
+    let steps = price.saturating_sub(from) / FUEL_STEP;
+    let percent = steps.saturating_mul(u64::from(rate.per_step)).min(u64::from(rate.cap));
     let (hundreds, rest) = (base / 100, base % 100); // base × percent / 100, exactly, without a wider type
     let share = hundreds.checked_mul(percent).ok_or(MoneyOverflowError)?;
     share.checked_add(rest * percent / 100).map(Dong).ok_or(MoneyOverflowError) // rest < 100 and percent ≤ cap, a `u32`: cannot overflow
 }
 
 /// What an order costs. The fields are private and `new` checks the rounded total fits, so the total is derived, cannot disagree with its parts, and cannot overflow.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct Price {
     base: Dong,
     surcharge: Dong,
@@ -308,7 +317,7 @@ impl Price {
 }
 
 /// A rounded amount. The field is private and only `Price::total` makes one, so code that takes a `RoundedTotal` cannot be handed an unrounded value. It converts into `Dong`, never the other way.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct RoundedTotal(Dong);
 
 impl From<RoundedTotal> for Dong {
@@ -318,13 +327,13 @@ impl From<RoundedTotal> for Dong {
     }
 }
 
-/// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `dispatch::book` consumes it. Not `Clone`: one shipment, one priced, one booking.
+/// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `booking::book` consumes it. Not `Clone`: one shipment, one priced, one booking.
 #[derive(Debug)]
 pub struct Priced {
     pub(super) lane: Lane,
     pub(super) distance: Distance,
     pub(super) vehicle: Vehicle,
-    pub(super) origin: Depot, // its province or region gives the room
+    pub(super) origin: Depot, // its province or region gives the hub
     pub(super) day: OrderDate,
     pub(super) chargeable: ChargeableGrams,
     pub(super) price: Price,
@@ -333,19 +342,28 @@ pub struct Priced {
 }
 
 /// Why `price` made no `Priced`: NO_ROUTE (an output line), or a price past `u64::MAX` (the run stops).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub enum NotPriced {
     Rejected(Rejection),
     MoneyOverflow(MoneyOverflowError),
 }
 
+impl From<MoneyOverflowError> for NotPriced {
+    fn from(e: MoneyOverflowError) -> Self {
+        NotPriced::MoneyOverflow(e)
+    }
+}
+
 /// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. `fuel` and `routing` are those in force on the shipment's date. Rejects with NO_ROUTE; a price past `u64::MAX` stops the run.
-pub fn price(fees: &Fees, fuel: FuelBoard, routing: Routing, s: Shipment) -> Result<Priced, NotPriced> {
+pub fn price(fees: &Fees, fuel: FuelPrices, routing: Routing, s: Shipment) -> Result<Priced, NotPriced> {
     let Shipment { day, leg, chargeable } = s;
     let lane = leg.lane();
     let service = fees.lanes.get(lane);
-    let Route { distance, vehicle, extra_days } = route(routing, &leg, service.vehicle).map_err(NotPriced::Rejected)?;
-    let price = cost(fees, fuel, service, vehicle, chargeable).map_err(NotPriced::MoneyOverflow)?;
+    let Routed { distance, vehicle, extra_days } =
+        route(routing, &leg, service.vehicle).map_err(NotPriced::Rejected)?;
+    let base = base_fee(service, &fees.blocks, &chargeable)?; // step 2
+    let surcharge = surcharge(base, fuel.of(vehicle), fees.surcharge_from.of(vehicle), &fees.surcharge)?; // step 3
+    let price = Price::new(base, surcharge)?; // step 4
     Ok(Priced {
         lane,
         distance,
@@ -359,25 +377,10 @@ pub fn price(fees: &Fees, fuel: FuelBoard, routing: Routing, s: Shipment) -> Res
     })
 }
 
-/// Base fee, then surcharge on it (spec 2.2 steps 3 and 4).
-fn cost(
-    fees: &Fees,
-    board: FuelBoard,
-    service: &Service,
-    vehicle: Vehicle,
-    g: ChargeableGrams,
-) -> Result<Price, MoneyOverflowError> {
-    let base = base_fee(service, &fees.blocks, g)?;
-    let rule = fees.fuel.get(vehicle);
-    let surcharge = surcharge(base, board.price(rule.fuel), rule, &fees.surcharge)?;
-    Price::new(base, surcharge)
-}
-
 #[cfg(test)]
 mod tests {
 
     use super::*;
-    use crate::rules::Fuel;
 
     fn n(x: u64) -> NonZeroU64 {
         NonZeroU64::new(x).unwrap()
@@ -409,7 +412,7 @@ mod tests {
     fn base_fee_counts_started_blocks() {
         let blocks = Blocks::new(Grams(1000), n(500));
         let f = rate(30_000, 5_000);
-        let fee = |f: &Service, g| base_fee(f, &blocks, ChargeableGrams(n(g)));
+        let fee = |f: &Service, g| base_fee(f, &blocks, &ChargeableGrams(n(g)));
         assert_eq!(fee(&f, 800), Ok(Dong(30_000)));
         assert_eq!(fee(&f, 1000), Ok(Dong(30_000)));
         assert_eq!(fee(&f, 1001), Ok(Dong(35_000)));
@@ -420,27 +423,30 @@ mod tests {
 
     #[test]
     fn surcharge_counts_full_steps_rounds_down_and_caps() {
-        let diesel = FuelRule { fuel: Fuel::Diesel, reference: Dong(18_000) };
-        let s = SurchargeRule { per_step: 3, cap: 15 };
-        assert_eq!(surcharge(Dong(35_000), Dong(19_707), &diesel, &s), Ok(Dong(1_050))); // order-0001
-        assert_eq!(surcharge(Dong(35_000), Dong(17_000), &diesel, &s), Ok(Dong(0))); // below the reference
-        assert_eq!(surcharge(Dong(35_000), Dong(18_999), &diesel, &s), Ok(Dong(0))); // no full step
-        assert_eq!(surcharge(Dong(35_000), Dong(99_000), &diesel, &s), Ok(Dong(5_250))); // capped at 15%
-        assert_eq!(surcharge(Dong(33_333), Dong(19_000), &diesel, &s), Ok(Dong(999))); // 999.99 rounds down
-        assert_eq!(surcharge(Dong(u64::MAX), Dong(99_000), &diesel, &s), Ok(Dong(u64::MAX / 100 * 15 + 15 * 15 / 100))); // exact at the top
-        let doubling = SurchargeRule { per_step: 100, cap: 200 };
-        assert_eq!(surcharge(Dong(u64::MAX), Dong(99_000), &diesel, &doubling), Err(MoneyOverflowError));
+        let diesel = Dong(18_000); // the truck's surcharge starts above it
+        let s = SurchargeRate { per_step: 3, cap: 15 };
+        assert_eq!(surcharge(Dong(35_000), Dong(19_707), diesel, &s), Ok(Dong(1_050))); // order-0001
+        assert_eq!(surcharge(Dong(35_000), Dong(17_000), diesel, &s), Ok(Dong(0))); // below the reference
+        assert_eq!(surcharge(Dong(35_000), Dong(18_999), diesel, &s), Ok(Dong(0))); // no full step
+        assert_eq!(surcharge(Dong(35_000), Dong(99_000), diesel, &s), Ok(Dong(5_250))); // capped at 15%
+        assert_eq!(surcharge(Dong(33_333), Dong(19_000), diesel, &s), Ok(Dong(999))); // 999.99 rounds down
+        assert_eq!(surcharge(Dong(u64::MAX), Dong(99_000), diesel, &s), Ok(Dong(u64::MAX / 100 * 15 + 15 * 15 / 100))); // exact at the top
+        let doubling = SurchargeRate { per_step: 100, cap: 200 };
+        assert_eq!(surcharge(Dong(u64::MAX), Dong(99_000), diesel, &doubling), Err(MoneyOverflowError));
     }
 
     #[test]
     fn a_weight_and_all_three_dimensions_or_none() {
         let p = |x| Field::Positive(n(x));
-        assert!(matches!(Parcel::new(p(1), [Field::Absent; 3]), Ok(Parcel::WeightOnly(_))));
+        assert!(matches!(Parcel::new(p(1), [Field::Absent, Field::Absent, Field::Absent]), Ok(Parcel::WeightOnly(_))));
         assert!(matches!(Parcel::new(p(1), [p(1), p(2), p(3)]), Ok(Parcel::Measured { .. })));
         assert_eq!(Parcel::new(p(1), [p(1), Field::Absent, Field::Absent]).err(), Some(Rejection::BadDimensions));
         assert_eq!(Parcel::new(p(1), [p(1), p(2), Field::Invalid]).err(), Some(Rejection::BadDimensions));
         assert_eq!(Parcel::new(Field::Invalid, [p(1), Field::Absent, Field::Absent]).err(), Some(Rejection::BadWeight)); // the weight first
-        assert_eq!(Parcel::new(Field::Absent, [Field::Absent; 3]).err(), Some(Rejection::BadWeight));
+        assert_eq!(
+            Parcel::new(Field::Absent, [Field::Absent, Field::Absent, Field::Absent]).err(),
+            Some(Rejection::BadWeight)
+        );
     }
 
     #[test]

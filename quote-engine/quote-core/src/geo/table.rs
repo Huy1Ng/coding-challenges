@@ -17,7 +17,7 @@ pub(super) trait Id: Copy {
 
 /// What a builder does with a key it already holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum OnTwice {
+pub(super) enum OnDuplicate {
     /// A second row of the key is an error: provinces.json names each province once.
     Refuse,
     /// The first row stands, and the second gets its id: the spec's mapping is a function, the first row for a key wins (several old wards become one new ward).
@@ -27,29 +27,29 @@ pub(super) enum OnTwice {
 /// Why a builder took no row. The load stops; the table's name says where.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Refused {
-    Twice(&'static str),
+    DuplicatedRow(&'static str),
     TooMany(&'static str),
 }
 
 /// Takes rows, each under a key, and nothing else. Becomes a `Table` by `finish`.
 pub(super) struct TableBuilder<K, I, T> {
     name: &'static str,
-    on_twice: OnTwice,
+    on_duplicate: OnDuplicate,
     index: HashMap<K, I>,
     rows: Vec<T>,
 }
 
 impl<K: Hash + Eq, I: Id, T> TableBuilder<K, I, T> {
-    pub(super) fn new(name: &'static str, on_twice: OnTwice) -> Self {
-        TableBuilder { name, on_twice, index: HashMap::new(), rows: Vec::new() }
+    pub(super) fn new(name: &'static str, on_duplicate: OnDuplicate) -> Self {
+        TableBuilder { name, on_duplicate, index: HashMap::new(), rows: Vec::new() }
     }
 
     /// Adds the row `row` makes from its new id, under `key`: the only way to mint an id. Returns the id now holding `key`, which under `KeepFirst` may be an earlier row's.
     pub(super) fn insert(&mut self, key: K, row: impl FnOnce(I) -> T) -> Result<I, Refused> {
         if let Some(&id) = self.index.get(&key) {
-            return match self.on_twice {
-                OnTwice::Refuse => Err(Refused::Twice(self.name)),
-                OnTwice::KeepFirst => Ok(id),
+            return match self.on_duplicate {
+                OnDuplicate::Refuse => Err(Refused::DuplicatedRow(self.name)),
+                OnDuplicate::KeepFirst => Ok(id),
             };
         }
         let id = I::new(self.rows.len()).map_err(|_| Refused::TooMany(self.name))?;

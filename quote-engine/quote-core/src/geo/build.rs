@@ -7,7 +7,7 @@ use std::fmt;
 
 use quote_utils::name::NormalizedName;
 
-use super::table::{Id, OnTwice, Refused, TableBuilder};
+use super::table::{Id, OnDuplicate, Refused, TableBuilder};
 use super::{Depot, Depots, Geo, Named, Province, Provinces, Region, Regions, Roads, Ward, Wards};
 use crate::Km;
 
@@ -18,7 +18,7 @@ pub struct ProvinceRow<'a> {
     pub region: &'a str,
 }
 
-/// A row of mapping.csv, as the file spells it. Its date is the loader's: it becomes `Schedule<Addressing>`.
+/// A row of mapping.csv, as the file spells it. Its date is the loader's: it becomes `AddressingSchedule`.
 #[derive(Clone, Copy, Debug)]
 pub struct MappingRow<'a> {
     pub old_province: &'a str,
@@ -37,12 +37,12 @@ pub struct Road<'a> {
 }
 
 /// Why `Geo::build` made no `Geo`: data it cannot build a map from. The load stops.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub enum GeoError {
     /// Two rows of provinces.json have one name.
-    ProvinceTwice(String),
+    DuplicatedProvince(String),
     /// Two rows of a table that takes each key once share one.
-    KeyTwice(&'static str),
+    DuplicatedKey(&'static str),
     /// More rows than an id can number.
     TooMany(&'static str),
     /// A row of mapping.csv names no province.
@@ -56,8 +56,8 @@ pub enum GeoError {
 impl fmt::Display for GeoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            GeoError::ProvinceTwice(name) => write!(f, "provinces.json: {name} twice"),
-            GeoError::KeyTwice(table) => write!(f, "two rows of {table} share a key"),
+            GeoError::DuplicatedProvince(name) => write!(f, "provinces.json: {name} twice"),
+            GeoError::DuplicatedKey(table) => write!(f, "two rows of {table} share a key"),
             GeoError::TooMany(what) => write!(f, "more {what} than an id can number"),
             GeoError::UnknownMappingProvince(name) => write!(f, "mapping.csv: unknown province {name}"),
             GeoError::UnknownRoadDepot(name) => write!(f, "roads.json: unknown province {name}"),
@@ -71,7 +71,7 @@ impl std::error::Error for GeoError {}
 impl From<Refused> for GeoError {
     fn from(refused: Refused) -> GeoError {
         match refused {
-            Refused::Twice(table) => GeoError::KeyTwice(table),
+            Refused::DuplicatedRow(table) => GeoError::DuplicatedKey(table),
             Refused::TooMany(table) => GeoError::TooMany(table),
         }
     }
@@ -92,8 +92,8 @@ impl Geo {
     */
     pub fn build(rows: &[ProvinceRow<'_>], mapping: &[MappingRow<'_>], roads: &[Road<'_>]) -> Result<Geo, GeoError> {
         // 1. Regions and provinces
-        let mut regions = TableBuilder::new("regions", OnTwice::KeepFirst);
-        let mut provinces = TableBuilder::new("provinces", OnTwice::Refuse);
+        let mut regions = TableBuilder::new("regions", OnDuplicate::KeepFirst);
+        let mut provinces = TableBuilder::new("provinces", OnDuplicate::Refuse);
         for row in rows {
             let ProvinceRow { name, region } = *row;
             let region = Region {
@@ -101,7 +101,7 @@ impl Geo {
             };
             let named = |id| Named { value: Province { id, region }, name: name.to_owned() };
             provinces.insert(NormalizedName::from(name), named).map_err(|refused| match refused {
-                Refused::Twice(_) => GeoError::ProvinceTwice(name.to_owned()),
+                Refused::DuplicatedRow(_) => GeoError::DuplicatedProvince(name.to_owned()),
                 Refused::TooMany(table) => GeoError::TooMany(table),
             })?;
         }
@@ -130,7 +130,7 @@ impl Geo {
         let depots = Depots { rows: rows.collect() };
 
         // 4. The mapping's wards
-        let mut wards = TableBuilder::new("wards", OnTwice::KeepFirst);
+        let mut wards = TableBuilder::new("wards", OnDuplicate::KeepFirst);
         let mut conversions = HashMap::new();
         for row in mapping {
             let (old, new) = ends(row)?;
@@ -260,6 +260,6 @@ pub(crate) mod tests {
     #[test]
     fn a_province_name_twice_stops_the_load() {
         let twice = rows(&["Hà Nội", "TP. HÀ NỘI"], "Bắc"); // one name, once normalised
-        assert_eq!(Geo::build(&twice, &[], &[]).err(), Some(GeoError::ProvinceTwice("TP. HÀ NỘI".to_owned())));
+        assert_eq!(Geo::build(&twice, &[], &[]).err(), Some(GeoError::DuplicatedProvince("TP. HÀ NỘI".to_owned())));
     }
 }
