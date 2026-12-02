@@ -1,4 +1,4 @@
-//! Substrate, time: dates, spans, and the day the calendar starts for the whole run (`CalendarStartDate`): from it on every schedule has a value, so a day an order may use is an `OrderDate`, which only `CalendarStartDate::admit` makes. The pickup and promised dates are `booking`'s. No text: the wire format lives in `quote_service::edge::text`.
+//! Substrate, time: dates, spans, and the day the calendar starts for the whole run (`CalendarStartDate`): from it on every schedule has a value, so a day an order may use is an `OrderDate`, which only `CalendarStartDate::admit` makes. The pickup and promised dates are `dispatch`'s. No text: the wire format lives in `quote_service::edge::text`.
 
 use std::fmt;
 

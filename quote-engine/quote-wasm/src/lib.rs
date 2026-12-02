@@ -1,6 +1,6 @@
 /*! The engine in the browser: `QuoteEngine` takes one order line and returns one output line, as the CLI does per line of stdin. The challenge's data folder (`coding-challenge-4/data`) is baked in, and the record of orders is in memory, so a page's engine starts empty and lives as long as the object.
 
-The same `Engine` as the CLI, so the same `HandleError`s, matched another way: the CLI stops at its first error, the page shows it and goes on. A `Refused` line changed nothing (the core books all or nothing); `Inconsistent` needs a failed record, which cannot happen to `MemoryRecord`.
+The same `Engine` as the CLI, so the same `HandleError`s, matched another way: the CLI stops at its first error, the page shows it and goes on. A `Refused` line changed nothing (the core dispatches all or nothing); `Inconsistent` needs a failed record, which cannot happen to `MemoryRecord`.
 */
 #![forbid(unsafe_code)]
 

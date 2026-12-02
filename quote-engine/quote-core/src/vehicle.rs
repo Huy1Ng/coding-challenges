@@ -43,24 +43,24 @@ pub struct FuelSchedule {
 
 /// Two sets of fuel prices take effect on one day: neither may replace the other, so the load stops.
 #[derive(PartialEq, Eq, Debug)]
-pub struct DuplicatedFuelPrices(pub Date);
+pub struct DuplicatedFuelPricesError(pub Date);
 
 impl FuelSchedule {
     /// Each row is a set of prices and the day it takes effect, in any order. `first` is any one of them: a schedule has at least one.
     pub fn collect(
         first: (Date, FuelPrices),
         rest: impl IntoIterator<Item = (Date, FuelPrices)>,
-    ) -> Result<FuelSchedule, DuplicatedFuelPrices> {
+    ) -> Result<FuelSchedule, DuplicatedFuelPricesError> {
         let (mut start, mut first) = first;
         let mut later = BTreeMap::new();
         for (day, prices) in rest {
             let (day, prices) = match day.cmp(&start) {
-                Ordering::Equal => return Err(DuplicatedFuelPrices(day)),
+                Ordering::Equal => return Err(DuplicatedFuelPricesError(day)),
                 Ordering::Less => (mem::replace(&mut start, day), mem::replace(&mut first, prices)), // the earlier one starts; the other is a change
                 Ordering::Greater => (day, prices),
             };
             match later.entry(day) {
-                Entry::Occupied(_) => return Err(DuplicatedFuelPrices(day)),
+                Entry::Occupied(_) => return Err(DuplicatedFuelPricesError(day)),
                 Entry::Vacant(e) => {
                     e.insert(prices);
                 }
@@ -106,10 +106,10 @@ mod tests {
     fn two_prices_on_one_day_are_refused() {
         let day = date!(2025 - 06 - 26);
         let twice = |first, rest: Vec<(Date, FuelPrices)>| FuelSchedule::collect(first, rest).map(|_| ());
-        assert_eq!(twice((day, prices(1)), vec![(day, prices(2))]), Err(DuplicatedFuelPrices(day)));
+        assert_eq!(twice((day, prices(1)), vec![(day, prices(2))]), Err(DuplicatedFuelPricesError(day)));
         assert_eq!(
             twice((date!(2025 - 07 - 03), prices(1)), vec![(day, prices(2)), (day, prices(3))]),
-            Err(DuplicatedFuelPrices(day))
+            Err(DuplicatedFuelPricesError(day))
         );
     }
 }

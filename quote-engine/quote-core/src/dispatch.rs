@@ -1,4 +1,4 @@
-/*! Spec 2.3: the last stage, `Priced → Booking`: the order's hub checks TOO_HEAVY and finds the first day the parcel fits (`hub`), the promise is added, and only then is the room taken.
+/*! Spec 2.3, dispatch: the last stage, `Priced → Quote`: the order's hub checks TOO_HEAVY and finds the first day the parcel fits (`hub`), the promise is added, and only then is the room taken.
 
 The hubs are the one piece of state a run changes. The core keeps none of its own: the caller owns the `Hubs` and lends them, `&mut`, to this one stage, so the signature says which step changes state and every other stage is plainly pure.
 */
@@ -8,50 +8,50 @@ use time::Date;
 use super::Days;
 use super::calendar::OutOfCalendarError;
 use super::geo::AddressingSchedule;
-use super::hub::{CapacitySchedule, Hubs, NoHub};
+use super::hub::{CapacitySchedule, Hubs, UnlistedHubError};
 use super::leg::Lane;
 use super::pricing::{ChargeableGrams, Distance, Price, Priced};
 
-/// Why `book` made no `Booking`: TOO_HEAVY (an output line), or the run stops: a hub with no room listed in capacity.json, or a pickup or promised day past the calendar.
+/// Why `dispatch` made no `Quote`: TOO_HEAVY (an output line), or the run stops: a hub with no room listed in capacity.json, or a pickup or promised day past the calendar.
 #[derive(PartialEq, Eq, Debug)]
-pub enum NotBooked {
+pub enum DispatchError {
     TooHeavy,
-    NoHub(NoHub),
+    UnlistedHub(UnlistedHubError),
     OutOfCalendar(OutOfCalendarError),
 }
 
-impl From<NoHub> for NotBooked {
-    fn from(e: NoHub) -> Self {
-        NotBooked::NoHub(e)
+impl From<UnlistedHubError> for DispatchError {
+    fn from(e: UnlistedHubError) -> Self {
+        DispatchError::UnlistedHub(e)
     }
 }
 
-impl From<OutOfCalendarError> for NotBooked {
+impl From<OutOfCalendarError> for DispatchError {
     fn from(e: OutOfCalendarError) -> Self {
-        NotBooked::OutOfCalendar(e)
+        DispatchError::OutOfCalendar(e)
     }
 }
 
-/** Stage `Priced → Booking`: finds room in the order's hub, in arrival order (`hub::Hubs::find`, which rejects TOO_HEAVY first; `capacity` gives the rooms and `addressing` the hub of each day), adds the promise (the pickup plus transit, plus any extra days for distance), then takes the room.
+/** Stage `Priced → Quote`: finds room in the order's hub, in arrival order (`hub::Hubs::find`, which rejects TOO_HEAVY first; `capacity` gives the rooms and `addressing` the hub of each day), adds the promise (the pickup plus transit, plus any extra days for distance), then takes the room.
 
-All or nothing: every way it fails comes before the take, so a `NotBooked` leaves the hubs as they were. `OutOfCalendarError` is a machine error, not a rejection: the pickup or promised day lies past year 9999.
+All or nothing: every way it fails comes before the take, so a `DispatchError` leaves the hubs as they were. `OutOfCalendarError` is a machine error, not a rejection: the pickup or promised day lies past year 9999.
 */
-pub fn book(
+pub fn dispatch(
     hubs: &mut Hubs,
     capacity: &CapacitySchedule,
     addressing: &AddressingSchedule,
     priced: Priced,
-) -> Result<Booking, NotBooked> {
+) -> Result<Quote, DispatchError> {
     let Priced { lane, distance, vehicle, origin, day, chargeable, price, transit, extra_days } = priced;
     let slot = hubs.find(capacity, addressing, vehicle, origin, &chargeable, day)?; // takes nothing
     let promised = slot.pickup().promise(transit, extra_days)?; // a failure drops the slot: still nothing taken
     let pickup = slot.take();
-    Ok(Booking { lane, chargeable, price, distance, pickup, promised })
+    Ok(Quote { lane, chargeable, price, distance, pickup, promised })
 }
 
-/// A quote with its days: what the spec calls a quote (`"status": "quoted"`). Plain data to read: only `book` makes one, since only the core makes its two dates.
+/// The spec's quote: the price and its days, printed as `"status": "quoted"`. Plain data to read: only `dispatch` makes one, since only the core makes its two dates.
 #[derive(Debug)]
-pub struct Booking {
+pub struct Quote {
     pub lane: Lane,
     pub chargeable: ChargeableGrams,
     pub price: Price,

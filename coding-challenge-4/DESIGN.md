@@ -477,7 +477,7 @@ Derived values are methods, so they cannot disagree with their parts: `Price::ne
 
 `Booking` has public fields on purpose. A hand-built `Booking` takes no capacity, so it cannot corrupt what is used; the guarantees sit on the inputs to booking (`Fitted`, `TakeCapacity`). `#[non_exhaustive]` was rejected: it says "more fields may come", not "only `book` makes this", and it does nothing inside the crate.
 
-**Naming against the spec.** The spec's "quote" is the final answer with its dates: our `Booking`. Our `Fitted` is the step before it: priced, and known to fit its room. No core type is called `Quote`, so the spec's word means one thing. The spec's word lives only at the wire: `output.rs` prints `Ok(Booking)` as `"status": "quoted"`, and the store's `result` column holds the printed line, quoted or rejected.
+**Naming against the spec [decided 2026-12-02].** The spec's verbs name the stages, as module and function: `pricing::check` (input checks, 2.2 step 5, NO_PRICE_BOARD first), `pricing::price`, `dispatch::dispatch` (2.3), and `quote` for the whole flow (1.2: order → pricing → dispatch → quote). Each stage's output gets its own noun: `Order → Checked → Priced → Quote`, and its error is named after the verb: `CheckError`, `PriceError`, `DispatchError`, `QuoteError`. The core's `Quote` is the spec's quote, printed as `"status": "quoted"`. An earlier cut called it `Booking` so that no core type shared the spec's word; that made every reader translate, so it was dropped.
 
 The service chains the edge and the core:
 

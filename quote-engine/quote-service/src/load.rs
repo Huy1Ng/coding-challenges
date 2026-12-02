@@ -17,9 +17,9 @@ use quote_core::calendar::CalendarStartDate;
 use quote_core::fees::{Blocks, Fees, Lanes, Service, SurchargeRate};
 use quote_core::geo::build::{MappingRow, ProvinceRow, Road};
 use quote_core::geo::{AddressingSchedule, Geo, Province, Region};
-use quote_core::hub::{Capacity, CapacitySchedule, DuplicatedCapacity};
+use quote_core::hub::{Capacity, CapacitySchedule, DuplicatedCapacityError};
 use quote_core::routing::{ByRoad, RoutingSchedule};
-use quote_core::vehicle::{DuplicatedFuelPrices, FuelPrices, FuelSchedule};
+use quote_core::vehicle::{DuplicatedFuelPricesError, FuelPrices, FuelSchedule};
 use quote_core::{Days, Dong, Grams, Km, Vehicle};
 use quote_utils::name::NormalizedName;
 use time::Date;
@@ -207,7 +207,7 @@ fn fuel_boards(files: Vec<FuelBoardFile>) -> Result<FuelSchedule> {
         bail!("fuel-prices.json: no boards");
     };
     FuelSchedule::collect(first, rows).map_err(|e| {
-        let DuplicatedFuelPrices(day) = e;
+        let DuplicatedFuelPricesError(day) = e;
         anyhow!("fuel-prices.json: two boards on {}", Ymd(day))
     })
 }
@@ -243,7 +243,7 @@ fn capacity(
         bail!("capacity.json: no boards");
     };
     CapacitySchedule::collect(first, rows).map_err(|e| {
-        let DuplicatedCapacity(day) = e;
+        let DuplicatedCapacityError(day) = e;
         anyhow!("capacity.json: two boards on {}", Ymd(day))
     })
 }

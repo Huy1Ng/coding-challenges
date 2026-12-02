@@ -26,9 +26,9 @@ pub(super) enum OnDuplicate {
 
 /// Why a builder took no row. The load stops; the table's name says where.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Refused {
+pub(super) enum InsertError {
     DuplicatedRow(&'static str),
-    TooMany(&'static str),
+    TooManyRows(&'static str),
 }
 
 /// Takes rows, each under a key, and nothing else. Becomes a `Table` by `finish`.
@@ -45,14 +45,14 @@ impl<K: Hash + Eq, I: Id, T> TableBuilder<K, I, T> {
     }
 
     /// Adds the row `row` makes from its new id, under `key`: the only way to mint an id. Returns the id now holding `key`, which under `KeepFirst` may be an earlier row's.
-    pub(super) fn insert(&mut self, key: K, row: impl FnOnce(I) -> T) -> Result<I, Refused> {
+    pub(super) fn insert(&mut self, key: K, row: impl FnOnce(I) -> T) -> Result<I, InsertError> {
         if let Some(&id) = self.index.get(&key) {
             return match self.on_duplicate {
-                OnDuplicate::Refuse => Err(Refused::DuplicatedRow(self.name)),
+                OnDuplicate::Refuse => Err(InsertError::DuplicatedRow(self.name)),
                 OnDuplicate::KeepFirst => Ok(id),
             };
         }
-        let id = I::new(self.rows.len()).map_err(|_| Refused::TooMany(self.name))?;
+        let id = I::new(self.rows.len()).map_err(|_| InsertError::TooManyRows(self.name))?;
         self.rows.push(row(id));
         self.index.insert(key, id);
         Ok(id)

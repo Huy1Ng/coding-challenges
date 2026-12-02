@@ -1,6 +1,6 @@
 /*! Substrate, space: the provinces, regions, depots and wards of the data, their names, and the roads between the depots. All fixed at load, with no dates: the merger's date is `AddressingSchedule`'s, and `Geo` answers for both sides of it.
 
-One list of names, provinces.json, gives both the provinces and the depots: each row is a province, and the depot named after it. Before the merger every depot is its own province (63); from it on, it sits in the province mapping.csv moves it to (34, among the same names). Every depot so sits in two provinces, `legacy` and `current` (spec 2.4). Code that knows which applies reads that one. The order date picks the checks and the lane (`Shipment::new`, `Leg::legacy` or `Leg::current`), the pickup day the hub (`hub`). So an order dated before the merger that slips past it is priced by its legacy places and picked up by its current ones (spec 2.4 rule 6).
+One list of names, provinces.json, gives both the provinces and the depots: each row is a province, and the depot named after it. Before the merger every depot is its own province (63); from it on, it sits in the province mapping.csv moves it to (34, among the same names). Every depot so sits in two provinces, `legacy` and `current` (spec 2.4). Code that knows which applies reads that one. The order date picks the checks and the lane (`pricing::check`, `Leg::legacy` or `Leg::current`), the pickup day the hub (`hub`). So an order dated before the merger that slips past it is priced by its legacy places and picked up by its current ones (spec 2.4 rule 6).
 
 The values (`Province`, `Region`, `Ward`, `Depot`) are small and `Copy`, and carry their identity: a private id that only `Geo` reads, to index its tables. Callers never hold a raw id: each part of `Geo` answers either by name (`query`: the lookups that can miss, and those misses are the input's: UNKNOWN_PROVINCE, UNKNOWN_WARD, UNKNOWN_NEW_ADDRESS) or by a value it gave out (cannot miss). Ids are minted only by `Geo::build` (`geo::build`), each with its row.
 
@@ -59,7 +59,7 @@ pub struct Depot {
     pub current: Province,
 }
 
-/// A side of the merger (spec 2.4): which of a depot's two provinces applies on a day. `AddressingSchedule` gives it by day: the order day picks the checks (`Shipment::new`), each pickup day the hub (`hub`).
+/// A side of the merger (spec 2.4): which of a depot's two provinces applies on a day. `AddressingSchedule` gives it by day: the order day picks the checks (`pricing::check`), each pickup day the hub (`hub`).
 #[derive(PartialEq, Eq, Debug)]
 pub enum Addressing {
     Legacy,
@@ -143,7 +143,7 @@ impl Id for WardId {
 
 // ---- Addresses: names as the input gives them, normalised by the edge (spec 2.2); looked up here, each when its check needs it
 
-/// One end of a request: its province and the rest of its names in their format, normalised and owned. Plain data: nothing is looked up yet.
+/// One end of an order: its province and the rest of its names in their format, normalised and owned. Plain data: nothing is looked up yet.
 #[derive(Debug)]
 pub struct Address {
     pub province: NormalizedName,
@@ -162,19 +162,19 @@ pub enum Format {
 
 /// provinces.json has no province of the name. UNKNOWN_PROVINCE on every date, the first check after the fuel board.
 #[derive(PartialEq, Eq, Debug)]
-pub struct UnknownProvince;
+pub struct UnknownProvinceError;
 
 /// The mapping converts no old ward of the depot's district and ward. UNKNOWN_WARD from the merger on; before it, wards are not read.
 #[derive(PartialEq, Eq, Debug)]
-pub struct UnknownWard;
+pub struct UnknownWardError;
 
 /// The province has no new ward of the name. UNKNOWN_NEW_ADDRESS from the merger on; before it, the missing district rejects it first.
 #[derive(PartialEq, Eq, Debug)]
-pub struct UnknownNewAddress;
+pub struct UnknownNewAddressError;
 
 /// No region of the name: only the loader asks, for capacity.json's truck keys.
 #[derive(PartialEq, Eq, Debug)]
-pub struct UnknownRegion;
+pub struct UnknownRegionError;
 
 // ---- The map: one part per kind of thing
 
@@ -203,8 +203,8 @@ pub struct Provinces {
 
 impl Provinces {
     /// UNKNOWN_PROVINCE when provinces.json has no province of the name.
-    pub fn query(&self, name: &NormalizedName) -> Result<Province, UnknownProvince> {
-        self.table.get(name).map(|row| row.value).ok_or(UnknownProvince)
+    pub fn query(&self, name: &NormalizedName) -> Result<Province, UnknownProvinceError> {
+        self.table.get(name).map(|row| row.value).ok_or(UnknownProvinceError)
     }
 
     /// As provinces.json spells it. A depot's own name is its legacy province's.
@@ -219,8 +219,8 @@ pub struct Regions {
 }
 
 impl Regions {
-    pub fn query(&self, name: &str) -> Result<Region, UnknownRegion> {
-        self.table.get(name).map(|row| row.value).ok_or(UnknownRegion)
+    pub fn query(&self, name: &str) -> Result<Region, UnknownRegionError> {
+        self.table.get(name).map(|row| row.value).ok_or(UnknownRegionError)
     }
 
     /// As regions.json spells it.
@@ -253,9 +253,13 @@ pub struct Wards {
 
 impl Wards {
     /// A new-format end's new ward, and the depot its old wards came from: the end's depot (spec 2.5 rule 1). UNKNOWN_NEW_ADDRESS when the province has no such ward, or the end has no ward. Takes the name: it becomes the key.
-    pub fn query(&self, province: Province, ward: Option<NormalizedName>) -> Result<(Depot, Ward), UnknownNewAddress> {
-        let Some(ward) = ward else { return Err(UnknownNewAddress) };
-        let &(found, depot) = self.table.get(&(province, ward)).ok_or(UnknownNewAddress)?;
+    pub fn query(
+        &self,
+        province: Province,
+        ward: Option<NormalizedName>,
+    ) -> Result<(Depot, Ward), UnknownNewAddressError> {
+        let Some(ward) = ward else { return Err(UnknownNewAddressError) };
+        let &(found, depot) = self.table.get(&(province, ward)).ok_or(UnknownNewAddressError)?;
         Ok((depot, found))
     }
 
@@ -265,9 +269,9 @@ impl Wards {
         depot: Depot,
         district: NormalizedName,
         ward: Option<NormalizedName>,
-    ) -> Result<Ward, UnknownWard> {
-        let Some(ward) = ward else { return Err(UnknownWard) };
-        self.conversions.get(&(depot, district, ward)).copied().ok_or(UnknownWard)
+    ) -> Result<Ward, UnknownWardError> {
+        let Some(ward) = ward else { return Err(UnknownWardError) };
+        self.conversions.get(&(depot, district, ward)).copied().ok_or(UnknownWardError)
     }
 }
 
@@ -286,7 +290,7 @@ impl Roads {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use table::{OnDuplicate, Refused, TableBuilder};
+    use table::{InsertError, OnDuplicate, TableBuilder};
 
     #[test]
     fn a_table_past_its_id_width_is_an_error() {
@@ -294,6 +298,6 @@ mod tests {
         for i in 0..255 {
             regions.insert(i, |_| ()).unwrap();
         }
-        assert_eq!(regions.insert(255, |_| ()), Err(Refused::TooMany("regions"))); // a `NonZeroU8` numbers 255 regions
+        assert_eq!(regions.insert(255, |_| ()), Err(InsertError::TooManyRows("regions"))); // a `NonZeroU8` numbers 255 regions
     }
 }

@@ -1,4 +1,4 @@
-# The functional core: ids, units and days in, prices and bookings out. No IO, so its only dependencies are pure: `time`, `quote-utils` for the name rule, and `segtree`, the data structure each hub keeps its days in.
+# The functional core: ids, units and days in, quotes out. No IO, so its only dependencies are pure: `time`, `quote-utils` for the name rule, and `segtree`, the data structure each hub keeps its days in.
 [package]
 name = "quote-core"
 version.workspace = true

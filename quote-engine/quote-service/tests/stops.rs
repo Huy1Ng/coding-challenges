@@ -1,4 +1,4 @@
-//! What an error leaves behind. The core books all or nothing, so an error is `Refused`: nothing changed and the engine takes the next line. Only a failed record, after its booking took room, is `Inconsistent`: the engine answers no more lines. Run on `MemoryRecord`, the wasm build's record, and on a record that fails.
+//! What an error leaves behind. The core dispatches all or nothing, so an error is `Refused`: nothing changed and the engine takes the next line. Only a failed record, after its quote took room, is `Inconsistent`: the engine answers no more lines. Run on `MemoryRecord`, the wasm build's record, and on a record that fails.
 #![allow(clippy::unwrap_used)]
 
 use std::path::Path;
@@ -78,4 +78,21 @@ fn a_failed_record_leaves_the_engine_inconsistent() {
     assert!(matches!(&next, HandleError::Inconsistent(_)), "{next}");
     assert_eq!(next.to_string(), "capacity and the record disagree since order order-0001: disk full");
     assert!(engine.finish().is_err());
+}
+
+/// Hà Giang has no motorbike hub in the example capacity.json: the order breaks spec 2.1, so it is refused, and the error spells the hub and the day.
+#[test]
+fn an_order_from_an_unlisted_hub_is_refused_and_named() {
+    let mut engine = engine();
+    let ha_giang = json!({"ward": "Quang Trung", "district": "Hà Giang", "province": "Hà Giang"});
+    let line = json!({
+        "order_id": "unlisted", "created_at": "2025-06-30", "weight_g": 1500, "from": ha_giang, "to": ha_giang
+    })
+    .to_string();
+    let e = send(&mut engine, &line).unwrap_err();
+    assert!(matches!(&e, HandleError::Refused(_)), "{e}");
+    assert_eq!(
+        e.to_string(),
+        "order unlisted: the motorbike hub of Hà Giang has no capacity in capacity.json on 2025-06-30 (spec 2.1: orders only use hubs that are in the file)"
+    );
 }

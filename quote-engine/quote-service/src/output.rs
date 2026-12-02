@@ -6,16 +6,15 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::text::Ymd;
-use quote_core::booking::Booking;
 use quote_core::leg::Lane;
 use quote_core::pricing::Distance;
-use quote_core::{Dong, Grams, InputRejection, Km, Rejection};
+use quote_core::{Dong, Grams, InputRejection, Km, Quote, Rejection};
 
-/// One JSON line, keys in the spec's order, without its newline. A booking is what the spec calls a quote: `Ok` prints `"status": "quoted"`. The last stop for the outcome, so it is consumed.
-pub fn line(id: &str, outcome: Result<Booking, Rejection>, duplicate: bool) -> String {
+/// One JSON line, keys in the spec's order, without its newline: `Ok` prints `"status": "quoted"`. The last stop for the outcome, so it is consumed.
+pub fn line(id: &str, outcome: Result<Quote, Rejection>, duplicate: bool) -> String {
     let id = Value::String(id.to_owned()); // `Display` prints it as a JSON string, escaped
     match outcome {
-        Ok(Booking { lane, chargeable, price, distance, pickup, promised }) => {
+        Ok(Quote { lane, chargeable, price, distance, pickup, promised }) => {
             let (Dong(base), Dong(surcharge)) = (price.base(), price.surcharge());
             let (Grams(g), Dong(total)) = (chargeable.into(), price.total().into());
             let km = match distance {
@@ -60,7 +59,7 @@ fn lane_name(lane: Lane) -> &'static str {
 /// The spelling of each reason (spec 2.7). Which reason an order gets is the core's.
 fn reason(r: Rejection) -> &'static str {
     match r {
-        Rejection::NoPriceBoard => "NO_PRICE_BOARD",
+        Rejection::Input(InputRejection::NoPriceBoard) => "NO_PRICE_BOARD",
         Rejection::Input(InputRejection::UnknownProvince) => "UNKNOWN_PROVINCE",
         Rejection::Input(InputRejection::MissingDistrict) => "MISSING_DISTRICT",
         Rejection::Input(InputRejection::BadWeight) => "BAD_WEIGHT",

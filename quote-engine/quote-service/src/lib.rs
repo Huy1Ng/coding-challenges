@@ -1,11 +1,11 @@
 /*! Merger Day quote engine: everything around `quote-core`. See DESIGN.md.
 
-- the edge, parsing and normalising only (every lookup and every reason is the core's): `raw`, an input line as serde parses it; `build`, `RawOrder` → `Request`; `output`, the output line and the spelling of what the core names; `text`, dates as the wire spells them.
+- the edge, parsing and normalising only (every lookup and every reason is the core's): `raw`, an input line as serde parses it; `build`, `RawOrder` → `Order`; `output`, the output line and the spelling of what the core names; `text`, dates as the wire spells them.
 - `load`: the shell that reads the data folder once.
 - `record`: where each order's first outcome is kept, the dedupe key: `orders::Orders` (SQLite, behind the default `sqlite` feature) or `record::MemoryRecord` (a map, for wasm).
 - `Engine` (this file): the application layer (spec 2.8, "Running as a Service"), between the edge, the core and the record. It owns the state a run changes, the hubs and the record, and keeps one invariant across them:
 
-Each `order_id` has exactly one outcome, and capacity is taken if and only if that first outcome is a booking. It looks the id up before it evaluates and records after, and lends the hubs to the core only for a new id. The core books all or nothing, so only a failed record can break the invariant (room taken for a booking no record shows): the engine then answers no more lines. `HandleError` says which of the two an error is; the front ends (`quote-cli`, `quote-wasm`) match it and decide.
+Each `order_id` has exactly one outcome, and capacity is taken if and only if that first outcome is a quote. It looks the id up before it evaluates and records after, and lends the hubs to the core only for a new id. The core dispatches all or nothing, so only a failed record can break the invariant (room taken for a quote no record shows): the engine then answers no more lines. `HandleError` says which of the two an error is; the front ends (`quote-cli`, `quote-wasm`) match it and decide.
 */
 #![forbid(unsafe_code)]
 
@@ -26,10 +26,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::load::DataFolder;
 use crate::raw::RawOrder;
 use crate::record::Record;
-use quote_core::booking::Booking;
-use quote_core::hub::Hubs;
-use quote_core::pricing::Request;
-use quote_core::{NotProcessed, Rejection};
+use crate::text::Ymd;
+use quote_core::geo::Geo;
+use quote_core::hub::{Hubs, UnlistedHubError};
+use quote_core::pricing::Order;
+use quote_core::{Quote, QuoteError, Rejection, UnanswerableError};
 
 pub struct Engine<R> {
     data: DataFolder, // read only
@@ -42,7 +43,7 @@ enum Run<R> {
         hubs: Hubs, // what the run has used of capacity
         orders: R,  // the first outcome of each order_id
     },
-    /// The record failed after a booking took room: capacity and the record disagree. The first error, as shown.
+    /// The record failed after a quote took room: capacity and the record disagree. The first error, as shown.
     Inconsistent(String),
 }
 
@@ -51,7 +52,7 @@ enum Run<R> {
 pub enum HandleError {
     /// Nothing changed: the line breaks a promise of spec 2.7 (not JSON, a missing key, a date that is not real, a number past `u64`), the core found it unanswerable (`quote_core::UnanswerableError`), or looking its id up failed. The engine takes the next line as if this one never came.
     Refused(anyhow::Error),
-    /// The record failed after a booking took room: capacity and the record disagree, so the engine answers no more lines; each errs this way.
+    /// The record failed after a quote took room: capacity and the record disagree, so the engine answers no more lines; each errs this way.
     Inconsistent(anyhow::Error),
 }
 
@@ -83,7 +84,7 @@ impl<R: Record> Engine<R> {
 
     /** One input line in, one output line appended to `out`.
 
-    A seen `order_id` replays its first line and is not stored again: the body is not even checked, so a duplicate takes no capacity. A new id runs the checks, books its quote, and is recorded. A bad weight or an unknown ward is a rejected line, not an error.
+    A seen `order_id` replays its first line and is not stored again: the body is not even checked, so a duplicate takes no capacity. A new id runs the checks, dispatches its quote, and is recorded. A bad weight or an unknown ward is a rejected line, not an error.
     */
     pub fn handle(&mut self, line: &str, out: &mut Vec<u8>) -> Result<(), HandleError> {
         let Engine { data, run } = self;
@@ -100,8 +101,8 @@ impl<R: Record> Engine<R> {
             return Ok(());
         }
         let order_id = raw.order_id.clone(); // borrowed from the line: a copy of the pointer
-        let request = build::request(raw).with_context(|| format!("order {order_id}")).map_err(refused)?;
-        let outcome = evaluate(data, hubs, request).with_context(|| format!("order {order_id}")).map_err(refused)?; // took nothing
+        let order = build::order(raw).with_context(|| format!("order {order_id}")).map_err(refused)?;
+        let outcome = evaluate(data, hubs, order).with_context(|| format!("order {order_id}")).map_err(refused)?; // took nothing
         let answer = output::line(&order_id, outcome, false);
         if let Err(e) = orders.record(&order_id, line, &answer) {
             let e = e.context(format!("order {order_id}"));
@@ -122,12 +123,26 @@ impl<R: Record> Engine<R> {
     }
 }
 
-/// The core looks up, checks, prices and books, taking room in `hubs` only for a booking. A rejection is an output line; an unanswerable order (a volume weight past `u64` grams, a day past the calendar, a hub with no capacity in capacity.json, a price past `u64::MAX` dong) is an error. Either way an error took no room.
-fn evaluate(data: &DataFolder, hubs: &mut Hubs, request: Request) -> Result<Result<Booking, Rejection>> {
+/// The core checks, prices and dispatches, taking room in `hubs` only for a quote. A rejection is an output line; an unanswerable order (a volume weight past `u64` grams, a day past the calendar, a hub with no capacity in capacity.json, a price past `u64::MAX` dong) is an error. Either way an error took no room.
+fn evaluate(data: &DataFolder, hubs: &mut Hubs, order: Order) -> Result<Result<Quote, Rejection>> {
     let DataFolder { fees, start, fuel, addressing, routing, capacity, geo } = data;
-    match quote_core::process(fees, start, fuel, addressing, routing, capacity, geo, hubs, request) {
-        Ok(booking) => Ok(Ok(booking)),
-        Err(NotProcessed::Rejected(r)) => Ok(Err(r)), // NO_PRICE_BOARD … TOO_HEAVY
-        Err(NotProcessed::Unanswerable(e)) => Err(e.into()),
+    match quote_core::quote(fees, start, fuel, addressing, routing, capacity, geo, hubs, order) {
+        Ok(quote) => Ok(Ok(quote)),
+        Err(QuoteError::Rejected(r)) => Ok(Err(r)), // NO_PRICE_BOARD … TOO_HEAVY
+        Err(QuoteError::Unanswerable(e)) => Err(unanswerable(e, geo)),
+    }
+}
+
+/// An unanswerable order, shown: the core holds the hub, `geo` spells it.
+fn unanswerable(e: UnanswerableError, geo: &Geo) -> anyhow::Error {
+    match e {
+        UnanswerableError::OutOfCalendar(e) => e.into(),
+        UnanswerableError::WeightOverflow(e) => e.into(),
+        UnanswerableError::MoneyOverflow(e) => e.into(),
+        UnanswerableError::UnlistedHub(UnlistedHubError { hub, day }) => anyhow!(
+            "{} has no capacity in capacity.json on {} (spec 2.1: orders only use hubs that are in the file)",
+            hub.name(geo),
+            Ymd(day)
+        ),
     }
 }

@@ -1,6 +1,6 @@
 /*! Spec 2.2: the input checks, lane, chargeable weight, base fee, surcharge and total, each its own step.
 
-The edge parses a line into a `Request` and judges nothing. `Shipment::new` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the side of the merger from `Addressing`, a name from `Geo`, the parcel from `Parcel::new`. Each name is looked up when its check comes, so a pre-merger order never reads the mapping. Only the first failing check is printed, so the order is part of the answer.
+The edge parses a line into an `Order` and judges nothing. `check` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the order date from `CalendarStartDate`, the side of the merger from `Addressing`, a name from `Geo`, the parcel from `Parcel::new`. Each name is looked up when its check comes, so a pre-merger order never reads the mapping. Only the first failing check is printed, so the order is part of the answer.
 */
 
 use std::fmt;
@@ -10,11 +10,11 @@ use quote_utils::name::NormalizedName;
 
 use time::Date;
 
-use super::calendar::OrderDate;
+use super::calendar::{CalendarStartDate, OrderDate};
 use super::fees::{Blocks, Fees, Service, SurchargeRate};
 use super::geo::{
-    Address, Addressing, AddressingSchedule, Depot, Format, Geo, Province, UnknownNewAddress, UnknownProvince,
-    UnknownWard, Ward,
+    Address, Addressing, AddressingSchedule, Depot, Format, Geo, Province, UnknownNewAddressError,
+    UnknownProvinceError, UnknownWardError, Ward,
 };
 use super::leg::{Lane, Leg};
 use super::routing::{Routing, RoutingSchedule};
@@ -125,60 +125,54 @@ impl Dims {
     }
 }
 
-// ---- Shipments
+// ---- Checking an order
 
-/// One input line, parsed and its names normalised by the edge: its day, and the order. Plain data: nothing trusts the day until `CalendarStartDate::admit` does, and the order until `Shipment::new` accepts it. Split so the day exists once: `process` admits it, and the order goes on without it.
-#[derive(Debug)]
-pub struct Request {
-    pub day: Date,
-    pub order: Order,
-}
-
-/// What an input line asks to send: the two ends and the parcel, with no day.
+/// One input line, parsed and its names normalised by the edge, without its `order_id`. Plain data: nothing trusts it until `check` does.
 #[derive(Debug)]
 pub struct Order {
+    pub created_at: Date,
     pub from: Address,
     pub to: Address,
     pub weight: Field,
     pub dims: [Field; 3], // length, width, height
 }
 
-/// What is sent, when and how far: the order date, the leg and the weight it is charged by. Only `Shipment::new` makes one, so a shipment passed every input check for its date. Not `Clone`: `price` consumes it.
-pub struct Shipment {
+/// An order that passed every input check for its date: the order date, the leg and the weight it is charged by. Only `check` makes one. Not `Clone`: `price` consumes it.
+pub struct Checked {
     day: OrderDate,
     leg: Leg,
     chargeable: ChargeableGrams,
 }
 
-/// Why `Shipment::new` made no shipment: a rejection (an output line; the run goes on) or a volume weight past `u64` grams (the run stops). Match it with no wildcard, so neither is taken for the other.
+/// Why `check` made no `Checked`: a rejection (an output line; the run goes on) or a volume weight past `u64` grams (the run stops). Match it with no wildcard, so neither is taken for the other.
 #[derive(PartialEq, Eq, Debug)]
-pub enum NotShippable {
+pub enum CheckError {
     Rejected(InputRejection),
     WeightOverflow(WeightOverflowError),
 }
 
-impl From<InputRejection> for NotShippable {
-    fn from(r: InputRejection) -> NotShippable {
-        NotShippable::Rejected(r)
+impl From<InputRejection> for CheckError {
+    fn from(r: InputRejection) -> CheckError {
+        CheckError::Rejected(r)
     }
 }
 
-impl From<UnknownWard> for InputRejection {
-    fn from(_unknown: UnknownWard) -> InputRejection {
+impl From<UnknownWardError> for InputRejection {
+    fn from(_unknown: UnknownWardError) -> InputRejection {
         InputRejection::UnknownWard
     }
 }
 
-impl From<UnknownNewAddress> for InputRejection {
-    fn from(_unknown: UnknownNewAddress) -> InputRejection {
+impl From<UnknownNewAddressError> for InputRejection {
+    fn from(_unknown: UnknownNewAddressError) -> InputRejection {
         InputRejection::UnknownNewAddress
     }
 }
 
 /// UNKNOWN_PROVINCE.
-impl From<UnknownProvince> for NotShippable {
-    fn from(_unknown: UnknownProvince) -> NotShippable {
-        NotShippable::Rejected(InputRejection::UnknownProvince)
+impl From<UnknownProvinceError> for CheckError {
+    fn from(_unknown: UnknownProvinceError) -> CheckError {
+        CheckError::Rejected(InputRejection::UnknownProvince)
     }
 }
 
@@ -188,28 +182,30 @@ enum Pending {
     Current,
 }
 
-impl Shipment {
-    /** `day` is the request's day, admitted: on or after the calendar start date (NO_PRICE_BOARD comes before every check here).
+/** Stage `Order → Checked`: the input checks, in spec order (2.2 step 5): NO_PRICE_BOARD; UNKNOWN_PROVINCE; MISSING_DISTRICT (before the merger only); BAD_WEIGHT; BAD_DIMENSIONS; UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS (from the merger on, `from` first). Each check looks at both ends before the next starts.
 
-    In spec order: UNKNOWN_PROVINCE; MISSING_DISTRICT (legacy only); BAD_WEIGHT; BAD_DIMENSIONS; UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS (current only, `from` first). Each check looks at both ends before the next starts. NO_PRICE_BOARD comes before all of them, in `process`, when `CalendarStartDate::admit` refuses the day.
-
-    The side of the merger is the one in force on `day`, read here, so a missing district matters before the merger and an unknown ward from it on.
-    */
-    pub fn new(day: OrderDate, addressing: &AddressingSchedule, geo: &Geo, order: Order) -> Result<Self, NotShippable> {
-        let Order { from, to, weight, dims } = order;
-        let addressing = addressing.on(Date::from(&day));
-        let (from, to) = ((geo.provinces.query(&from.province)?, from), (geo.provinces.query(&to.province)?, to));
-        let pending = match addressing {
-            Addressing::Legacy => Pending::Legacy(Leg::legacy(geo, legacy(geo, &from)?, legacy(geo, &to)?)),
-            Addressing::Current => Pending::Current,
-        };
-        let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(NotShippable::WeightOverflow)?;
-        let leg = match pending {
-            Pending::Legacy(leg) => leg,
-            Pending::Current => Leg::current(geo, current(geo, from)?, current(geo, to)?),
-        };
-        Ok(Shipment { day, leg, chargeable })
-    }
+The order date is admitted first (`CalendarStartDate::admit`), and the side of the merger is the one in force on it, read here, so a missing district matters before the merger and an unknown ward from it on.
+*/
+pub fn check(
+    start: &CalendarStartDate,
+    addressing: &AddressingSchedule,
+    geo: &Geo,
+    order: Order,
+) -> Result<Checked, CheckError> {
+    let Order { created_at, from, to, weight, dims } = order;
+    let day = start.admit(created_at).ok_or(InputRejection::NoPriceBoard)?;
+    let addressing = addressing.on(Date::from(&day));
+    let (from, to) = ((geo.provinces.query(&from.province)?, from), (geo.provinces.query(&to.province)?, to));
+    let pending = match addressing {
+        Addressing::Legacy => Pending::Legacy(Leg::legacy(geo, legacy(geo, &from)?, legacy(geo, &to)?)),
+        Addressing::Current => Pending::Current,
+    };
+    let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(CheckError::WeightOverflow)?;
+    let leg = match pending {
+        Pending::Legacy(leg) => leg,
+        Pending::Current => Leg::current(geo, current(geo, from)?, current(geo, to)?),
+    };
+    Ok(Checked { day, leg, chargeable })
 }
 
 /// Before the merger: the depot and district; the ward is not read. MISSING_DISTRICT for a new-format address, known or not.
@@ -250,11 +246,11 @@ struct Routed {
 }
 
 /// Before the distance rule starts, by lane: the lane's vehicle, no extra days. From then, by road distance between the two depots (NO_ROUTE if none).
-fn route(routing: Routing, leg: &Leg, by_lane: Vehicle) -> Result<Routed, NotPriced> {
+fn route(routing: Routing, leg: &Leg, by_lane: Vehicle) -> Result<Routed, PriceError> {
     match routing {
         Routing::ByLane => Ok(Routed { distance: Distance::ByLane, vehicle: by_lane, extra_days: Days(0) }),
         Routing::ByRoad(by_road) => {
-            let km = leg.km().ok_or(NotPriced::NoRoute)?;
+            let km = leg.km().ok_or(PriceError::NoRoute)?;
             Ok(Routed {
                 distance: Distance::ByRoad(km),
                 vehicle: by_road.vehicle(km),
@@ -339,7 +335,7 @@ impl From<RoundedTotal> for Dong {
     }
 }
 
-/// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `booking::book` consumes it. Not `Clone`: one shipment, one priced, one booking.
+/// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `dispatch::dispatch` consumes it. Not `Clone`: one checked, one priced, one quote.
 #[derive(Debug)]
 pub struct Priced {
     pub(super) lane: Lane,
@@ -355,20 +351,25 @@ pub struct Priced {
 
 /// Why `price` made no `Priced`: NO_ROUTE (an output line), or a price past `u64::MAX` (the run stops).
 #[derive(PartialEq, Eq, Debug)]
-pub enum NotPriced {
+pub enum PriceError {
     NoRoute,
     MoneyOverflow(MoneyOverflowError),
 }
 
-impl From<MoneyOverflowError> for NotPriced {
+impl From<MoneyOverflowError> for PriceError {
     fn from(e: MoneyOverflowError) -> Self {
-        NotPriced::MoneyOverflow(e)
+        PriceError::MoneyOverflow(e)
     }
 }
 
-/// Stage `Shipment → Priced`: spec 2.2 and 2.5, one line per step. Pure. Reads the fuel prices and the routing in force on the shipment's own day. Rejects with NO_ROUTE; a price past `u64::MAX` stops the run.
-pub fn price(fees: &Fees, fuel: &FuelSchedule, routing: &RoutingSchedule, s: Shipment) -> Result<Priced, NotPriced> {
-    let Shipment { day, leg, chargeable } = s;
+/// Stage `Checked → Priced`: spec 2.2 and 2.5, one line per step. Pure. Reads the fuel prices and the routing in force on the order's own day. Rejects with NO_ROUTE; a price past `u64::MAX` stops the run.
+pub fn price(
+    fees: &Fees,
+    fuel: &FuelSchedule,
+    routing: &RoutingSchedule,
+    checked: Checked,
+) -> Result<Priced, PriceError> {
+    let Checked { day, leg, chargeable } = checked;
     let (fuel, routing) = (fuel.on(&day), routing.on(Date::from(&day)));
     let lane = leg.lane();
     let service = fees.lanes.get(lane);

@@ -1,4 +1,4 @@
-//! The input checks, in the spec's order (2.2 step 5, 2.3 step 5): each order below breaks two rules, and only the first is printed. The order lives in one function (`quote_core::pricing::Shipment::new`); these cases pin it, including both addresses before the next check, and `from` before `to`.
+//! The input checks, in the spec's order (2.2 step 5, 2.3 step 5): each order below breaks two rules, and only the first is printed. The order lives in one function (`quote_core::pricing::check`); these cases pin it, including both addresses before the next check, and `from` before `to`.
 
 use std::path::Path;
 
