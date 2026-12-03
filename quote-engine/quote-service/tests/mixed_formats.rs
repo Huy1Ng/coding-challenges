@@ -72,3 +72,9 @@ fn before_the_merger_a_new_format_end_is_missing_its_district() {
         assert_eq!(quote("2025-06-30", f, t)["reason"], "MISSING_DISTRICT");
     }
 }
+
+#[test]
+fn a_blank_district_is_no_district() {
+    let blank = json!({"ward": "Bến Nghé", "district": "  ", "province": "Hồ Chí Minh"});
+    assert_eq!(quote("2025-06-30", &blank, &blank)["reason"], "MISSING_DISTRICT");
+}
