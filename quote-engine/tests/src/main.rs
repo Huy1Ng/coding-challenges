@@ -5,8 +5,6 @@ Each case aims at one cost the design claims is bounded (DESIGN §13). `sale` is
 
 The addresses and the Hà Nội room are those of `coding-challenge-4/load/data`. Run the cases against that folder; another data folder needs its own addresses here.
 */
-#![forbid(unsafe_code)]
-
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 use std::str::FromStr;

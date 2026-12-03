@@ -31,12 +31,12 @@ impl Days {
 
 // ---- The calendar start date
 
-/// The day the calendar starts, for the whole run: the date of the first fuel prices (before it, NO_PRICE_BOARD). Every schedule has a value from it on: capacity's first board is in force from the beginning of time (spec 2.1 promises it is posted by then), and the address scheme and routing have a value on every day. Only `new` makes one.
+/// The day the calendar starts, for the whole run: the date of the first fuel board (before it, NO_PRICE_BOARD). Every schedule has a value from it on: capacity's first board is in force from the beginning of time (spec 2.1 promises it is posted by then), and the address scheme and routing have a value on every day. Only `new` makes one.
 #[derive(Debug)]
 pub struct CalendarStartDate(Date);
 
 impl CalendarStartDate {
-    /// The first fuel prices' date.
+    /// The first fuel board's date.
     pub fn new(fuel: &FuelSchedule) -> CalendarStartDate {
         CalendarStartDate(fuel.start())
     }
@@ -51,7 +51,7 @@ impl CalendarStartDate {
     }
 }
 
-/// The day is before the first fuel prices: NO_PRICE_BOARD.
+/// The day is before the first fuel board: NO_PRICE_BOARD.
 #[derive(PartialEq, Eq, Debug)]
 pub struct NoPriceBoardError;
 

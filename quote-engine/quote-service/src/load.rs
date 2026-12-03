@@ -14,12 +14,13 @@ use serde::de::DeserializeOwned;
 
 use crate::text::{self, Ymd};
 use quote_core::calendar::CalendarStartDate;
+use quote_core::collections::{DuplicatedKeyError, NonEmpty};
 use quote_core::fees::{Blocks, Fees, Lanes, Service, SurchargeRate};
 use quote_core::geo::build::{MappingRow, ProvinceRow, Road};
 use quote_core::geo::{AddressSchemeSchedule, Geo, Province, Region};
-use quote_core::hub::{Capacity, CapacitySchedule, DuplicatedCapacityError};
+use quote_core::hub::{CapacityBoard, CapacitySchedule};
 use quote_core::routing::{ByRoad, RoutingSchedule};
-use quote_core::vehicle::{DuplicatedFuelPricesError, FuelPrices, FuelSchedule};
+use quote_core::vehicle::{FuelBoard, FuelPrices, FuelSchedule};
 use quote_core::{Days, Dong, Grams, Km, Vehicle};
 use quote_utils::name::NormalizedName;
 use time::Date;
@@ -93,7 +94,7 @@ pub fn compile(files: &DataFiles) -> Result<DataFolder> {
     let region = |name: &str| geo.regions.query(name).with_context(|| format!("unknown region {name}"));
     let fees = fees(json(files.fees, "fees.json")?);
     let fuel = fuel_boards(json(files.fuel_prices, "fuel-prices.json")?)?;
-    let capacity = capacity(json(files.capacity, "capacity.json")?, &province, &region)?;
+    let capacity = capacity_boards(json(files.capacity, "capacity.json")?, &province, &region)?;
     let start = CalendarStartDate::new(&fuel);
 
     let schemes = AddressSchemeSchedule::new(merge_date);
@@ -204,49 +205,53 @@ struct FuelBoardFile {
 
 /// The first board's date is the calendar start date: an order before it is NO_PRICE_BOARD. The boards in any order in the file.
 fn fuel_boards(files: Vec<FuelBoardFile>) -> Result<FuelSchedule> {
-    let mut rows =
-        files.into_iter().map(|b| (b.effective_from, FuelPrices { petrol: Dong(b.petrol), diesel: Dong(b.diesel) }));
-    let Some(first) = rows.next() else {
+    let boards = files
+        .into_iter()
+        .map(|b| FuelBoard {
+            effective_from: b.effective_from,
+            prices: FuelPrices { petrol: Dong(b.petrol), diesel: Dong(b.diesel) },
+        })
+        .collect();
+    let Some(boards) = NonEmpty::from_vec(boards) else {
         bail!("fuel-prices.json: no boards");
     };
-    FuelSchedule::collect(first, rows).map_err(|e| {
-        let DuplicatedFuelPricesError(day) = e;
+    FuelSchedule::collect(boards).map_err(|e| {
+        let DuplicatedKeyError(day) = e;
         anyhow!("fuel-prices.json: two boards on {}", Ymd(day))
     })
 }
 
 #[derive(Deserialize)]
-struct CapacityFile {
+struct CapacityBoardFile {
     #[serde(deserialize_with = "text::date")]
     effective_from: Date,
     motorbike_kg_per_day: HashMap<String, u64>,
     truck_kg_per_day: HashMap<String, u64>,
 }
 
-fn capacity(
-    files: Vec<CapacityFile>,
+fn capacity_boards(
+    files: Vec<CapacityBoardFile>,
     province: &impl Fn(&str) -> Result<Province>,
     region: &impl Fn(&str) -> Result<Region>,
 ) -> Result<CapacitySchedule> {
-    let mut rows = Vec::with_capacity(files.len());
+    let mut boards = Vec::with_capacity(files.len());
     for b in files {
         let day = b.effective_from;
-        let mut capacity = Capacity::builder();
+        let mut board = CapacityBoard::builder(day);
         let on = |name: &str| format!("capacity.json: {name} twice on the board of {}", Ymd(day));
         for (name, n) in b.motorbike_kg_per_day {
-            capacity.motorbike(province(&name)?, kg(n)?).map_err(|_| anyhow!(on(&name)))?;
+            board.motorbike(province(&name)?, kg(n)?).map_err(|_| anyhow!(on(&name)))?;
         }
         for (name, n) in b.truck_kg_per_day {
-            capacity.truck(region(&name)?, kg(n)?).map_err(|_| anyhow!(on(&name)))?;
+            board.truck(region(&name)?, kg(n)?).map_err(|_| anyhow!(on(&name)))?;
         }
-        rows.push((day, capacity.finish()));
+        boards.push(board.finish());
     }
-    let mut rows = rows.into_iter();
-    let Some(first) = rows.next() else {
+    let Some(boards) = NonEmpty::from_vec(boards) else {
         bail!("capacity.json: no boards");
     };
-    CapacitySchedule::collect(first, rows).map_err(|e| {
-        let DuplicatedCapacityError(day) = e;
+    CapacitySchedule::collect(boards).map_err(|e| {
+        let DuplicatedKeyError(day) = e;
         anyhow!("capacity.json: two boards on {}", Ymd(day))
     })
 }

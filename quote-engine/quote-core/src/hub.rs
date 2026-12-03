@@ -5,13 +5,13 @@ A hub is looked up by `CapacitySchedule::query`, which says `None` when capacity
 The merger moves depots between hubs: from its date a depot's hub is the one of its current province. The walk for room asks `AddressSchemeSchedule` which of the order's hubs applies, period by period, so an order that slips past the merger takes room in its current hub (spec 2.4 rule 6) with no special case.
 */
 
-use std::collections::{BTreeMap, HashMap, btree_map, hash_map};
+use std::collections::{HashMap, hash_map};
 use std::num::NonZeroU64;
 
-use segtree::MaxTree;
 use time::Date;
 
 use crate::calendar::{OrderDate, OutOfCalendarError};
+use crate::collections::{DuplicatedKeyError, MaxTree, NonEmpty, StepFunction};
 use crate::dispatch::{DispatchError, PickupDate};
 use crate::geo::{AddressSchemeSchedule, Depot, Geo, Province, Region};
 use crate::pricing::ChargeableGrams;
@@ -42,11 +42,12 @@ impl Hub {
     }
 }
 
-// ---- Capacity, as capacity.json has it
+// ---- CapacityBoard, as capacity.json has it
 
-/// The daily capacity of each hub, as one board of capacity.json lists it. `CapacitySchedule::collect` reads every board into each hub's daily capacity by date.
+/// A capacity board (spec 2.1): the daily capacity of each hub it lists, in force from `effective_from` until the next board. `CapacitySchedule::collect` reads every board into each hub's daily capacity by date.
 #[derive(Debug)]
-pub struct Capacity {
+pub struct CapacityBoard {
+    effective_from: Date,
     motorbike: HashMap<Province, Grams>,
     truck: HashMap<Region, Grams>,
 }
@@ -55,14 +56,15 @@ pub struct Capacity {
 #[derive(PartialEq, Eq, Debug)]
 pub struct DuplicatedHubError(pub Hub);
 
-/// Takes one board's capacities, each hub once, and nothing else. Becomes a `Capacity` by `finish`.
-#[derive(Default, Debug)]
-pub struct CapacityBuilder {
+/// Takes one board's capacities, each hub once, and nothing else. Becomes a `CapacityBoard` by `finish`.
+#[derive(Debug)]
+pub struct CapacityBoardBuilder {
+    effective_from: Date,
     motorbike: HashMap<Province, Grams>,
     truck: HashMap<Region, Grams>,
 }
 
-impl CapacityBuilder {
+impl CapacityBoardBuilder {
     /// A province's daily motorbike capacity.
     pub fn motorbike(&mut self, province: Province, capacity: Grams) -> Result<(), DuplicatedHubError> {
         match self.motorbike.entry(province) {
@@ -85,23 +87,20 @@ impl CapacityBuilder {
         }
     }
 
-    pub fn finish(self) -> Capacity {
-        let CapacityBuilder { motorbike, truck } = self;
-        Capacity { motorbike, truck }
+    pub fn finish(self) -> CapacityBoard {
+        let CapacityBoardBuilder { effective_from, motorbike, truck } = self;
+        CapacityBoard { effective_from, motorbike, truck }
     }
 }
 
-impl Capacity {
-    pub fn builder() -> CapacityBuilder {
-        CapacityBuilder::default()
+impl CapacityBoard {
+    /// A board in force from `effective_from`, with no hub yet.
+    pub fn builder(effective_from: Date) -> CapacityBoardBuilder {
+        CapacityBoardBuilder { effective_from, motorbike: HashMap::new(), truck: HashMap::new() }
     }
 }
 
 // ---- CapacitySchedule: each hub's daily capacity by date
-
-/// Two capacities take effect on one day: neither may replace the other, so the load stops.
-#[derive(PartialEq, Eq, Debug)]
-pub struct DuplicatedCapacityError(pub Date);
 
 /// An order's origin has no hub in capacity.json for its vehicle. Not a rejection: the order breaks a promise of spec 2.1 (orders only use hubs that are in the file), so no answer would be right. Holds the hub, not its name: whoever shows it spells it (`Hub::name`).
 #[derive(PartialEq, Eq, Debug)]
@@ -109,54 +108,28 @@ pub struct UnlistedHubError {
     pub hub: Hub,
 }
 
-/// One hub's daily capacity by date: each value from the board that lists it, the first in force from the beginning of time. Spec 2.1: every board lists every hub but the ones the merger retires from its date, and the walk asks a retired hub only for days before the merger, so each value is the board's on every day it is asked.
-#[derive(Debug)]
-pub(crate) struct DailyCapacity {
-    start: Date, // the first board that lists the hub
-    first: Grams,
-    later: BTreeMap<Date, Grams>,
-}
+/** Every hub of capacity.json, each with its daily capacity by date: each value from the board that lists it, the first in force from the beginning of time. Fixed once `collect` builds it.
 
-impl DailyCapacity {
-    /// The capacity in force on `day`: the latest on or before it; before every later one, the first.
-    pub(crate) fn on(&self, day: Date) -> Grams {
-        self.later.range(..=day).next_back().map_or(self.first, |(_, capacity)| *capacity)
-    }
-}
-
-/// Every hub of capacity.json, each with its daily capacity by date. Fixed once `collect` builds it.
+Spec 2.1: every board lists every hub but the ones the merger retires from its date, and the walk asks a retired hub only for days before the merger, so each value is the board's on every day it is asked.
+*/
 #[derive(Debug)]
 pub struct CapacitySchedule {
-    hubs: HashMap<Hub, DailyCapacity>,
+    hubs: HashMap<Hub, StepFunction<Date, Grams>>,
 }
 
 impl CapacitySchedule {
-    /// Each row is a board and the day it takes effect, in any order. `first` is any one of them: a schedule has at least one.
-    pub fn collect(
-        first: (Date, Capacity),
-        rest: impl IntoIterator<Item = (Date, Capacity)>,
-    ) -> Result<CapacitySchedule, DuplicatedCapacityError> {
-        let (day, capacity) = first;
-        let mut boards = BTreeMap::from([(day, capacity)]);
-        for (day, capacity) in rest {
-            match boards.entry(day) {
-                btree_map::Entry::Occupied(_) => return Err(DuplicatedCapacityError(day)),
-                btree_map::Entry::Vacant(e) => {
-                    e.insert(capacity);
-                }
-            }
-        }
-        let mut hubs = HashMap::<Hub, DailyCapacity>::new();
-        for (day, capacity) in boards {
-            let Capacity { motorbike, truck } = capacity;
+    /// The boards in any order; two on one day are refused, since neither may replace the other. They are caught at the first hub both list: spec 2.1 promises each board lists every hub, so two boards on one day share one.
+    pub fn collect(boards: NonEmpty<CapacityBoard>) -> Result<CapacitySchedule, DuplicatedKeyError<Date>> {
+        let NonEmpty { first, rest } = boards;
+        let mut hubs = HashMap::<Hub, StepFunction<Date, Grams>>::new();
+        for board in [first].into_iter().chain(rest) {
+            let CapacityBoard { effective_from: day, motorbike, truck } = board;
             let listed = motorbike.into_iter().map(|(p, g)| (Hub::Motorbike(p), g));
             for (hub, g) in listed.chain(truck.into_iter().map(|(r, g)| (Hub::Truck(r), g))) {
                 match hubs.entry(hub) {
-                    hash_map::Entry::Occupied(mut e) => {
-                        e.get_mut().later.insert(day, g); // boards come in date order: a later day
-                    }
+                    hash_map::Entry::Occupied(mut e) => e.get_mut().insert(day, g)?,
                     hash_map::Entry::Vacant(e) => {
-                        e.insert(DailyCapacity { start: day, first: g, later: BTreeMap::new() });
+                        e.insert(StepFunction::new(day, g));
                     }
                 }
             }
@@ -165,7 +138,7 @@ impl CapacitySchedule {
     }
 
     /// The daily capacity of `hub` by date; `None` when capacity.json does not list it. The caller says what a miss means: `fit` and the walk both stop the order with `UnlistedHubError`.
-    pub(crate) fn query(&self, hub: Hub) -> Option<&DailyCapacity> {
+    pub(crate) fn query(&self, hub: Hub) -> Option<&StepFunction<Date, Grams>> {
         self.hubs.get(&hub)
     }
 }
@@ -228,14 +201,15 @@ impl Used {
     }
 
     /// Makes `day` one of its days: back to it if it is before `first` (doubling the days, so moves back are rare, but never before the hub's first board), and on to it.
-    fn reach(&mut self, capacity: &DailyCapacity, day: Date) -> Result<(), OutOfCalendarError> {
+    fn reach(&mut self, capacity: &StepFunction<Date, Grams>, day: Date) -> Result<(), OutOfCalendarError> {
         if day < self.first {
-            let doubled = (self.first.to_julian_day() - self.left.len() as i32).max(capacity.start.to_julian_day()); // the day itself is kept below
+            let doubled =
+                (self.first.to_julian_day() - self.left.len() as i32).max(capacity.first_key().to_julian_day()); // the day itself is kept below
             let first = Date::from_julian_day(day.to_julian_day().min(doubled)).map_err(|_| OutOfCalendarError)?;
             let mut left = MaxTree::default();
             let mut d = first;
             while d < self.first {
-                let Grams(g) = capacity.on(d);
+                let &Grams(g) = capacity.at(d);
                 left.push(g);
                 d = d.next_day().ok_or(OutOfCalendarError)?;
             }
@@ -248,9 +222,9 @@ impl Used {
     }
 
     /// Adds days at the end, each with its full capacity, until there are `n`.
-    fn fill(&mut self, capacity: &DailyCapacity, n: usize) -> Result<(), OutOfCalendarError> {
+    fn fill(&mut self, capacity: &StepFunction<Date, Grams>, n: usize) -> Result<(), OutOfCalendarError> {
         while self.left.len() < n {
-            let Grams(g) = capacity.on(self.day(self.left.len())?);
+            let &Grams(g) = capacity.at(self.day(self.left.len())?);
             self.left.push(g);
         }
         Ok(())
@@ -259,7 +233,7 @@ impl Used {
     /// The first day from `from` with `g` left, before `end` (`None`: to the end of the calendar): its index and its date; `None` when no such day has it. Takes nothing. Days enter as the search needs them, doubling, never past `end`.
     fn find_before(
         &mut self,
-        capacity: &DailyCapacity,
+        capacity: &StepFunction<Date, Grams>,
         g: NonZeroU64,
         from: Date,
         end: Option<Date>,
@@ -337,8 +311,8 @@ mod tests {
     }
 
     impl World {
-        fn new(first: (Date, Capacity), rest: Vec<(Date, Capacity)>, merge_date: Date) -> World {
-            let capacity = CapacitySchedule::collect(first, rest).unwrap();
+        fn new(boards: NonEmpty<CapacityBoard>, merge_date: Date) -> World {
+            let capacity = CapacitySchedule::collect(boards).unwrap();
             World { capacity, schemes: AddressSchemeSchedule::new(merge_date), hubs: Hubs::default() }
         }
 
@@ -376,23 +350,22 @@ mod tests {
         (geo, depot)
     }
 
-    /// A board with Hà Nội's motorbike capacity (none: not listed) and its region's truck capacity, in grams.
-    fn capacity(province_g: Option<u64>, region_g: u64) -> Capacity {
+    /// A board from `effective_from` with Hà Nội's motorbike capacity (none: not listed) and its region's truck capacity, in grams.
+    fn board(effective_from: Date, province_g: Option<u64>, region_g: u64) -> CapacityBoard {
         let (_, depot) = ha_noi();
-        let mut capacity = Capacity::builder();
+        let mut board = CapacityBoard::builder(effective_from);
         if let Some(g) = province_g {
-            capacity.motorbike(depot.legacy, Grams(g)).unwrap();
+            board.motorbike(depot.legacy, Grams(g)).unwrap();
         }
-        capacity.truck(depot.legacy.region(), Grams(region_g)).unwrap();
-        capacity.finish()
+        board.truck(depot.legacy.region(), Grams(region_g)).unwrap();
+        board.finish()
     }
 
     /// Hà Nội has 60 kg a day, then only 10 kg from 06-28: data that breaks the spec's promise that capacity never gets smaller.
     fn shrinking() -> (World, Depot) {
         let (_, depot) = ha_noi();
         let world = World::new(
-            (JUNE, capacity(Some(60_000), 0)),
-            vec![(date!(2025 - 06 - 28), capacity(Some(10_000), 0))],
+            NonEmpty { first: board(JUNE, Some(60_000), 0), rest: vec![board(date!(2025 - 06 - 28), Some(10_000), 0)] },
             FAR_OFF,
         );
         (world, depot)
@@ -435,7 +408,7 @@ mod tests {
     #[test]
     fn an_order_from_a_hub_not_in_the_file_is_fatal_not_too_heavy() {
         let (_, depot) = ha_noi();
-        let mut world = World::new((JUNE, capacity(None, 500_000)), vec![], FAR_OFF); // only trucks
+        let mut world = World::new(NonEmpty::new(board(JUNE, None, 500_000)), FAR_OFF); // only trucks
         let none = UnlistedHubError { hub: Hub::Motorbike(depot.legacy) };
         let take = world.take(Vehicle::Motorbike, depot, 100_000_000, date!(2025 - 06 - 26));
         assert_eq!(take, Err(Refused::Fit(FitError::UnlistedHub(none))));
@@ -451,31 +424,31 @@ mod tests {
     #[test]
     fn a_sum_past_u64_does_not_fit_even_a_capacity_of_u64_max() {
         let (_, depot) = ha_noi();
-        let mut world = World::new((JUNE, capacity(Some(u64::MAX), 0)), vec![], FAR_OFF);
+        let mut world = World::new(NonEmpty::new(board(JUNE, Some(u64::MAX), 0)), FAR_OFF);
         let day = date!(2025 - 06 - 26);
         let mut pickup = || world.take(Vehicle::Motorbike, depot, u64::MAX - 1, day).unwrap();
         assert_eq!(pickup(), day);
         assert_eq!(pickup(), date!(2025 - 06 - 27)); // saturating would have put both on 06-26
     }
 
-    /// "Hà Nội" and "TP. Hà Nội" in one entry are one province twice: refused, not one quietly replacing the other.
+    /// "Hà Nội" and "TP. Hà Nội" on one board are one province twice: refused, not one quietly replacing the other.
     #[test]
-    fn a_province_twice_in_one_entry_is_refused() {
+    fn a_province_twice_on_one_board_is_refused() {
         let (geo, _) = ha_noi();
         let ha_noi = |spelled| geo.provinces.query(&NormalizedName::from(spelled)).unwrap().legacy;
-        let mut capacity = Capacity::builder();
-        capacity.motorbike(ha_noi("Hà Nội"), Grams(60_000)).unwrap();
-        let twice = capacity.motorbike(ha_noi("TP. Hà Nội"), Grams(40_000));
+        let mut board = CapacityBoard::builder(JUNE);
+        board.motorbike(ha_noi("Hà Nội"), Grams(60_000)).unwrap();
+        let twice = board.motorbike(ha_noi("TP. Hà Nội"), Grams(40_000));
         assert_eq!(twice, Err(DuplicatedHubError(Hub::Motorbike(ha_noi("Hà Nội")))));
     }
 
     #[test]
-    fn two_capacities_on_one_day_are_refused() {
-        let twice = CapacitySchedule::collect(
-            (date!(2025 - 07 - 01), capacity(Some(1), 1)),
-            [(JUNE, capacity(Some(2), 2)), (JUNE, capacity(Some(3), 3))],
-        );
-        assert_eq!(twice.err(), Some(DuplicatedCapacityError(JUNE)));
+    fn two_boards_on_one_day_are_refused() {
+        let twice = CapacitySchedule::collect(NonEmpty {
+            first: board(date!(2025 - 07 - 01), Some(1), 1),
+            rest: vec![board(JUNE, Some(2), 2), board(JUNE, Some(3), 3)],
+        });
+        assert_eq!(twice.err(), Some(DuplicatedKeyError(JUNE)));
     }
 
     // ---- The merger: Bình Dương joins Hồ Chí Minh on 07-01
@@ -497,17 +470,19 @@ mod tests {
         let depot = |name| geo.provinces.query(&NormalizedName::from(name)).unwrap();
         let depots = [depot("Bình Dương"), depot("Hồ Chí Minh")];
         let (bd, hcm) = (depots[0].legacy, depots[1].legacy);
-        let capacity = |hubs: &[(Province, u64)]| {
-            let mut capacity = Capacity::builder();
+        let board = |effective_from, hubs: &[(Province, u64)]| {
+            let mut board = CapacityBoard::builder(effective_from);
             for &(p, g) in hubs {
-                capacity.motorbike(p, Grams(g)).unwrap();
+                board.motorbike(p, Grams(g)).unwrap();
             }
-            capacity.truck(bd.region(), Grams(20_000)).unwrap();
-            capacity.finish()
+            board.truck(bd.region(), Grams(20_000)).unwrap();
+            board.finish()
         };
         let world = World::new(
-            (JUNE, capacity(&[(bd, 10_000), (hcm, 12_000)])),
-            vec![(MERGER, capacity(&[(hcm, 25_000)]))],
+            NonEmpty {
+                first: board(JUNE, &[(bd, 10_000), (hcm, 12_000)]),
+                rest: vec![board(MERGER, &[(hcm, 25_000)])],
+            },
             MERGER,
         );
         (world, depots)
@@ -544,7 +519,7 @@ mod tests {
         let mut day = from;
         loop {
             let hub = Hub::of(vehicle, if day < MERGER { origin.legacy } else { origin.current });
-            let Grams(daily) = capacity.query(hub).unwrap().on(day);
+            let &Grams(daily) = capacity.query(hub).unwrap().at(day);
             let t = taken.entry((hub, day)).or_default();
             if *t + g <= daily {
                 *t += g;

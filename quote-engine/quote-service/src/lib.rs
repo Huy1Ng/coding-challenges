@@ -7,8 +7,6 @@
 
 Each `order_id` has exactly one outcome, and capacity is taken if and only if that first outcome is a quote. It looks the id up before it evaluates and records after, and lends the hubs to the core only for a new id. The core dispatches all or nothing, so only a failed record can break the invariant (room taken for a quote no record shows): the engine then answers no more lines. `HandleError` says which of the two an error is; the front ends (`quote-cli`, `quote-wasm`) match it and decide.
 */
-#![forbid(unsafe_code)]
-
 pub mod build;
 pub mod load;
 #[cfg(feature = "sqlite")]

@@ -2,7 +2,6 @@
 
 Iterative, over one `Vec`: node `i` has children `2i` and `2i + 1`, the leaves sit at `cap..2 * cap`, and each node holds the largest leaf below it. Leaves past `len` hold 0, and the search asks for at least 1, so they never match.
 */
-#![forbid(unsafe_code)]
 
 use std::num::NonZeroU64;
 

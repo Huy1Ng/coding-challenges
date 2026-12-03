@@ -2,8 +2,6 @@
 
 The same `Engine` as the CLI, so the same `HandleError`s, matched another way: the CLI stops at its first error, the page shows it and goes on. A `Refused` line changed nothing (the core dispatches all or nothing); `Inconsistent` needs a failed record, which cannot happen to `MemoryRecord`.
 */
-#![forbid(unsafe_code)]
-
 use anyhow::Result;
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;

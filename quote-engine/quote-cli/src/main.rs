@@ -1,6 +1,4 @@
 //! `run.sh [data-dir] [--db file]`: JSONL orders on stdin, JSONL quotes on stdout. Without `--db` the record of orders is a temp file, deleted at exit.
-#![forbid(unsafe_code)]
-
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;

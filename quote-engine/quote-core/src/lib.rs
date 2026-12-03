@@ -1,12 +1,11 @@
 /*! The functional core: no IO. The data's own tables live here (`geo::Geo`), kept as the files spell them; names are looked up as `NormalizedName`s (spec 2.2, `quote_utils::name`), and every value owns what it holds. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`dispatch(&mut Hubs, ..)`): the caller owns the state and lends it; reaching outside the arguments is not.
 
-The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`vehicle::FuelSchedule`), the address scheme (`geo::AddressSchemeSchedule`), routing (`routing::RoutingSchedule`), and each hub's daily capacity (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). Orders start on a day every schedule covers (`calendar::CalendarStartDate`), so on an order's day none is missing.
+The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Beneath them, the core's own data structures, which know nothing of the spec (`collections`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`vehicle::FuelSchedule`), the address scheme (`geo::AddressSchemeSchedule`), routing (`routing::RoutingSchedule`), and each hub's daily capacity (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). Orders start on a day every schedule covers (`calendar::CalendarStartDate`), so on an order's day none is missing.
 
 Each stage is a verb, and its function is named after it: `pricing::check` (`Order → Checked`), `routing::route` (`Checked → Routed`), `fit::fit` (`Routed → Fitted`), `pricing::price` (`Fitted → Priced`), `dispatch::dispatch` (`Priced → Quote`). A stage fails with an error named after it (`CheckError`, `FitError`, `DispatchError`) or after its one cause (`NoRouteError`, `MoneyOverflowError`). This file is the entry point: it re-exports the stages and chains them in `quote`, so the story reads in one place.
 */
-#![forbid(unsafe_code)]
-
 pub mod calendar;
+pub mod collections;
 pub mod dispatch;
 pub mod fees;
 pub mod fit;
@@ -176,13 +175,14 @@ mod tests {
     use time::macros::date;
 
     use super::*;
+    use collections::NonEmpty;
     use fees::{Blocks, Lanes, Service, SurchargeRate};
     use geo::Address;
     use geo::build::{MappingRow, ProvinceRow};
-    use hub::Capacity;
+    use hub::CapacityBoard;
     use pricing::Field;
     use routing::ByRoad;
-    use vehicle::FuelPrices;
+    use vehicle::{FuelBoard, FuelPrices};
 
     /** The whole flow on order-0001 of the worked examples: 1,500 g from Bình Dương to Hồ Chí Minh on 2025-06-30. A tutorial: it builds every input from public constructors, the way `load` and the edge do.
 
@@ -210,7 +210,8 @@ mod tests {
             geo.provinces.query(&normalized("Hồ Chí Minh")).unwrap().legacy,
         );
         let prices = FuelPrices { petrol: Dong(21_507), diesel: Dong(19_707) };
-        let fuel = FuelSchedule::collect((date!(2025 - 06 - 26), prices), []).unwrap();
+        let fuel =
+            FuelSchedule::collect(NonEmpty::new(FuelBoard { effective_from: date!(2025 - 06 - 26), prices })).unwrap();
         let by_road = ByRoad::new(Km(100), NonZeroU32::new(200).unwrap());
         let routing = RoutingSchedule::new(date!(2025 - 09 - 01), by_road);
         let schemes = AddressSchemeSchedule::new(date!(2025 - 07 - 01));
@@ -231,12 +232,12 @@ mod tests {
             surcharge_from: FuelPrices { petrol: Dong(20_000), diesel: Dong(18_000) },
             surcharge: SurchargeRate { per_step: 3, cap: 15 },
         };
-        let mut board = Capacity::builder();
+        let mut board = CapacityBoard::builder(date!(2025 - 06 - 01)); // in force from before the first fuel board
         board.motorbike(binh_duong, Grams(60_000)).unwrap();
         board.motorbike(ho_chi_minh, Grams(60_000)).unwrap();
         board.truck(binh_duong.region(), Grams(500_000)).unwrap();
-        let capacity = CapacitySchedule::collect((date!(2025 - 06 - 01), board.finish()), []).unwrap(); // one board, in force from before the fuel prices
-        let start = CalendarStartDate::new(&fuel); // 06-26: the first fuel prices
+        let capacity = CapacitySchedule::collect(NonEmpty::new(board.finish())).unwrap();
+        let start = CalendarStartDate::new(&fuel); // 06-26: the first fuel board
         let mut hubs = Hubs::default();
 
         // The order, as the edge builds it from JSON: names normalised, nothing looked up. Before the merger no check reads the wards.

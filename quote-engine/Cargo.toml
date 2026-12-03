@@ -1,8 +1,8 @@
-# A functional core and the service around it. Dependencies: cli → service → core. The core owns the logic and the types of the state a run changes (the hubs); the service owns the state's values and all IO (the data folder, stdin and stdout, the SQLite record of orders). `segtree`, the data structure each hub keeps its days in; `quote-utils`, pure helpers the core and the service use. See DESIGN.md §3. `tests` stands apart: it writes stress inputs for `scripts/test_stress.sh`. `quote-wasm` stands apart too: the engine in the browser, built for wasm32 by its own `build.sh`.
+# A functional core and the service around it. Dependencies: cli → service → core. The core owns the logic and the types of the state a run changes (the hubs); the service owns the state's values and all IO (the data folder, stdin and stdout, the SQLite record of orders). `quote-utils`, pure helpers the core and the service use. See DESIGN.md §3. `tests` stands apart: it writes stress inputs for `scripts/test_stress.sh`. `quote-wasm` stands apart too: the engine in the browser, built for wasm32 by its own `build.sh`.
 [workspace]
-members = ["quote-core", "quote-service", "quote-cli", "quote-utils", "segtree", "tests", "quote-wasm"]
+members = ["quote-core", "quote-service", "quote-cli", "quote-utils", "tests", "quote-wasm"]
 # What `cargo build` and `cargo test` take without `-p` or `--workspace`: the product, not the stress generator.
-default-members = ["quote-core", "quote-service", "quote-cli", "quote-utils", "segtree"]
+default-members = ["quote-core", "quote-service", "quote-cli", "quote-utils"]
 resolver = "3"
 
 [workspace.package]
@@ -13,7 +13,6 @@ edition = "2024"
 quote-core = { path = "quote-core" }
 quote-service = { path = "quote-service", default-features = false } # members pick the record: the CLI `sqlite`, wasm none
 quote-utils = { path = "quote-utils" }
-segtree = { path = "segtree" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -29,6 +28,10 @@ time = { version = "0.3", default-features = false, features = ["parsing", "macr
 [profile.release]
 overflow-checks = true
 panic = "abort"
+
+# No `unsafe` in any crate: every member takes the workspace lints.
+[workspace.lints.rust]
+unsafe_code = "forbid"
 
 # No relying on panics: a failure in the data or input is a value (`Result`), never a crash. Indexing by id is allowed: an id out of its table is a bug, and a bug may panic.
 [workspace.lints.clippy]

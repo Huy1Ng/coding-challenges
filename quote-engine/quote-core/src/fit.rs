@@ -44,7 +44,9 @@ pub fn fit(capacity: &CapacitySchedule, schemes: &AddressSchemeSchedule, routed:
     let today = Date::from(&day);
     let hub = Hub::of(vehicle, schemes.on(today).province(origin));
     let daily = capacity.query(hub).ok_or(UnlistedHubError { hub })?;
-    if Grams::from(&chargeable) > daily.on(today) {
+    let &Grams(today_g) = daily.at(today);
+    let Grams(g) = Grams::from(&chargeable);
+    if g > today_g {
         return Err(FitError::TooHeavy);
     }
     Ok(Fitted { day, lane, chargeable, distance, vehicle, extra_days, origin })
