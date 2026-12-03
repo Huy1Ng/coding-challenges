@@ -150,7 +150,7 @@ impl CapacitySchedule {
 pub struct Hubs(HashMap<Hub, Used>);
 
 impl Hubs {
-    /** Finds room for `chargeable` in `hub`: the first day from `from` on, before `end` (`None`: to the end of the calendar), that has it left; `None` when no such day has it. Takes none: the `Slot` holds the day, and `Slot::take` takes it. A slot dropped takes nothing, so a step between the two that fails (the promise, in `dispatch`) leaves the hubs as they were. The search may add days to the hub, each with its full capacity: no room is used.
+    /** Finds room for `chargeable` in `hub`: the first day from `from` on, before `end` (`None`: to the end of the calendar), that has it left; `None` when no such day has it. Takes none: the `PickupSlot` holds the day, and `PickupSlot::confirm` takes it. A slot dropped takes nothing, so a step between the two that fails (the promise, in `dispatch`) leaves the hubs as they were. The search may add days to the hub, each with its full capacity: no room is used.
 
     A hub capacity.json does not list stops it with `UnlistedHubError`, before any room is taken. Why the days end at `end` is not the hub's to know: which hub serves which days is the caller's (`dispatch`).
     */
@@ -161,13 +161,13 @@ impl Hubs {
         chargeable: &ChargeableGrams,
         from: Date,
         end: Option<Date>,
-    ) -> Result<Option<Slot<'_>>, DispatchError> {
+    ) -> Result<Option<PickupSlot<'_>>, DispatchError> {
         let Hubs(hubs) = self;
         let g = chargeable.positive();
         let daily = capacity.query(hub).ok_or(UnlistedHubError { hub })?; // before any room is taken
         let used = hubs.entry(hub).or_insert_with(|| Used { first: from, left: MaxTree::default() });
         let found = used.find_before(daily, g, from, end)?;
-        Ok(found.map(|(i, pickup)| Slot { used, i, g: g.get(), pickup }))
+        Ok(found.map(|(i, pickup)| PickupSlot { used, i, g: g.get(), pickup }))
     }
 }
 
@@ -243,24 +243,24 @@ impl Used {
 
 /** Room found for one parcel and not yet taken (`Hubs::find`). Dropping it takes nothing.
 
-It borrows the hubs, so nothing changes them while it lives: day `i` still has `g` left and its index still names it when `take` runs, and `take` cannot fail. `take` consumes it, so one find takes room once.
+It borrows the hubs, so nothing changes them while it lives: day `i` still has `g` left and its index still names it when `confirm` runs, and `confirm` cannot fail. `confirm` consumes it, so one find takes room once.
 */
-pub struct Slot<'a> {
+pub struct PickupSlot<'a> {
     used: &'a mut Used,
     i: usize,
     g: u64,
     pickup: PickupDate, // day `i`, worked out by the search
 }
 
-impl Slot<'_> {
-    /// The day the parcel would be picked up, lent: an owned `PickupDate` comes only from `take`, once the room is taken.
+impl PickupSlot<'_> {
+    /// The day the parcel would be picked up, lent: an owned `PickupDate` comes only from `confirm`, once the room is taken.
     pub fn pickup(&self) -> &PickupDate {
         &self.pickup
     }
 
     /// Takes the room: the pickup.
-    pub fn take(self) -> PickupDate {
-        let Slot { used, i, g, pickup } = self;
+    pub fn confirm(self) -> PickupDate {
+        let PickupSlot { used, i, g, pickup } = self;
         used.left.set(i, used.left.get(i) - g); // the search found at least `g`, and nothing has changed since
         pickup
     }
@@ -291,11 +291,11 @@ pub(crate) mod tests {
             World { capacity: CapacitySchedule::collect(boards).unwrap(), hubs: Hubs::default() }
         }
 
-        /// `find` to the end of the calendar, then `take`: the pickup, or `None` when no day is left.
+        /// `find` to the end of the calendar, then `confirm`: the pickup, or `None` when no day is left.
         fn take(&mut self, hub: Hub, g: u64, day: Date) -> Result<Option<Date>, DispatchError> {
             let World { capacity, hubs } = self;
-            let slot = hubs.find(capacity, hub, &grams(g), day, None)?;
-            Ok(slot.map(|slot| Date::from(slot.take())))
+            let pickup_slot = hubs.find(capacity, hub, &grams(g), day, None)?;
+            Ok(pickup_slot.map(|pickup_slot| Date::from(pickup_slot.confirm())))
         }
     }
 
@@ -336,9 +336,9 @@ pub(crate) mod tests {
         let day = date!(2025 - 06 - 26);
         {
             let World { capacity, hubs } = &mut world;
-            let slot = hubs.find(capacity, motorbike(), &grams(60_000), day, None).unwrap().unwrap();
-            assert_eq!(slot.pickup(), &PickupDate::new(day));
-        } // the slot is dropped untaken, as in `dispatch` when the promise fails
+            let pickup_slot = hubs.find(capacity, motorbike(), &grams(60_000), day, None).unwrap().unwrap();
+            assert_eq!(pickup_slot.pickup(), &PickupDate::new(day));
+        } // the slot is dropped unconfirmed, as in `dispatch` when the promise fails
         assert_eq!(world.take(motorbike(), 60_000, day), Ok(Some(day)), "the whole day was still there");
         assert_eq!(world.take(motorbike(), 60_000, day), Ok(Some(date!(2025 - 06 - 27))), "and now it is taken");
     }
@@ -349,7 +349,7 @@ pub(crate) mod tests {
         let (day, end) = (date!(2025 - 06 - 26), date!(2025 - 06 - 27));
         let World { capacity, hubs } = &mut world;
         let first = hubs.find(capacity, motorbike(), &grams(60_000), day, Some(end)).unwrap().unwrap();
-        assert_eq!(Date::from(first.take()), day);
+        assert_eq!(Date::from(first.confirm()), day);
         assert!(
             hubs.find(capacity, motorbike(), &grams(1), day, Some(end)).unwrap().is_none(),
             "06-27 has room, but is not searched"

@@ -34,7 +34,7 @@ impl From<OutOfCalendarError> for DispatchError {
 
 The search goes period by period, in the hub the merger gives (`MergerDate::pickup_period`), until a day has room (`hub::Hubs::find`), so an order that slips past the merger takes room in its new hub (spec 2.4 rule 6). `fit` checked the parcel against the order day's capacity, and the spec promises capacity never gets smaller (2.1), so the search finds a day; on data that breaks the promise it may run to the end of the calendar, `OutOfCalendarError`, never a wrong day.
 
-All or nothing: every way it fails comes before the take, so an error leaves the hubs as they were. Neither error is a rejection: an unlisted hub breaks spec 2.1, and a pickup or promised day past year 9999 is a machine limit.
+All or nothing: every way it fails comes before `PickupSlot::confirm`, so an error leaves the hubs as they were. Neither error is a rejection: an unlisted hub breaks spec 2.1, and a pickup or promised day past year 9999 is a machine limit.
 */
 pub fn dispatch(
     hubs: &mut Hubs,
@@ -44,21 +44,27 @@ pub fn dispatch(
 ) -> Result<Quote, DispatchError> {
     let Priced { day, lane, chargeable, distance, price, transit, extra_days, vehicle, origin } = priced;
     let mut from = Date::from(day);
-    let slot = loop {
+    let pickup_slot = loop {
         let (scheme, end) = merger.pickup_period(from);
         let hub = match scheme {
             AddressScheme::Old => Hub::of(vehicle, origin.old),
             AddressScheme::New => Hub::of(vehicle, origin.new),
         };
         match (hubs.find(capacity, hub, &chargeable, from, end)?, end) {
-            (Some(slot), _) => break slot,                         // takes nothing
+            (Some(pickup_slot), _) => break pickup_slot,           // takes nothing
             (None, Some(end)) => from = end,                       // no room before the hub changes: on in the next one
             (None, None) => return Err(OutOfCalendarError.into()), // every day to the end of the calendar is full
         }
     };
-    let promised = slot.pickup().promise(transit, extra_days)?; // a failure drops the slot: still nothing taken
-    let pickup = slot.take();
-    Ok(Quote { lane, chargeable, price, distance, pickup, promised })
+    let promised_date = promise(pickup_slot.pickup(), transit, extra_days)?; // a failure drops the slot: still nothing taken
+    let pickup_date = pickup_slot.confirm();
+    Ok(Quote { lane, chargeable, price, distance, pickup: pickup_date, promised: promised_date })
+}
+
+/// The promise: the pickup plus transit, then plus the extra days for distance.
+fn promise(pickup: &PickupDate, transit: Days, extra_days: Days) -> Result<PromisedDate, OutOfCalendarError> {
+    let &PickupDate(day) = pickup;
+    Ok(PromisedDate(extra_days.after(transit.after(day)?)?))
 }
 
 /// The spec's quote: the price and its days, printed as `"status": "quoted"`. Plain data to read: only `dispatch` makes one, since only the core makes its two dates.
@@ -72,24 +78,18 @@ pub struct Quote {
     pub promised: PromisedDate,
 }
 
-/// The day an order is picked up: the first day from its order date on with room in its hub. A hub makes one (`new`) on the day it took that room; it reads as a `Date` (`From`), never the other way.
+/// The day an order is picked up: the first day from its order date on with room in its hub. A hub makes one (`new`) for the day it finds room, and the slot hands it over only on `PickupSlot::confirm`, once the room is taken; it reads as a `Date` (`From`), never the other way.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PickupDate(Date);
 
-/// The day a parcel is promised to arrive: its pickup, plus transit, plus any extra days for distance. Only `PickupDate::promise` makes one; it reads as a `Date` (`From`), never the other way.
+/// The day a parcel is promised to arrive: its pickup, plus transit, plus any extra days for distance. Only `promise` makes one, from a pickup; it reads as a `Date` (`From`), never the other way.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PromisedDate(Date);
 
 impl PickupDate {
-    /// For a hub only: `day` is the day its room was taken.
+    /// For a hub only: `day` is the day it found room on.
     pub(crate) fn new(day: Date) -> PickupDate {
         PickupDate(day)
-    }
-
-    /// The pickup plus transit, then plus the extra days for distance.
-    fn promise(&self, transit: Days, extra_days: Days) -> Result<PromisedDate, OutOfCalendarError> {
-        let PickupDate(day) = self;
-        Ok(PromisedDate(extra_days.after(transit.after(*day)?)?))
     }
 }
 
@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn a_promise_past_the_calendar_is_out_of_calendar() {
         let last = PickupDate::new(date!(9999 - 12 - 31));
-        assert_eq!(last.promise(Days(1), Days(0)), Err(OutOfCalendarError));
+        assert_eq!(promise(&last, Days(1), Days(0)), Err(OutOfCalendarError));
     }
 
     // ---- The stages that read the hubs: `fit`, then `dispatch`

@@ -111,7 +111,7 @@ quote-engine/              (repo root: ../quote-engine)
     routing.rs       spec 2.5: DistanceRule, Routed, NoRouteError, stage route
     fit.rs           spec 2.3: Fitted, FitError, stage fit (TOO_HEAVY)
     hub.rs           spec 2.1, 2.3: Hub { Motorbike(Province), Truck(Region) }, CapacityBoard (+ builder), CapacitySchedule,
-                     Hubs (room used), Slot, UnlistedHubError, DuplicatedHubError
+                     Hubs (room used), PickupSlot, UnlistedHubError, DuplicatedHubError
     dispatch.rs      spec 2.3: Quote, PickupDate, PromisedDate, DispatchError, stage dispatch
   quote-utils/     pure helpers both layers use; no dependencies
     src/name.rs      spec 2.2, "same name": NormalizedName (owned; From<&str>, the only maker, normalises)
@@ -273,7 +273,7 @@ The spec puts the parcel between two checks that depend on the scheme: after the
 
 ### 5.4 Lifetimes
 
-Core types have no lifetime parameters, except `Slot<'a>`, which borrows a hub while room is found and not yet taken. Everything else they hold is owned: small `Copy` values and, in an `Order`, its normalised names. Tables and schedules are passed as `&Geo`, `&Fees`, `&FuelSchedule`, `&CapacitySchedule` arguments, not stored in values. Only the edge borrows: `RawOrder<'a>` points into the current input line and is gone before the core runs.
+Core types have no lifetime parameters, except `PickupSlot<'a>`, which borrows a hub while room is found and not yet taken. Everything else they hold is owned: small `Copy` values and, in an `Order`, its normalised names. Tables and schedules are passed as `&Geo`, `&Fees`, `&FuelSchedule`, `&CapacitySchedule` arguments, not stored in values. Only the edge borrows: `RawOrder<'a>` points into the current input line and is gone before the core runs.
 
 ## 6. Core
 
@@ -311,22 +311,22 @@ pub enum UnanswerableError { OutOfCalendar(..), UnlistedHub(..), WeightOverflow(
 2. `base_fee` and `surcharge` use `checked_*`; the percentage is split as `base / 100 × p + base % 100 × p / 100`, so it needs no wider type. `Price::new(base, surcharge)` checks the rounded total fits, so `total()` is plain arithmetic.
 3. Transit and extra days are added to the pickup one after the other, each checked (`OutOfCalendarError`); `Geo::build` rejects roads that add up past `u32::MAX` km.
 
-### Dispatch: find, promise, take **[decided 2026-12-01]**
+### Dispatch: find, promise, confirm **[decided 2026-12-01]**
 
-`dispatch` is all or nothing: `Hubs::find` → `slot.pickup().promise(..)` → `slot.take()`.
+`dispatch` is all or nothing: `Hubs::find` → `promise(pickup_slot.pickup(), ..)` → `pickup_slot.confirm()`.
 
 ```rust
-pub struct Slot<'a> { used: &'a mut Used, i: usize, g: u64, pickup: PickupDate }   // room found, not taken
-impl Slot<'_> {
-    pub fn pickup(&self) -> &PickupDate;   // lent: an owned PickupDate comes only from take
-    pub fn take(self) -> PickupDate;       // one tree update; cannot fail
+pub struct PickupSlot<'a> { used: &'a mut Used, i: usize, g: u64, pickup: PickupDate }   // room found, not taken
+impl PickupSlot<'_> {
+    pub fn pickup(&self) -> &PickupDate;   // lent: an owned PickupDate comes only from confirm
+    pub fn confirm(self) -> PickupDate;    // one tree update; cannot fail
 }
 ```
 
 - The walk goes period by period: `MergerDate::pickup_period(from)` gives the scheme and the day it ends; the hub is `Hub::of(vehicle, origin.old)` or `origin.new` in that arm; `Hubs::find(capacity, hub, chargeable, from, end)` searches that hub's days before `end`. A hub knows one hub and a day range, nothing of the merger. An order that slips past the merger takes room in its new hub (spec 2.4 rule 6).
 - `find` takes nothing. It needs `&mut Hubs` because days enter a hub lazily, at full capacity.
-- The `Slot` borrows the hub mutably, so nothing changes it while the slot lives, and `take(self)` consumes it: one find takes once. Every error path drops the slot: no undo code.
-- Why: an earlier `take` used room as the search found it and the promise came after, so an `OutOfCalendarError` in the promise left room used with no quote. Fine for a CLI that exits; not for a caller that goes on (section 12, "WASM").
+- The `PickupSlot` borrows the hub mutably, so nothing changes it while the slot lives, and `confirm(self)` consumes it: one find confirms once. Every error path drops the slot: no undo code.
+- Why: an earlier version used room as the search found it and the promise came after, so an `OutOfCalendarError` in the promise left room used with no quote. Fine for a CLI that exits; not for a caller that goes on (section 12, "WASM").
 
 ### Rejections are values, not errors
 
@@ -402,11 +402,11 @@ Every name lookup goes through one function (`quote_utils::name`), the spec's st
 | a depot passed where a province is meant | `Depot` and `Province` are distinct types; `depot.old` / `depot.new` the way across |
 | a `Dong` passed as `Grams` | unit newtypes `Grams`, `Dong`, `Km`, `Days` |
 | a raw weight priced as chargeable | `base_fee` takes `ChargeableGrams`, only from `Parcel::chargeable` |
-| total disagreeing with its parts | derived: `Price::total()`; `promised` worked out once, by `PickupDate::promise` |
+| total disagreeing with its parts | derived: `Price::total()`; `promised` worked out once, by `dispatch::promise` |
 | unrounded total printed | `RoundedTotal` only from `Price::total` |
 | a price for a parcel no hub takes | `price` takes `Fitted`, only from `fit` |
 | one order dispatched twice | no stage output is `Clone`; each stage consumes its input |
-| room taken and the promise failing after | `Slot`: find, promise, then take |
+| room taken and the promise failing after | `PickupSlot`: find, promise, then confirm |
 | an order day that disagrees with the day its facts were read for | one source: `OrderDate` inside `Checked → Routed → Fitted → Priced` |
 | a duplicate taking capacity | `handle` replays the recorded line without running the core |
 | a half-filled answer | `Result<Quote, Rejection>` |
@@ -627,7 +627,7 @@ Rules: stdout is the protocol; labels are bounded (`lane`, `reason`, never `orde
 - Types that prove a step ran convert one way with `From`: `ChargeableGrams` → `Grams`, `RoundedTotal` → `Dong`, `PickupDate`/`PromisedDate` → `Date`.
 - The volumetric divisor 5, the fuel step 1,000 and the total step 1,000 are named constants: the spec fixes them and the files do not hold them.
 - Dates are `time::Date` with `default-features = false`: no `std`, so no `now()` to call. `Date` ends at year 9999, so day arithmetic is checked (`OutOfCalendarError`). The core has no date text: `YYYY-MM-DD` lives in `quote_service::text`.
-- **Three dates, three types.** `OrderDate` (made by `FuelSchedule::check`), `PickupDate` (made by a hub when it takes room), `PromisedDate` (made only by `PickupDate::promise`): none passes for another.
+- **Three dates, three types.** `OrderDate` (made by `FuelSchedule::check`), `PickupDate` (made by a hub when it finds room, handed over only by `PickupSlot::confirm`), `PromisedDate` (made only by `dispatch::promise`, from a pickup): none passes for another.
 
 ### Dropped
 
