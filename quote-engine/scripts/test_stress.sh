@@ -35,7 +35,7 @@ printf '%-14s %9s %9s %10s %9s %s\n' case orders wall_s rss_MB ns/order output
 for spec in $cases; do
   name="${spec%%:*}"
   full="$work/$(echo "$spec" | tr ':' '-').jsonl"
-  if [ ! -s "$full" ]; then
+  if [ ! -s "$full" ] || [ "$(wc -l < "$full")" -lt "$largest" ]; then
     case "$name" in
       load) gzip -dc "$here/../coding-challenge-4/load/orders-1m.jsonl.gz" > "$full" ;;
       *) if [ "$name" = "$spec" ]; then "$gen" "$name" "$largest" > "$full"; else "$gen" "$name" "$largest" --dup-percent "${spec#*:}" > "$full"; fi ;;
