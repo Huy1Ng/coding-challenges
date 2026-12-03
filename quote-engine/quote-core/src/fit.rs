@@ -6,9 +6,9 @@ It runs before `price`, so a price is only worked out for a parcel that fits a h
 use time::Date;
 
 use super::calendar::OrderDate;
-use super::geo::AddressSchemeSchedule;
 use super::geo::Depot;
 use super::hub::{CapacitySchedule, Hub, UnlistedHubError};
+use super::merger::{AddressScheme, MergerDate};
 use super::pricing::ChargeableGrams;
 use super::routing::{Distance, Routed};
 use super::{Days, Grams, Lane, Vehicle};
@@ -39,10 +39,13 @@ pub struct Fitted {
 }
 
 /// Stage `Routed → Fitted`: the hub of the order's origin for its vehicle on the order day, looked up first so an unlisted hub is never hidden behind TOO_HEAVY, then TOO_HEAVY against its capacity that day. Pure: reads the capacity, takes no room.
-pub fn fit(capacity: &CapacitySchedule, schemes: &AddressSchemeSchedule, routed: Routed) -> Result<Fitted, FitError> {
+pub fn fit(capacity: &CapacitySchedule, merger: &MergerDate, routed: Routed) -> Result<Fitted, FitError> {
     let Routed { day, lane, origin, chargeable, distance, vehicle, extra_days } = routed;
     let today = Date::from(&day);
-    let hub = Hub::of(vehicle, schemes.on(today).province(origin));
+    let hub = match merger.scheme(&day) {
+        AddressScheme::Old => Hub::of(vehicle, origin.old),
+        AddressScheme::New => Hub::of(vehicle, origin.new),
+    };
     let daily = capacity.query(hub).ok_or(UnlistedHubError { hub })?;
     let &Grams(today_g) = daily.at(today);
     let Grams(g) = Grams::from(&chargeable);

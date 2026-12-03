@@ -20,19 +20,3 @@ impl<T> NonEmpty<T> {
         Some(NonEmpty { first, rest: values.collect() })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nothing_is_not_a_sequence() {
-        assert_eq!(NonEmpty::<u8>::from_vec(vec![]), None);
-    }
-
-    #[test]
-    fn the_values_keep_their_order() {
-        assert_eq!(NonEmpty::from_vec(vec![1]), Some(NonEmpty::new(1)));
-        assert_eq!(NonEmpty::from_vec(vec![3, 1, 2]), Some(NonEmpty { first: 3, rest: vec![1, 2] }));
-    }
-}

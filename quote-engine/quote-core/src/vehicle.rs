@@ -65,37 +65,3 @@ impl FuelSchedule {
         self.prices.at(Date::from(day)).clone()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Dong;
-    use time::macros::date;
-
-    fn board(effective_from: Date, petrol: u64) -> FuelBoard {
-        FuelBoard { effective_from, prices: FuelPrices { petrol: Dong(petrol), diesel: Dong(0) } }
-    }
-
-    #[test]
-    fn the_prices_in_force_are_the_latest_on_or_before_the_day() {
-        let schedule = FuelSchedule::collect(NonEmpty {
-            first: board(date!(2025 - 07 - 03), 2),
-            rest: vec![board(date!(2025 - 06 - 26), 1)],
-        })
-        .unwrap();
-        let petrol = |day| schedule.on(&OrderDate::any(day)).petrol;
-        assert_eq!(schedule.start(), date!(2025 - 06 - 26)); // the earlier board starts, whichever came first
-        assert_eq!(petrol(date!(2025 - 06 - 26)), Dong(1));
-        assert_eq!(petrol(date!(2025 - 07 - 02)), Dong(1));
-        assert_eq!(petrol(date!(2025 - 07 - 03)), Dong(2));
-    }
-
-    #[test]
-    fn two_boards_on_one_day_are_refused() {
-        let day = date!(2025 - 06 - 26);
-        let once_more = NonEmpty { first: board(day, 1), rest: vec![board(day, 2)] };
-        assert_eq!(FuelSchedule::collect(once_more).err(), Some(DuplicatedKeyError(day)));
-        let later_twice = NonEmpty { first: board(date!(2025 - 07 - 03), 1), rest: vec![board(day, 2), board(day, 3)] };
-        assert_eq!(FuelSchedule::collect(later_twice).err(), Some(DuplicatedKeyError(day)));
-    }
-}

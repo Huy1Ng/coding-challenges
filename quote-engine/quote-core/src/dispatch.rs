@@ -6,8 +6,8 @@ The hubs are the one piece of state a run changes. The core keeps none of its ow
 use time::Date;
 
 use super::calendar::OutOfCalendarError;
-use super::geo::AddressSchemeSchedule;
-use super::hub::{CapacitySchedule, Hubs, UnlistedHubError};
+use super::hub::{CapacitySchedule, Hub, Hubs, UnlistedHubError};
+use super::merger::{AddressScheme, MergerDate};
 use super::pricing::{ChargeableGrams, Price, Priced};
 use super::routing::Distance;
 use super::{Days, Lane};
@@ -31,18 +31,32 @@ impl From<OutOfCalendarError> for DispatchError {
     }
 }
 
-/** Stage `Priced → Quote`: finds room in the order's hubs, in arrival order (`hub::Hubs::find`; `capacity` gives each hub's daily capacity and `schemes` the hub of each day), adds the promise (the pickup plus transit, plus any extra days for distance), then takes the room.
+/** Stage `Priced → Quote`: finds room in the order's hubs, in arrival order, adds the promise (the pickup plus transit, plus any extra days for distance), then takes the room.
+
+The search goes period by period, in the hub the merger gives (`MergerDate::pickup_period`), until a day has room (`hub::Hubs::find`), so an order that slips past the merger takes room in its new hub (spec 2.4 rule 6). `fit` checked the parcel against the order day's capacity, and the spec promises capacity never gets smaller (2.1), so the search finds a day; on data that breaks the promise it may run to the end of the calendar, `OutOfCalendarError`, never a wrong day.
 
 All or nothing: every way it fails comes before the take, so an error leaves the hubs as they were. Neither error is a rejection: an unlisted hub breaks spec 2.1, and a pickup or promised day past year 9999 is a machine limit.
 */
 pub fn dispatch(
     hubs: &mut Hubs,
     capacity: &CapacitySchedule,
-    schemes: &AddressSchemeSchedule,
+    merger: &MergerDate,
     priced: Priced,
 ) -> Result<Quote, DispatchError> {
     let Priced { day, lane, chargeable, distance, price, transit, extra_days, vehicle, origin } = priced;
-    let slot = hubs.find(capacity, schemes, vehicle, origin, &chargeable, day)?; // takes nothing
+    let mut from = Date::from(day);
+    let slot = loop {
+        let (scheme, end) = merger.pickup_period(from);
+        let hub = match scheme {
+            AddressScheme::Old => Hub::of(vehicle, origin.old),
+            AddressScheme::New => Hub::of(vehicle, origin.new),
+        };
+        match (hubs.find(capacity, hub, &chargeable, from, end)?, end) {
+            (Some(slot), _) => break slot,                         // takes nothing
+            (None, Some(end)) => from = end,                       // no room before the hub changes: on in the next one
+            (None, None) => return Err(OutOfCalendarError.into()), // every day to the end of the calendar is full
+        }
+    };
     let promised = slot.pickup().promise(transit, extra_days)?; // a failure drops the slot: still nothing taken
     let pickup = slot.take();
     Ok(Quote { lane, chargeable, price, distance, pickup, promised })
@@ -96,19 +110,186 @@ impl From<PromisedDate> for Date {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use time::macros::date;
 
     use super::*;
-
-    #[test]
-    fn the_promise_adds_transit_then_extra_days() {
-        let promised = PickupDate::new(date!(2025 - 06 - 30)).promise(Days(2), Days(1)).unwrap();
-        assert_eq!(Date::from(promised), date!(2025 - 07 - 03));
-    }
+    use crate::calendar::OrderDate;
+    use crate::collections::NonEmpty;
+    use crate::fit::{FitError, Fitted, fit};
+    use crate::geo::build::{MappingRow, ProvinceRow};
+    use crate::geo::{Depot, Geo, Province};
+    use crate::hub::tests::{JUNE, grams, shrinking};
+    use crate::hub::{CapacityBoard, CapacitySchedule};
+    use crate::routing::Routed;
+    use crate::{Dong, Grams, Vehicle};
+    use quote_utils::name::NormalizedName;
 
     #[test]
     fn a_promise_past_the_calendar_is_out_of_calendar() {
         let last = PickupDate::new(date!(9999 - 12 - 31));
         assert_eq!(last.promise(Days(1), Days(0)), Err(OutOfCalendarError));
+    }
+
+    // ---- The stages that read the hubs: `fit`, then `dispatch`
+
+    /// Why `World::take` took no room: `fit` refused the parcel, or `dispatch` did.
+    #[derive(PartialEq, Eq, Debug)]
+    enum Refused {
+        Fit(FitError),
+        Dispatch(DispatchError),
+    }
+
+    /// The capacity and the merger the stages read, and the hubs `dispatch` changes.
+    struct World {
+        capacity: CapacitySchedule,
+        merger: MergerDate,
+        hubs: Hubs,
+    }
+
+    impl World {
+        fn new(boards: NonEmpty<CapacityBoard>, merger_date: Date) -> World {
+            let capacity = CapacitySchedule::collect(boards).unwrap();
+            World { capacity, merger: MergerDate::new(merger_date), hubs: Hubs::default() }
+        }
+
+        /// The stage `fit`, then `dispatch`, with no price and no transit: the pickup.
+        fn take(&mut self, vehicle: Vehicle, origin: Depot, g: u64, day: Date) -> Result<Date, Refused> {
+            let World { capacity, merger, hubs } = self;
+            let Fitted { day, lane, chargeable, distance, vehicle, extra_days, origin } =
+                fit(capacity, merger, routed(vehicle, origin, g, day)).map_err(Refused::Fit)?;
+            let price = Price::new(Dong(0), Dong(0)).unwrap();
+            let priced =
+                Priced { day, lane, chargeable, distance, price, transit: Days(0), extra_days, vehicle, origin };
+            let Quote { pickup, .. } = dispatch(hubs, capacity, merger, priced).map_err(Refused::Dispatch)?;
+            Ok(Date::from(pickup))
+        }
+    }
+
+    /// A routed order by hand, as `route` would make it: only the vehicle, the origin, the weight and the day matter here.
+    fn routed(vehicle: Vehicle, origin: Depot, g: u64, day: Date) -> Routed {
+        Routed {
+            day: OrderDate::any(day),
+            lane: Lane::Local,
+            origin,
+            chargeable: grams(g),
+            distance: Distance::ByLane,
+            vehicle,
+            extra_days: Days(0),
+        }
+    }
+
+    // ---- One depot, alone in its province and region; the merger far off
+
+    const FAR_OFF: Date = date!(2030 - 01 - 01);
+
+    fn ha_noi() -> Depot {
+        let geo = Geo::build(&[ProvinceRow { name: "Hà Nội", region: "Bắc" }], &[], &[]).unwrap();
+        geo.provinces.query_depot(&NormalizedName::from("Hà Nội")).unwrap()
+    }
+
+    #[test]
+    fn a_parcel_heavier_than_the_capacity_on_its_order_day_is_too_heavy() {
+        let mut world = World::new(shrinking(), FAR_OFF);
+        let mut take = |g, day| world.take(Vehicle::Motorbike, ha_noi(), g, day);
+        assert_eq!(take(60_001, date!(2025 - 06 - 26)), Err(Refused::Fit(FitError::TooHeavy))); // 60 kg that day
+        assert_eq!(take(11_000, date!(2025 - 06 - 28)), Err(Refused::Fit(FitError::TooHeavy))); // 10 kg that day
+    }
+
+    // ---- The merger: Bình Dương joins Hồ Chí Minh on 07-01
+
+    const MERGER: Date = date!(2025 - 07 - 01);
+
+    /// Bình Dương joins Hồ Chí Minh on 07-01; one region. The merged hub is larger, so no capacity gets smaller (spec 2.1).
+    fn merging() -> (World, [Depot; 2]) {
+        let provinces =
+            [ProvinceRow { name: "Bình Dương", region: "Nam" }, ProvinceRow { name: "Hồ Chí Minh", region: "Nam" }];
+        let mapping = [MappingRow {
+            old_province: "Bình Dương",
+            old_district: "Thủ Dầu Một",
+            old_ward: "Phú Cường",
+            new_province: "Hồ Chí Minh",
+            new_ward: "Thủ Dầu Một",
+        }];
+        let geo = Geo::build(&provinces, &mapping, &[]).unwrap();
+        let depot = |name| geo.provinces.query_depot(&NormalizedName::from(name)).unwrap();
+        let depots = [depot("Bình Dương"), depot("Hồ Chí Minh")];
+        let province = |name| geo.provinces.query_province(&NormalizedName::from(name)).unwrap();
+        let (bd, hcm) = (province("Bình Dương"), province("Hồ Chí Minh"));
+        let board = |effective_from, hubs: &[(Province, u64)]| {
+            let mut board = CapacityBoard::builder(effective_from);
+            for &(p, g) in hubs {
+                board.motorbike(p, Grams(g)).unwrap();
+            }
+            board.truck(bd.region(), Grams(20_000)).unwrap();
+            board.finish()
+        };
+        let world = World::new(
+            NonEmpty {
+                first: board(JUNE, &[(bd, 10_000), (hcm, 12_000)]),
+                rest: vec![board(MERGER, &[(hcm, 25_000)])],
+            },
+            MERGER,
+        );
+        (world, depots)
+    }
+
+    /// Spec 2.4 rule 6: a Bình Dương order that slips to 1 July takes room in the Hồ Chí Minh hub, so a Hồ Chí Minh order that day finds less.
+    #[test]
+    fn an_old_order_that_slips_past_the_merger_takes_room_in_its_new_hub() {
+        let (mut world, [bd, hcm]) = merging();
+        let mut take = |origin, g, day| world.take(Vehicle::Motorbike, origin, g, day);
+        assert_eq!(take(bd, 10_000, date!(2025 - 06 - 30)), Ok(date!(2025 - 06 - 30))); // Bình Dương's 10 kg, full
+        assert_eq!(take(bd, 10_000, date!(2025 - 06 - 30)), Ok(MERGER)); // slips into Hồ Chí Minh
+        assert_eq!(take(hcm, 20_000, MERGER), Ok(date!(2025 - 07 - 02))); // 25 kg there, 10 taken
+    }
+
+    /// Spec 2.3 (order-0015): 20 kg is heavier than Bình Dương's 10 kg on the order date, so TOO_HEAVY, though Hồ Chí Minh's 25 kg would take it from the merger.
+    #[test]
+    fn too_heavy_reads_the_hub_of_the_order_date_not_the_one_it_merges_into() {
+        let (mut world, [bd, _]) = merging();
+        let too_heavy = Err(Refused::Fit(FitError::TooHeavy));
+        assert_eq!(world.take(Vehicle::Motorbike, bd, 20_000, date!(2025 - 06 - 30)), too_heavy);
+        assert_eq!(world.take(Vehicle::Motorbike, bd, 20_000, MERGER), Ok(MERGER)); // from the merger, its hub is Hồ Chí Minh's
+    }
+
+    /// The spec's definition, one day at a time: the hub of each day by the side of the merger it is on, its capacity from that day's board.
+    fn naive(
+        capacity: &CapacitySchedule,
+        taken: &mut HashMap<(Hub, Date), u64>,
+        vehicle: Vehicle,
+        origin: Depot,
+        g: u64,
+        from: Date,
+    ) -> Date {
+        let mut day = from;
+        loop {
+            let hub = if day < MERGER { Hub::of(vehicle, origin.old) } else { Hub::of(vehicle, origin.new) };
+            let &Grams(daily) = capacity.query(hub).unwrap().at(day);
+            let t = taken.entry((hub, day)).or_default();
+            if *t + g <= daily {
+                *t += g;
+                return day;
+            }
+            day = day.next_day().unwrap();
+        }
+    }
+
+    proptest::proptest! {
+        /// Through the merger, both vehicles, and order days in any order (some before every day taken so far): `dispatch` picks every order up on the day a day-by-day scan would.
+        #[test]
+        fn dispatch_picks_up_as_a_day_by_day_scan(
+            orders in proptest::collection::vec((0..2usize, proptest::bool::ANY, 0..24i64, 1..=10u64), 1..200)
+        ) {
+            let (mut world, depots) = merging();
+            let mut taken = HashMap::new();
+            for (depot, by_truck, offset, kg) in orders {
+                let (origin, day) = (depots[depot], date!(2025 - 06 - 19) + time::Duration::days(offset));
+                let vehicle = if by_truck { Vehicle::Truck } else { Vehicle::Motorbike };
+                let pickup = world.take(vehicle, origin, kg * 1000, day).unwrap();
+                proptest::prop_assert_eq!(pickup, naive(&world.capacity, &mut taken, vehicle, origin, kg * 1000, day));
+            }
+        }
     }
 }

@@ -11,7 +11,8 @@ use time::Date;
 use super::calendar::{CalendarStartDate, NoPriceBoardError, OrderDate};
 use super::fees::{Blocks, Fees, Service, SurchargeRate};
 use super::fit::Fitted;
-use super::geo::{Address, AddressScheme, AddressSchemeSchedule, Depot, Geo};
+use super::geo::{Address, Depot, Geo};
+use super::merger::{AddressScheme, MergerDate};
 use super::routing::Distance;
 use super::vehicle::FuelSchedule;
 use super::{Days, Dong, Grams, InputRejection, Lane, Vehicle};
@@ -171,28 +172,22 @@ impl From<NoPriceBoardError> for CheckError {
 
 The order date is admitted first (`CalendarStartDate::admit`), and the address scheme is the one in force on it, read here, so a missing district matters before the merger and an unknown ward from it on. Each scheme's arm runs its checks in its own spec order: the parcel comes after the district before the merger, and before the ward from it on.
 */
-pub fn check(
-    start: &CalendarStartDate,
-    schemes: &AddressSchemeSchedule,
-    geo: &Geo,
-    order: Order,
-) -> Result<Checked, CheckError> {
+pub fn check(start: &CalendarStartDate, merger: &MergerDate, geo: &Geo, order: Order) -> Result<Checked, CheckError> {
     let Order { created_at, from, to, weight, dims } = order;
     let day = start.admit(created_at)?;
-    let scheme = schemes.on(Date::from(&day));
-    let from_depot = geo.provinces.query(from.province()).ok_or(InputRejection::UnknownProvince)?;
-    let to_depot = geo.provinces.query(to.province()).ok_or(InputRejection::UnknownProvince)?;
-    // What differs by scheme: how each address resolves, and what LOCAL compares.
-    let (from_depot, to_depot, same_locality, chargeable) = match scheme {
-        AddressScheme::Legacy => match (&from, &to) {
+    let from_depot = geo.provinces.query_depot(from.province()).ok_or(InputRejection::UnknownProvince)?;
+    let to_depot = geo.provinces.query_depot(to.province()).ok_or(InputRejection::UnknownProvince)?;
+    // What differs by scheme: how each address resolves, which of its depot's provinces it is in, and what LOCAL compares.
+    let (from_depot, to_depot, from_province, to_province, same_locality, chargeable) = match merger.scheme(&day) {
+        AddressScheme::Old => match (&from, &to) {
             // Before the merger: both old-format; LOCAL compares districts, by name. The ward is not read.
             (Address::Old { district: from_district, .. }, Address::Old { district: to_district, .. }) => {
                 let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(CheckError::WeightOverflow)?; // BAD_WEIGHT, BAD_DIMENSIONS
-                (from_depot, to_depot, from_district == to_district, chargeable)
+                (from_depot, to_depot, from_depot.old, to_depot.old, from_district == to_district, chargeable)
             }
             _ => return Err(InputRejection::MissingDistrict.into()), // either one new-format
         },
-        AddressScheme::Current => {
+        AddressScheme::New => {
             // From the merger: each address to its new ward, `from` first. An old-format one keeps its province's depot and converts its ward by the mapping (UNKNOWN_WARD); a new-format one names a new province, and its new ward leads to the depot it came from (UNKNOWN_NEW_ADDRESS). A missing ward is unknown either way. LOCAL compares wards.
             let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(CheckError::WeightOverflow)?; // BAD_WEIGHT, BAD_DIMENSIONS
             let (unknown_ward, unknown_new) = (InputRejection::UnknownWard, InputRejection::UnknownNewAddress);
@@ -208,14 +203,14 @@ pub fn check(
                         }
                         Address::New { ward, .. } => {
                             let (to_depot, to_ward) =
-                                geo.wards.query(to_depot.legacy, ward.ok_or(unknown_new)?).ok_or(unknown_new)?;
+                                geo.wards.query(to_depot, ward.ok_or(unknown_new)?).ok_or(unknown_new)?;
                             (from_depot, from_ward, to_depot, to_ward)
                         }
                     }
                 }
                 Address::New { ward, .. } => {
                     let (from_depot, from_ward) =
-                        geo.wards.query(from_depot.legacy, ward.ok_or(unknown_new)?).ok_or(unknown_new)?;
+                        geo.wards.query(from_depot, ward.ok_or(unknown_new)?).ok_or(unknown_new)?;
                     match to {
                         Address::Old { district, ward, .. } => {
                             let to_ward =
@@ -224,18 +219,17 @@ pub fn check(
                         }
                         Address::New { ward, .. } => {
                             let (to_depot, to_ward) =
-                                geo.wards.query(to_depot.legacy, ward.ok_or(unknown_new)?).ok_or(unknown_new)?;
+                                geo.wards.query(to_depot, ward.ok_or(unknown_new)?).ok_or(unknown_new)?;
                             (from_depot, from_ward, to_depot, to_ward)
                         }
                     }
                 }
             };
-            (from_depot, to_depot, from_ward == to_ward, chargeable)
+            (from_depot, to_depot, from_depot.new, to_depot.new, from_ward == to_ward, chargeable)
         }
     };
 
-    // The lane (spec 2.2 step 1), the same tree in both schemes; the scheme picks the provinces.
-    let (from_province, to_province) = (scheme.province(from_depot), scheme.province(to_depot));
+    // The lane (spec 2.2 step 1), the same tree in both schemes, on the provinces each arm gave.
     let lane = if from_province != to_province {
         if from_province.region() == to_province.region() { Lane::SameRegion } else { Lane::CrossRegion }
     } else if same_locality {

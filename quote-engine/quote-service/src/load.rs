@@ -17,8 +17,9 @@ use quote_core::calendar::CalendarStartDate;
 use quote_core::collections::{DuplicatedKeyError, NonEmpty};
 use quote_core::fees::{Blocks, Fees, Lanes, Service, SurchargeRate};
 use quote_core::geo::build::{MappingRow, ProvinceRow, Road};
-use quote_core::geo::{AddressSchemeSchedule, Geo, Province, Region};
+use quote_core::geo::{Geo, Province, Region};
 use quote_core::hub::{CapacityBoard, CapacitySchedule};
+use quote_core::merger::MergerDate;
 use quote_core::routing::{ByRoad, RoutingSchedule};
 use quote_core::vehicle::{FuelBoard, FuelPrices, FuelSchedule};
 use quote_core::{Days, Dong, Grams, Km, Vehicle};
@@ -30,7 +31,7 @@ pub struct DataFolder {
     pub fees: Fees,
     pub start: CalendarStartDate,
     pub fuel: FuelSchedule,
-    pub schemes: AddressSchemeSchedule,
+    pub merger: MergerDate,
     pub routing: RoutingSchedule,
     pub capacity: CapacitySchedule,
     pub geo: Geo,
@@ -71,7 +72,7 @@ pub fn compile(files: &DataFiles) -> Result<DataFolder> {
         .collect::<Result<Vec<&String>>>()?;
     let provinces: Vec<ProvinceRow> =
         names.iter().zip(&regions).map(|(name, region)| ProvinceRow { name, region }).collect();
-    let Mapping { merge_date, rows } = mapping(files.mapping).context("mapping.csv")?;
+    let Mapping { merger_date, rows } = mapping(files.mapping).context("mapping.csv")?;
     let mapping: Vec<MappingRow> = rows
         .iter()
         .map(|r| MappingRow {
@@ -87,9 +88,7 @@ pub fn compile(files: &DataFiles) -> Result<DataFolder> {
     let geo = Geo::build(&provinces, &mapping, &edges)?;
 
     let province = |name: &str| {
-        let depot =
-            geo.provinces.query(&NormalizedName::from(name)).with_context(|| format!("unknown province {name}"))?;
-        Ok(depot.legacy) // the province of that name
+        geo.provinces.query_province(&NormalizedName::from(name)).with_context(|| format!("unknown province {name}"))
     };
     let region = |name: &str| geo.regions.query(name).with_context(|| format!("unknown region {name}"));
     let fees = fees(json(files.fees, "fees.json")?);
@@ -97,10 +96,10 @@ pub fn compile(files: &DataFiles) -> Result<DataFolder> {
     let capacity = capacity_boards(json(files.capacity, "capacity.json")?, &province, &region)?;
     let start = CalendarStartDate::new(&fuel);
 
-    let schemes = AddressSchemeSchedule::new(merge_date);
+    let merger = MergerDate::new(merger_date);
     let by_road = ByRoad::new(Km(roads.motorbike_max_km), roads.extra_day_km);
     let routing = RoutingSchedule::new(roads.effective_from, by_road);
-    Ok(DataFolder { fees, start, fuel, schemes, routing, capacity, geo })
+    Ok(DataFolder { fees, start, fuel, merger, routing, capacity, geo })
 }
 
 /// A JSON file, parsed straight into its typed shape: a missing key, a zero where a divisor goes, an unknown vehicle or a bad date stops the load here, named by serde.
@@ -270,7 +269,7 @@ struct MappingFile {
 
 /// mapping.csv: its one date, and its rows.
 struct Mapping {
-    merge_date: Date,
+    merger_date: Date,
     rows: Vec<MappingFile>,
 }
 
@@ -281,11 +280,11 @@ fn mapping(csv: &str) -> Result<Mapping> {
     let Some(first) = rows.first() else {
         bail!("no rows, so no merger date");
     };
-    let merge_date = first.effective_from;
-    if let Some(second) = rows.iter().find(|r| r.effective_from != merge_date) {
+    let merger_date = first.effective_from;
+    if let Some(second) = rows.iter().find(|r| r.effective_from != merger_date) {
         bail!("a second effective_from {}: a second redraw needs code (geo::Depot)", Ymd(second.effective_from));
     }
-    Ok(Mapping { merge_date, rows })
+    Ok(Mapping { merger_date, rows })
 }
 
 /** roads.json splits in two: the date and the distance rule go to the `RoutingSchedule`, the roads, by depot names as the file spells them, to `Geo::build`.

@@ -18,7 +18,7 @@ pub struct ProvinceRow<'a> {
     pub region: &'a str,
 }
 
-/// A row of mapping.csv, as the file spells it. Its date is the loader's: it becomes `AddressSchemeSchedule`.
+/// A row of mapping.csv, as the file spells it. Its date is the loader's: it becomes `MergerDate`.
 #[derive(Clone, Copy, Debug)]
 pub struct MappingRow<'a> {
     pub old_province: &'a str,
@@ -69,7 +69,7 @@ impl Geo {
 
     1. regions and provinces: a province name twice stops the load;
     2. the mapping's moves: each old province's new one;
-    3. the depots: each province's row, legacy where it is, current where the mapping moves it;
+    3. the depots: each province's row, old where it is, new where the mapping moves it;
     4. the mapping's wards: each new ward with its depot, and the old wards that convert to it;
     5. the roads.
 
@@ -114,7 +114,7 @@ impl Geo {
         // 3. The depots, in the provinces' order
         let rows = table.rows().iter().map(|named| {
             let own = named.value;
-            Depot { legacy: own, current: moved_to.get(&own).copied().unwrap_or(own) } // no row moves it: it stays itself
+            Depot { old: own, new: moved_to.get(&own).copied().unwrap_or(own) } // no row moves it: it stays itself
         });
         let depots: Vec<Depot> = rows.collect();
 
@@ -214,7 +214,7 @@ pub(crate) mod tests {
             road("bình dương", "đồng nai", 25),
         ];
         let geo = Geo::build(&rows(&["bình phước", "đồng nai", "bình dương", "côn đảo"], "nam"), &[], &roads).unwrap();
-        let d = |name| geo.provinces.query(&normalized(name)).unwrap();
+        let d = |name| geo.provinces.query_depot(&normalized(name)).unwrap();
         assert_eq!(geo.roads.km(d("bình phước"), d("đồng nai")), Some(Km(110)));
         assert_eq!(geo.roads.km(d("đồng nai"), d("bình phước")), Some(Km(110)));
         assert_eq!(geo.roads.km(d("côn đảo"), d("côn đảo")), Some(Km(0)));
@@ -231,19 +231,19 @@ pub(crate) mod tests {
             row(["Hồ Chí Minh", "Quận 7", "Tân Quy"], ["Hồ Chí Minh", "Tân Hưng"]),
         ];
         let geo = Geo::build(&rows(&["Bình Dương", "Hồ Chí Minh", "Hà Nội"], "Nam"), &mapping, &[]).unwrap();
-        let depot = |name| geo.provinces.query(&normalized(name)).unwrap();
+        let depot = |name| geo.provinces.query_depot(&normalized(name)).unwrap();
         let (from_bd, from_hcm, from_hn) = (depot("Bình Dương"), depot("TP. Hồ Chí Minh"), depot("Hà Nội"));
-        let (bd, hcm, hn) = (from_bd.legacy, from_hcm.legacy, from_hn.legacy);
-        assert_eq!((from_bd.legacy, from_bd.current), (bd, hcm));
-        assert_eq!(from_hn.current, hn); // no row moves it
+        let (bd, hcm, hn) = (from_bd.old, from_hcm.old, from_hn.old);
+        assert_eq!((from_bd.old, from_bd.new), (bd, hcm));
+        assert_eq!(from_hn.new, hn); // no row moves it
         let old = geo.wards.convert(from_bd, normalized("thủ dầu một"), normalized("P. Phú Cường")).unwrap();
-        assert_eq!(geo.wards.query(hcm, normalized("Thủ Dầu Một")), Some((from_bd, old))); // old and new address: one ward, from Bình Dương
-        assert_eq!(geo.wards.query(bd, normalized("Thủ Dầu Một")), None); // retired: no new wards
+        assert_eq!(geo.wards.query(from_hcm, normalized("Thủ Dầu Một")), Some((from_bd, old))); // old and new address: one ward, from Bình Dương
+        assert_eq!(geo.wards.query(from_bd, normalized("Thủ Dầu Một")), None); // retired: no new wards
         assert!(geo.wards.convert(from_hcm, normalized("Q.1"), normalized("Bến Nghé")).is_some()); // "Quận 1" in the file
         let quan_7 = |old| geo.wards.convert(from_hcm, normalized("Quận 7"), normalized(old)).unwrap();
         let (tan_phong, tan_quy) = (quan_7("Tân Phong"), quan_7("Tân Quy"));
         assert_eq!(tan_phong, tan_quy); // two old wards, one new ward
-        assert_eq!(geo.wards.query(hcm, normalized("Tân Hưng")), Some((from_hcm, tan_phong)));
+        assert_eq!(geo.wards.query(from_hcm, normalized("Tân Hưng")), Some((from_hcm, tan_phong)));
         assert_eq!(geo.provinces.name(hcm), "Hồ Chí Minh");
     }
 
