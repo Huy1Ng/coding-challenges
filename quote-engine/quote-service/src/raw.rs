@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::num::NonZeroU64;
 
-use quote_core::geo::{Address, Format};
+use quote_core::geo::Address;
 use quote_core::pricing::Field;
 use quote_utils::name::NormalizedName;
 use serde::{Deserialize, Deserializer};
@@ -60,11 +60,11 @@ fn address<'de, D: Deserializer<'de>>(d: D) -> Result<Address, D::Error> {
     let RawAddress { province, district, ward } = RawAddress::deserialize(d)?;
     let name = |s: Option<Cow<str>>| s.filter(|s| !s.is_empty()).map(|s| NormalizedName::from(&*s));
     let ward = name(ward);
-    let format = match name(district) {
-        Some(district) => Format::Old { district, ward },
-        None => Format::New { ward },
-    };
-    Ok(Address { province: NormalizedName::from(&*province), format })
+    let province = NormalizedName::from(&*province);
+    Ok(match name(district) {
+        Some(district) => Address::Old { province, district, ward },
+        None => Address::New { province, ward },
+    })
 }
 
 /// A whole number past `u64::MAX` in a weight or a dimension. Not a rejection: no real parcel gets there, so the run stops.

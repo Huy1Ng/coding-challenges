@@ -80,7 +80,7 @@ fn a_failed_record_leaves_the_engine_inconsistent() {
     assert!(engine.finish().is_err());
 }
 
-/// Hà Giang has no motorbike hub in the example capacity.json: the order breaks spec 2.1, so it is refused, and the error spells the hub and the day.
+/// Hà Giang has no motorbike hub in the example capacity.json: the order breaks spec 2.1, so it is refused, and the error spells the hub.
 #[test]
 fn an_order_from_an_unlisted_hub_is_refused_and_named() {
     let mut engine = engine();
@@ -93,6 +93,6 @@ fn an_order_from_an_unlisted_hub_is_refused_and_named() {
     assert!(matches!(&e, HandleError::Refused(_)), "{e}");
     assert_eq!(
         e.to_string(),
-        "order unlisted: the motorbike hub of Hà Giang has no capacity in capacity.json on 2025-06-30 (spec 2.1: orders only use hubs that are in the file)"
+        "order unlisted: the motorbike hub of Hà Giang is not in capacity.json (spec 2.1: orders only use hubs that are in the file)"
     );
 }

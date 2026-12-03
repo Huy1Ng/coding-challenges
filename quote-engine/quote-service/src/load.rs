@@ -16,7 +16,7 @@ use crate::text::{self, Ymd};
 use quote_core::calendar::CalendarStartDate;
 use quote_core::fees::{Blocks, Fees, Lanes, Service, SurchargeRate};
 use quote_core::geo::build::{MappingRow, ProvinceRow, Road};
-use quote_core::geo::{AddressingSchedule, Geo, Province, Region};
+use quote_core::geo::{AddressSchemeSchedule, Geo, Province, Region};
 use quote_core::hub::{Capacity, CapacitySchedule, DuplicatedCapacityError};
 use quote_core::routing::{ByRoad, RoutingSchedule};
 use quote_core::vehicle::{DuplicatedFuelPricesError, FuelPrices, FuelSchedule};
@@ -29,7 +29,7 @@ pub struct DataFolder {
     pub fees: Fees,
     pub start: CalendarStartDate,
     pub fuel: FuelSchedule,
-    pub addressing: AddressingSchedule,
+    pub schemes: AddressSchemeSchedule,
     pub routing: RoutingSchedule,
     pub capacity: CapacitySchedule,
     pub geo: Geo,
@@ -85,18 +85,21 @@ pub fn compile(files: &DataFiles) -> Result<DataFolder> {
     let edges: Vec<Road> = roads.roads.iter().map(|r| Road { from: &r.from, to: &r.to, km: Km(r.km) }).collect();
     let geo = Geo::build(&provinces, &mapping, &edges)?;
 
-    let province =
-        |name: &str| geo.provinces.query(&NormalizedName::from(name)).map_err(|_| anyhow!("unknown province {name}"));
-    let region = |name: &str| geo.regions.query(name).map_err(|_| anyhow!("unknown region {name}"));
+    let province = |name: &str| {
+        let depot =
+            geo.provinces.query(&NormalizedName::from(name)).with_context(|| format!("unknown province {name}"))?;
+        Ok(depot.legacy) // the province of that name
+    };
+    let region = |name: &str| geo.regions.query(name).with_context(|| format!("unknown region {name}"));
     let fees = fees(json(files.fees, "fees.json")?);
     let fuel = fuel_boards(json(files.fuel_prices, "fuel-prices.json")?)?;
     let capacity = capacity(json(files.capacity, "capacity.json")?, &province, &region)?;
     let start = CalendarStartDate::new(&fuel);
 
-    let addressing = AddressingSchedule::new(merge_date);
+    let schemes = AddressSchemeSchedule::new(merge_date);
     let by_road = ByRoad::new(Km(roads.motorbike_max_km), roads.extra_day_km);
     let routing = RoutingSchedule::new(roads.effective_from, by_road);
-    Ok(DataFolder { fees, start, fuel, addressing, routing, capacity, geo })
+    Ok(DataFolder { fees, start, fuel, schemes, routing, capacity, geo })
 }
 
 /// A JSON file, parsed straight into its typed shape: a missing key, a zero where a divisor goes, an unknown vehicle or a bad date stops the load here, named by serde.

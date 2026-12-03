@@ -7,8 +7,8 @@ use std::fmt;
 
 use quote_utils::name::NormalizedName;
 
-use super::table::{Id, InsertError, OnDuplicate, TableBuilder};
-use super::{Depot, Depots, Geo, Named, Province, Provinces, Region, Regions, Roads, Ward, Wards};
+use super::table::{Id, TableBuilder};
+use super::{Depot, Geo, Named, Province, Provinces, Region, Regions, Roads, Ward, Wards};
 use crate::Km;
 
 /// A row of provinces.json, with its region from regions.json. The region is spelled as the file spells it: no input names a region, so only data looks one up, and data to data is an exact match.
@@ -18,7 +18,7 @@ pub struct ProvinceRow<'a> {
     pub region: &'a str,
 }
 
-/// A row of mapping.csv, as the file spells it. Its date is the loader's: it becomes `AddressingSchedule`.
+/// A row of mapping.csv, as the file spells it. Its date is the loader's: it becomes `AddressSchemeSchedule`.
 #[derive(Clone, Copy, Debug)]
 pub struct MappingRow<'a> {
     pub old_province: &'a str,
@@ -41,10 +41,6 @@ pub struct Road<'a> {
 pub enum BuildGeoError {
     /// Two rows of provinces.json have one name.
     DuplicatedProvince(String),
-    /// Two rows of a table that takes each key once share one.
-    DuplicatedKey(&'static str),
-    /// More rows than an id can number.
-    TooManyRows(&'static str),
     /// A row of mapping.csv names no province.
     UnknownMappingProvince(String),
     /// A road names no depot.
@@ -57,8 +53,6 @@ impl fmt::Display for BuildGeoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BuildGeoError::DuplicatedProvince(name) => write!(f, "provinces.json: {name} twice"),
-            BuildGeoError::DuplicatedKey(table) => write!(f, "two rows of {table} share a key"),
-            BuildGeoError::TooManyRows(what) => write!(f, "more {what} than an id can number"),
             BuildGeoError::UnknownMappingProvince(name) => write!(f, "mapping.csv: unknown province {name}"),
             BuildGeoError::UnknownRoadDepot(name) => write!(f, "roads.json: unknown province {name}"),
             BuildGeoError::RoadsTooLong => f.write_str("roads.json: the roads add up to more than 4,294,967,295 km"),
@@ -67,15 +61,6 @@ impl fmt::Display for BuildGeoError {
 }
 
 impl std::error::Error for BuildGeoError {}
-
-impl From<InsertError> for BuildGeoError {
-    fn from(e: InsertError) -> BuildGeoError {
-        match e {
-            InsertError::DuplicatedRow(table) => BuildGeoError::DuplicatedKey(table),
-            InsertError::TooManyRows(table) => BuildGeoError::TooManyRows(table),
-        }
-    }
-}
 
 // ---- The build
 
@@ -88,7 +73,7 @@ impl Geo {
     4. the mapping's wards: each new ward with its depot, and the old wards that convert to it;
     5. the roads.
 
-    The mapping is a function, as the spec promises (2.1: one new province per old province, one old province per new ward, no ward split): taken at its word, the first row for each key wins. Roads go both ways; one shortest-path search per depot. Fails on a name twice or unknown, past an id's width, or when the roads add up to more than `u32::MAX` km: a shortest route uses each road at most once, so then no route, and no step of the search, can pass `Km`.
+    The mapping is a function, as the spec promises (2.1: one new province per old province, one old province per new ward, no ward split): taken at its word, the first row for each key wins. Roads go both ways; one shortest-path search per depot. Fails on a province name twice, a name unknown, or when the roads add up to more than `u32::MAX` km: a shortest route uses each road at most once, so then no route, and no step of the search, can pass `Km`.
     */
     pub fn build(
         rows: &[ProvinceRow<'_>],
@@ -96,22 +81,22 @@ impl Geo {
         roads: &[Road<'_>],
     ) -> Result<Geo, BuildGeoError> {
         // 1. Regions and provinces
-        let mut regions = TableBuilder::new("regions", OnDuplicate::KeepFirst);
-        let mut provinces = TableBuilder::new("provinces", OnDuplicate::Refuse);
+        let mut regions = TableBuilder::new();
+        let mut provinces = TableBuilder::new();
         for row in rows {
             let ProvinceRow { name, region } = *row;
             let region = Region {
-                id: regions.insert(region.to_owned(), |id| Named { value: Region { id }, name: region.to_owned() })?,
+                id: regions
+                    .insert_or_first(region.to_owned(), |id| Named { value: Region { id }, name: region.to_owned() }),
             };
             let named = |id| Named { value: Province { id, region }, name: name.to_owned() };
-            provinces.insert(NormalizedName::from(name), named).map_err(|e| match e {
-                InsertError::DuplicatedRow(_) => BuildGeoError::DuplicatedProvince(name.to_owned()),
-                InsertError::TooManyRows(table) => BuildGeoError::TooManyRows(table),
-            })?;
+            provinces
+                .insert(NormalizedName::from(name), named)
+                .map_err(|_duplicated| BuildGeoError::DuplicatedProvince(name.to_owned()))?;
         }
-        let provinces = Provinces { table: provinces.finish() };
+        let table = provinces.finish();
         let regions = Regions { table: regions.finish() };
-        let named = |name: &str| provinces.query(&NormalizedName::from(name)).ok();
+        let named = |name: &str| table.get(&NormalizedName::from(name)).map(|row| row.value);
         let ends = |row: &MappingRow<'_>| {
             let unknown = |name: &str| BuildGeoError::UnknownMappingProvince(name.to_owned());
             let old = named(row.old_province).ok_or_else(|| unknown(row.old_province))?;
@@ -127,19 +112,21 @@ impl Geo {
         }
 
         // 3. The depots, in the provinces' order
-        let rows = provinces.table.rows().iter().map(|named| {
+        let rows = table.rows().iter().map(|named| {
             let own = named.value;
             Depot { legacy: own, current: moved_to.get(&own).copied().unwrap_or(own) } // no row moves it: it stays itself
         });
-        let depots = Depots { rows: rows.collect() };
+        let depots: Vec<Depot> = rows.collect();
 
         // 4. The mapping's wards
-        let mut wards = TableBuilder::new("wards", OnDuplicate::KeepFirst);
+        let mut wards = TableBuilder::new();
         let mut conversions = HashMap::new();
         for row in mapping {
             let (old, new) = ends(row)?;
-            let depot = depots.get(old);
-            let ward = Ward { id: wards.insert((new, NormalizedName::from(row.new_ward)), |id| (Ward { id }, depot))? };
+            let depot = depots[old.id.index()];
+            let ward = Ward {
+                id: wards.insert_or_first((new, NormalizedName::from(row.new_ward)), |id| (Ward { id }, depot)),
+            };
             let old_ward = (depot, NormalizedName::from(row.old_district), NormalizedName::from(row.old_ward));
             conversions.entry(old_ward).or_insert(ward);
         }
@@ -154,9 +141,9 @@ impl Geo {
             .iter()
             .map(|r| Ok((depot(r.from)?, depot(r.to)?, r.km)))
             .collect::<Result<Vec<_>, BuildGeoError>>()?;
-        let roads = Roads { km: road_km(depots.rows.len(), &edges)? };
+        let roads = Roads { km: road_km(depots.len(), &edges)? };
 
-        Ok(Geo { provinces, regions, depots, wards, roads })
+        Ok(Geo { provinces: Provinces { table, depots }, regions, wards, roads })
     }
 }
 
@@ -199,7 +186,6 @@ fn shortest_km(adj: &[Vec<(usize, Km)>], src: usize) -> Vec<Option<Km>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::geo::{UnknownNewAddressError, UnknownWardError};
     use crate::normalized;
 
     /// Provinces of one name each, all in one region.
@@ -228,7 +214,7 @@ pub(crate) mod tests {
             road("bình dương", "đồng nai", 25),
         ];
         let geo = Geo::build(&rows(&["bình phước", "đồng nai", "bình dương", "côn đảo"], "nam"), &[], &roads).unwrap();
-        let d = |name| geo.depots.get(geo.provinces.query(&normalized(name)).unwrap());
+        let d = |name| geo.provinces.query(&normalized(name)).unwrap();
         assert_eq!(geo.roads.km(d("bình phước"), d("đồng nai")), Some(Km(110)));
         assert_eq!(geo.roads.km(d("đồng nai"), d("bình phước")), Some(Km(110)));
         assert_eq!(geo.roads.km(d("côn đảo"), d("côn đảo")), Some(Km(0)));
@@ -245,21 +231,19 @@ pub(crate) mod tests {
             row(["Hồ Chí Minh", "Quận 7", "Tân Quy"], ["Hồ Chí Minh", "Tân Hưng"]),
         ];
         let geo = Geo::build(&rows(&["Bình Dương", "Hồ Chí Minh", "Hà Nội"], "Nam"), &mapping, &[]).unwrap();
-        let province = |name| geo.provinces.query(&normalized(name)).unwrap();
-        let (bd, hcm, hn) = (province("Bình Dương"), province("TP. Hồ Chí Minh"), province("Hà Nội"));
-        let from_bd = geo.depots.get(bd);
+        let depot = |name| geo.provinces.query(&normalized(name)).unwrap();
+        let (from_bd, from_hcm, from_hn) = (depot("Bình Dương"), depot("TP. Hồ Chí Minh"), depot("Hà Nội"));
+        let (bd, hcm, hn) = (from_bd.legacy, from_hcm.legacy, from_hn.legacy);
         assert_eq!((from_bd.legacy, from_bd.current), (bd, hcm));
-        assert_eq!(geo.depots.get(hn).current, hn); // no row moves it
-        let old = geo.wards.convert(from_bd, normalized("thủ dầu một"), Some(normalized("P. Phú Cường"))).unwrap();
-        assert_eq!(geo.wards.query(hcm, Some(normalized("Thủ Dầu Một"))), Ok((from_bd, old))); // old and new address: one ward, from Bình Dương
-        assert_eq!(geo.wards.query(bd, Some(normalized("Thủ Dầu Một"))), Err(UnknownNewAddressError)); // retired: no new wards
-        let from_hcm = geo.depots.get(hcm);
-        assert!(geo.wards.convert(from_hcm, normalized("Q.1"), Some(normalized("Bến Nghé"))).is_ok()); // "Quận 1" in the file
-        assert_eq!(geo.wards.convert(from_hcm, normalized("Q.1"), None), Err(UnknownWardError));
-        let quan_7 = |old| geo.wards.convert(from_hcm, normalized("Quận 7"), Some(normalized(old))).unwrap();
+        assert_eq!(from_hn.current, hn); // no row moves it
+        let old = geo.wards.convert(from_bd, normalized("thủ dầu một"), normalized("P. Phú Cường")).unwrap();
+        assert_eq!(geo.wards.query(hcm, normalized("Thủ Dầu Một")), Some((from_bd, old))); // old and new address: one ward, from Bình Dương
+        assert_eq!(geo.wards.query(bd, normalized("Thủ Dầu Một")), None); // retired: no new wards
+        assert!(geo.wards.convert(from_hcm, normalized("Q.1"), normalized("Bến Nghé")).is_some()); // "Quận 1" in the file
+        let quan_7 = |old| geo.wards.convert(from_hcm, normalized("Quận 7"), normalized(old)).unwrap();
         let (tan_phong, tan_quy) = (quan_7("Tân Phong"), quan_7("Tân Quy"));
         assert_eq!(tan_phong, tan_quy); // two old wards, one new ward
-        assert_eq!(geo.wards.query(hcm, Some(normalized("Tân Hưng"))), Ok((from_hcm, tan_phong)));
+        assert_eq!(geo.wards.query(hcm, normalized("Tân Hưng")), Some((from_hcm, tan_phong)));
         assert_eq!(geo.provinces.name(hcm), "Hồ Chí Minh");
     }
 

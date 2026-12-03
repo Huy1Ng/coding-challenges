@@ -1,25 +1,20 @@
-/*! Spec 2.2: the input checks, lane, chargeable weight, base fee, surcharge and total, each its own step.
+/*! Spec 2.2, in two stages: `check` (`Order → Checked`: the input checks, the lane, the chargeable weight) and `price` (`Fitted → Priced`: base fee, surcharge and total), each step its own function. Between the two, `route` and `fit` raise NO_ROUTE and TOO_HEAVY, so `price` meets only parcels that fit a hub.
 
-The edge parses a line into an `Order` and judges nothing. `check` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the order date from `CalendarStartDate`, the side of the merger from `Addressing`, a name from `Geo`, the parcel from `Parcel::new`. Each name is looked up when its check comes, so a pre-merger order never reads the mapping. Only the first failing check is printed, so the order is part of the answer.
+The edge parses a line into an `Order` and judges nothing. `check` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the order date from `CalendarStartDate`, the side of the merger from `AddressScheme`, a name from `Geo`, the parcel from `Parcel::new`. Each name is looked up when its check comes, so a pre-merger order never reads the mapping. Only the first failing check is printed, so the order is part of the answer.
 */
 
 use std::fmt;
 use std::num::NonZeroU64;
 
-use quote_utils::name::NormalizedName;
-
 use time::Date;
 
-use super::calendar::{CalendarStartDate, OrderDate};
+use super::calendar::{CalendarStartDate, NoPriceBoardError, OrderDate};
 use super::fees::{Blocks, Fees, Service, SurchargeRate};
-use super::geo::{
-    Address, Addressing, AddressingSchedule, Depot, Format, Geo, Province, UnknownNewAddressError,
-    UnknownProvinceError, UnknownWardError, Ward,
-};
-use super::leg::{Lane, Leg};
-use super::routing::{Routing, RoutingSchedule};
+use super::fit::Fitted;
+use super::geo::{Address, AddressScheme, AddressSchemeSchedule, Depot, Geo};
+use super::routing::Distance;
 use super::vehicle::FuelSchedule;
-use super::{Days, Dong, Grams, InputRejection, Km, Vehicle};
+use super::{Days, Dong, Grams, InputRejection, Lane, Vehicle};
 
 // Every value is exact, or the step says why it is not. The few saturating steps are exact too: each bound is the spec's own answer (nothing over the first block, no step below the reference, the cap). A volume weight past `u64::MAX` grams is `WeightOverflowError`, and a price past `u64::MAX` dong is `MoneyOverflowError`: both fatal, and both raised where they arise.
 
@@ -62,6 +57,12 @@ impl ChargeableGrams {
     pub(crate) fn positive(&self) -> NonZeroU64 {
         let ChargeableGrams(g) = self;
         *g
+    }
+}
+
+impl From<&ChargeableGrams> for Grams {
+    fn from(g: &ChargeableGrams) -> Grams {
+        Grams(g.positive().get())
     }
 }
 
@@ -137,11 +138,13 @@ pub struct Order {
     pub dims: [Field; 3], // length, width, height
 }
 
-/// An order that passed every input check for its date: the order date, the leg and the weight it is charged by. Only `check` makes one. Not `Clone`: `price` consumes it.
+/// An order that passed every input check for its date: the order date, the lane, the depots of its two addresses (the road distance runs between them; the origin's gives the hub), and the weight it is charged by. Only `check` makes one. Not `Clone`: `route` consumes it.
 pub struct Checked {
-    day: OrderDate,
-    leg: Leg,
-    chargeable: ChargeableGrams,
+    pub(super) day: OrderDate,
+    pub(super) lane: Lane,
+    pub(super) origin: Depot,
+    pub(super) destination: Depot,
+    pub(super) chargeable: ChargeableGrams,
 }
 
 /// Why `check` made no `Checked`: a rejection (an output line; the run goes on) or a volume weight past `u64` grams (the run stops). Match it with no wildcard, so neither is taken for the other.
@@ -157,118 +160,101 @@ impl From<InputRejection> for CheckError {
     }
 }
 
-impl From<UnknownWardError> for InputRejection {
-    fn from(_unknown: UnknownWardError) -> InputRejection {
-        InputRejection::UnknownWard
+/// NO_PRICE_BOARD.
+impl From<NoPriceBoardError> for CheckError {
+    fn from(_before: NoPriceBoardError) -> CheckError {
+        CheckError::Rejected(InputRejection::NoPriceBoard)
     }
-}
-
-impl From<UnknownNewAddressError> for InputRejection {
-    fn from(_unknown: UnknownNewAddressError) -> InputRejection {
-        InputRejection::UnknownNewAddress
-    }
-}
-
-/// UNKNOWN_PROVINCE.
-impl From<UnknownProvinceError> for CheckError {
-    fn from(_unknown: UnknownProvinceError) -> CheckError {
-        CheckError::Rejected(InputRejection::UnknownProvince)
-    }
-}
-
-/// The two ends, once the side of the merger is known: the legacy leg is complete here; current ends are looked up last.
-enum Pending {
-    Legacy(Leg),
-    Current,
 }
 
 /** Stage `Order → Checked`: the input checks, in spec order (2.2 step 5): NO_PRICE_BOARD; UNKNOWN_PROVINCE; MISSING_DISTRICT (before the merger only); BAD_WEIGHT; BAD_DIMENSIONS; UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS (from the merger on, `from` first). Each check looks at both ends before the next starts.
 
-The order date is admitted first (`CalendarStartDate::admit`), and the side of the merger is the one in force on it, read here, so a missing district matters before the merger and an unknown ward from it on.
+The order date is admitted first (`CalendarStartDate::admit`), and the address scheme is the one in force on it, read here, so a missing district matters before the merger and an unknown ward from it on. Each scheme's arm runs its checks in its own spec order: the parcel comes after the district before the merger, and before the ward from it on.
 */
 pub fn check(
     start: &CalendarStartDate,
-    addressing: &AddressingSchedule,
+    schemes: &AddressSchemeSchedule,
     geo: &Geo,
     order: Order,
 ) -> Result<Checked, CheckError> {
     let Order { created_at, from, to, weight, dims } = order;
-    let day = start.admit(created_at).ok_or(InputRejection::NoPriceBoard)?;
-    let addressing = addressing.on(Date::from(&day));
-    let (from, to) = ((geo.provinces.query(&from.province)?, from), (geo.provinces.query(&to.province)?, to));
-    let pending = match addressing {
-        Addressing::Legacy => Pending::Legacy(Leg::legacy(geo, legacy(geo, &from)?, legacy(geo, &to)?)),
-        Addressing::Current => Pending::Current,
-    };
-    let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(CheckError::WeightOverflow)?;
-    let leg = match pending {
-        Pending::Legacy(leg) => leg,
-        Pending::Current => Leg::current(geo, current(geo, from)?, current(geo, to)?),
-    };
-    Ok(Checked { day, leg, chargeable })
-}
-
-/// Before the merger: the depot and district; the ward is not read. MISSING_DISTRICT for a new-format address, known or not.
-fn legacy<'a>(geo: &Geo, end: &'a (Province, Address)) -> Result<(Depot, &'a NormalizedName), InputRejection> {
-    let (province, address) = end;
-    let Format::Old { district, .. } = &address.format else {
-        return Err(InputRejection::MissingDistrict);
-    };
-    Ok((geo.depots.get(*province), district))
-}
-
-/// From the merger on: the depot and the new ward. With a district, the province is the depot and the mapping converts the old ward (UNKNOWN_WARD); without, the province's new ward leads to the depot it came from (UNKNOWN_NEW_ADDRESS). The last check, so it takes the end: its names become the lookup keys.
-fn current(geo: &Geo, end: (Province, Address)) -> Result<(Depot, Ward), InputRejection> {
-    let (province, Address { format, .. }) = end;
-    match format {
-        Format::Old { district, ward } => {
-            let depot = geo.depots.get(province);
-            Ok((depot, geo.wards.convert(depot, district, ward)?))
+    let day = start.admit(created_at)?;
+    let scheme = schemes.on(Date::from(&day));
+    let from_depot = geo.provinces.query(from.province()).ok_or(InputRejection::UnknownProvince)?;
+    let to_depot = geo.provinces.query(to.province()).ok_or(InputRejection::UnknownProvince)?;
+    // What differs by scheme: how each address resolves, and what LOCAL compares.
+    let (from_depot, to_depot, same_locality, chargeable) = match scheme {
+        AddressScheme::Legacy => match (&from, &to) {
+            // Before the merger: both old-format; LOCAL compares districts, by name. The ward is not read.
+            (Address::Old { district: from_district, .. }, Address::Old { district: to_district, .. }) => {
+                let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(CheckError::WeightOverflow)?; // BAD_WEIGHT, BAD_DIMENSIONS
+                (from_depot, to_depot, from_district == to_district, chargeable)
+            }
+            _ => return Err(InputRejection::MissingDistrict.into()), // either one new-format
+        },
+        AddressScheme::Current => {
+            // From the merger: each address to its new ward, `from` first. An old-format one keeps its province's depot and converts its ward by the mapping (UNKNOWN_WARD); a new-format one names a new province, and its new ward leads to the depot it came from (UNKNOWN_NEW_ADDRESS). A missing ward is unknown either way. LOCAL compares wards.
+            let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(CheckError::WeightOverflow)?; // BAD_WEIGHT, BAD_DIMENSIONS
+            let (unknown_ward, unknown_new) = (InputRejection::UnknownWard, InputRejection::UnknownNewAddress);
+            let (from_depot, from_ward, to_depot, to_ward) = match from {
+                Address::Old { district, ward, .. } => {
+                    let from_ward =
+                        geo.wards.convert(from_depot, district, ward.ok_or(unknown_ward)?).ok_or(unknown_ward)?;
+                    match to {
+                        Address::Old { district, ward, .. } => {
+                            let to_ward =
+                                geo.wards.convert(to_depot, district, ward.ok_or(unknown_ward)?).ok_or(unknown_ward)?;
+                            (from_depot, from_ward, to_depot, to_ward)
+                        }
+                        Address::New { ward, .. } => {
+                            let (to_depot, to_ward) =
+                                geo.wards.query(to_depot.legacy, ward.ok_or(unknown_new)?).ok_or(unknown_new)?;
+                            (from_depot, from_ward, to_depot, to_ward)
+                        }
+                    }
+                }
+                Address::New { ward, .. } => {
+                    let (from_depot, from_ward) =
+                        geo.wards.query(from_depot.legacy, ward.ok_or(unknown_new)?).ok_or(unknown_new)?;
+                    match to {
+                        Address::Old { district, ward, .. } => {
+                            let to_ward =
+                                geo.wards.convert(to_depot, district, ward.ok_or(unknown_ward)?).ok_or(unknown_ward)?;
+                            (from_depot, from_ward, to_depot, to_ward)
+                        }
+                        Address::New { ward, .. } => {
+                            let (to_depot, to_ward) =
+                                geo.wards.query(to_depot.legacy, ward.ok_or(unknown_new)?).ok_or(unknown_new)?;
+                            (from_depot, from_ward, to_depot, to_ward)
+                        }
+                    }
+                }
+            };
+            (from_depot, to_depot, from_ward == to_ward, chargeable)
         }
-        Format::New { ward } => Ok(geo.wards.query(province, ward)?),
-    }
-}
+    };
 
-// ---- Routing (spec 2.5): by lane before the distance rule starts, by road distance from then
-
-/// The distance a quote went by: none before the distance rule starts, the road distance between the two depots from then.
-#[derive(PartialEq, Eq, Debug)]
-pub enum Distance {
-    ByLane,
-    ByRoad(Km),
-}
-
-/// How the order travels. Private, fields too: only `route` builds one and only `price` reads it, so no other code can pick the vehicle by lane for an order dated once the distance rule has started. Vehicle, extra days and distance come from one branch, so they cannot disagree.
-struct Routed {
-    distance: Distance,
-    vehicle: Vehicle,
-    extra_days: Days,
-}
-
-/// Before the distance rule starts, by lane: the lane's vehicle, no extra days. From then, by road distance between the two depots (NO_ROUTE if none).
-fn route(routing: Routing, leg: &Leg, by_lane: Vehicle) -> Result<Routed, PriceError> {
-    match routing {
-        Routing::ByLane => Ok(Routed { distance: Distance::ByLane, vehicle: by_lane, extra_days: Days(0) }),
-        Routing::ByRoad(by_road) => {
-            let km = leg.km().ok_or(PriceError::NoRoute)?;
-            Ok(Routed {
-                distance: Distance::ByRoad(km),
-                vehicle: by_road.vehicle(km),
-                extra_days: by_road.extra_days(km),
-            })
-        }
-    }
+    // The lane (spec 2.2 step 1), the same tree in both schemes; the scheme picks the provinces.
+    let (from_province, to_province) = (scheme.province(from_depot), scheme.province(to_depot));
+    let lane = if from_province != to_province {
+        if from_province.region() == to_province.region() { Lane::SameRegion } else { Lane::CrossRegion }
+    } else if same_locality {
+        Lane::Local
+    } else {
+        Lane::SameProvince
+    };
+    Ok(Checked { day, lane, origin: from_depot, destination: to_depot, chargeable })
 }
 
 // ---- The steps
 
-/// A price past `u64::MAX` dong: no output line could print it. Not a rejection: only broken fees get there, so the run stops, whatever the parcel weighs.
+/// A price past `u64::MAX` dong: no output line could print it. Not a rejection, and no order's fault: `fit` lets no parcel heavier than a hub's daily capacity reach `price`, so only fees.json and capacity.json together can get here, and the run stops. Each step checks its own arithmetic, so the check follows any change to the formula.
 #[derive(PartialEq, Eq, Debug)]
 pub struct MoneyOverflowError;
 
 impl fmt::Display for MoneyOverflowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the price is past 18,446,744,073,709,551,615 dong")
+        f.write_str("fees.json prices this parcel past 18,446,744,073,709,551,615 dong")
     }
 }
 
@@ -278,7 +264,7 @@ impl std::error::Error for MoneyOverflowError {}
 pub fn base_fee(service: &Service, blocks: &Blocks, g: &ChargeableGrams) -> Result<Dong, MoneyOverflowError> {
     let g = g.positive().get();
     let Grams(first) = blocks.first;
-    let over = g.saturating_sub(first);
+    let over = g.saturating_sub(first); // nothing over the first block: none started
     let extra_blocks = over / blocks.extra + u64::from(over % blocks.extra != 0); // started blocks; cannot overflow
     let (Dong(first), Dong(per_extra)) = (service.first_block_fee, service.per_extra_block_fee);
     let extra = per_extra.checked_mul(extra_blocks).ok_or(MoneyOverflowError)?;
@@ -288,8 +274,8 @@ pub fn base_fee(service: &Service, blocks: &Blocks, g: &ChargeableGrams) -> Resu
 /// `rate.per_step` percent of the base per full 1,000 VND that `price` is above `from`, capped at `rate.cap`, rounded down. Past `u64::MAX` only when the cap is above 100%.
 pub fn surcharge(base: Dong, price: Dong, from: Dong, rate: &SurchargeRate) -> Result<Dong, MoneyOverflowError> {
     let (Dong(base), Dong(price), Dong(from)) = (base, price, from);
-    let steps = price.saturating_sub(from) / FUEL_STEP;
-    let percent = steps.saturating_mul(u64::from(rate.per_step)).min(u64::from(rate.cap));
+    let steps = price.saturating_sub(from) / FUEL_STEP; // below the reference: no step
+    let percent = steps.saturating_mul(u64::from(rate.per_step)).min(u64::from(rate.cap)); // the cap is the answer past it
     let (hundreds, rest) = (base / 100, base % 100); // base × percent / 100, exactly, without a wider type
     let share = hundreds.checked_mul(percent).ok_or(MoneyOverflowError)?;
     share.checked_add(rest * percent / 100).map(Dong).ok_or(MoneyOverflowError) // rest < 100 and percent ≤ cap, a `u32`: cannot overflow
@@ -335,65 +321,35 @@ impl From<RoundedTotal> for Dong {
     }
 }
 
-/// Everything worked out from the order, before TOO_HEAVY. Opaque outside the core: only `price` builds one, and `dispatch::dispatch` consumes it. Not `Clone`: one checked, one priced, one quote.
+/// A fitted order with its price and its days to add. Opaque outside the core: only `price` builds one, and `dispatch::dispatch` consumes it. Not `Clone`: one checked, one priced, one quote.
 #[derive(Debug)]
 pub struct Priced {
-    pub(super) lane: Lane,
-    pub(super) distance: Distance,
-    pub(super) vehicle: Vehicle,
-    pub(super) origin: Depot, // its province or region gives the hub
     pub(super) day: OrderDate,
+    pub(super) lane: Lane,
     pub(super) chargeable: ChargeableGrams,
+    pub(super) distance: Distance,
     pub(super) price: Price,
     pub(super) transit: Days,    // the lane's
     pub(super) extra_days: Days, // for distance, added after `transit`
+    pub(super) vehicle: Vehicle,
+    pub(super) origin: Depot, // its province or region gives the hub
 }
 
-/// Why `price` made no `Priced`: NO_ROUTE (an output line), or a price past `u64::MAX` (the run stops).
-#[derive(PartialEq, Eq, Debug)]
-pub enum PriceError {
-    NoRoute,
-    MoneyOverflow(MoneyOverflowError),
-}
-
-impl From<MoneyOverflowError> for PriceError {
-    fn from(e: MoneyOverflowError) -> Self {
-        PriceError::MoneyOverflow(e)
-    }
-}
-
-/// Stage `Checked → Priced`: spec 2.2 and 2.5, one line per step. Pure. Reads the fuel prices and the routing in force on the order's own day. Rejects with NO_ROUTE; a price past `u64::MAX` stops the run.
-pub fn price(
-    fees: &Fees,
-    fuel: &FuelSchedule,
-    routing: &RoutingSchedule,
-    checked: Checked,
-) -> Result<Priced, PriceError> {
-    let Checked { day, leg, chargeable } = checked;
-    let (fuel, routing) = (fuel.on(&day), routing.on(Date::from(&day)));
-    let lane = leg.lane();
+/// Stage `Fitted → Priced`: spec 2.2 steps 2 to 4, one line per step. Pure. Raises no reason: every reason comes before it. A price past `u64::MAX` dong stops the run. Reads the fuel prices in force on the order's own day.
+pub fn price(fees: &Fees, fuel: &FuelSchedule, fitted: Fitted) -> Result<Priced, MoneyOverflowError> {
+    let Fitted { day, lane, chargeable, distance, vehicle, extra_days, origin } = fitted;
     let service = fees.lanes.get(lane);
-    let Routed { distance, vehicle, extra_days } = route(routing, &leg, service.vehicle)?;
     let base = base_fee(service, &fees.blocks, &chargeable)?; // step 2
-    let surcharge = surcharge(base, fuel.of(vehicle), fees.surcharge_from.of(vehicle), &fees.surcharge)?; // step 3
+    let surcharge = surcharge(base, fuel.on(&day).of(vehicle), fees.surcharge_from.of(vehicle), &fees.surcharge)?; // step 3
     let price = Price::new(base, surcharge)?; // step 4
-    Ok(Priced {
-        lane,
-        distance,
-        vehicle,
-        origin: leg.origin(),
-        day,
-        chargeable,
-        price,
-        transit: service.transit_days,
-        extra_days,
-    })
+    Ok(Priced { day, lane, chargeable, distance, price, transit: service.transit_days, extra_days, vehicle, origin })
 }
 
 #[cfg(test)]
 mod tests {
 
     use super::*;
+    use crate::Vehicle;
 
     fn n(x: u64) -> NonZeroU64 {
         NonZeroU64::new(x).unwrap()

@@ -31,7 +31,7 @@ impl Days {
 
 // ---- The calendar start date
 
-/// The day the calendar starts, for the whole run: the date of the first fuel prices (before it, NO_PRICE_BOARD). Every schedule has a value from it on: capacity's first board is in force from the beginning of time (spec 2.1 promises it is posted by then), and addressing and routing have a value on every day. Only `new` makes one.
+/// The day the calendar starts, for the whole run: the date of the first fuel prices (before it, NO_PRICE_BOARD). Every schedule has a value from it on: capacity's first board is in force from the beginning of time (spec 2.1 promises it is posted by then), and the address scheme and routing have a value on every day. Only `new` makes one.
 #[derive(Debug)]
 pub struct CalendarStartDate(Date);
 
@@ -41,14 +41,21 @@ impl CalendarStartDate {
         CalendarStartDate(fuel.start())
     }
 
-    /// `day` as an order date: on or after the start; `None` before it, so NO_PRICE_BOARD.
-    pub fn admit(&self, day: Date) -> Option<OrderDate> {
+    /// `day` as an order date: on or after the start; before it, `NoPriceBoardError`.
+    pub fn admit(&self, day: Date) -> Result<OrderDate, NoPriceBoardError> {
         let CalendarStartDate(start) = self;
-        (day >= *start).then_some(OrderDate(day))
+        if day < *start {
+            return Err(NoPriceBoardError);
+        }
+        Ok(OrderDate(day))
     }
 }
 
-/// The day an order was placed (`created_at`), on or after the calendar start date: it picks the fuel prices, the routing and the addressing, and the walk for room starts on it. Only `CalendarStartDate::admit` makes one, so every schedule has a value on it and on every later day.
+/// The day is before the first fuel prices: NO_PRICE_BOARD.
+#[derive(PartialEq, Eq, Debug)]
+pub struct NoPriceBoardError;
+
+/// The day an order was placed (`created_at`), on or after the calendar start date: it picks the fuel prices, the routing and the address scheme, and the walk for room starts on it. Only `CalendarStartDate::admit` makes one, so every schedule has a value on it and on every later day.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct OrderDate(Date);
 
@@ -74,11 +81,6 @@ impl From<OrderDate> for Date {
     }
 }
 
-/// The day after `day`.
-pub fn next(day: Date) -> Result<Date, OutOfCalendarError> {
-    day.next_day().ok_or(OutOfCalendarError)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,7 +89,7 @@ mod tests {
     #[test]
     fn an_order_before_the_starting_date_is_not_admitted() {
         let start = CalendarStartDate(date!(2025 - 06 - 26));
-        assert_eq!(start.admit(date!(2025 - 06 - 25)), None);
-        assert_eq!(start.admit(date!(2025 - 06 - 26)).map(Date::from), Some(date!(2025 - 06 - 26)));
+        assert_eq!(start.admit(date!(2025 - 06 - 25)), Err(NoPriceBoardError));
+        assert_eq!(start.admit(date!(2025 - 06 - 26)).map(Date::from), Ok(date!(2025 - 06 - 26)));
     }
 }

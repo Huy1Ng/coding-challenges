@@ -1,21 +1,20 @@
-/*! Spec 2.3, dispatch: the last stage, `Priced → Quote`: the order's hub checks TOO_HEAVY and finds the first day the parcel fits (`hub`), the promise is added, and only then is the room taken.
+/*! Spec 2.3, dispatch: the last stage, `Priced → Quote`: the first day the parcel fits in its hubs (`hub`), the promise, and only then is the room taken. TOO_HEAVY, the check before it, is `fit`'s.
 
-The hubs are the one piece of state a run changes. The core keeps none of its own: the caller owns the `Hubs` and lends them, `&mut`, to this one stage, so the signature says which step changes state and every other stage is plainly pure.
+The hubs are the one piece of state a run changes. The core keeps none of its own: the caller owns the `Hubs` and lends them, `&mut`, to `dispatch` alone, so the signature says which step changes state and every other stage is plainly pure.
 */
 
 use time::Date;
 
-use super::Days;
 use super::calendar::OutOfCalendarError;
-use super::geo::AddressingSchedule;
+use super::geo::AddressSchemeSchedule;
 use super::hub::{CapacitySchedule, Hubs, UnlistedHubError};
-use super::leg::Lane;
-use super::pricing::{ChargeableGrams, Distance, Price, Priced};
+use super::pricing::{ChargeableGrams, Price, Priced};
+use super::routing::Distance;
+use super::{Days, Lane};
 
-/// Why `dispatch` made no `Quote`: TOO_HEAVY (an output line), or the run stops: a hub with no room listed in capacity.json, or a pickup or promised day past the calendar.
+/// Why `dispatch` made no `Quote`; either way the run stops. A hub the walk reaches that capacity.json does not list (spec 2.1 broken), or a pickup or promised day past the calendar.
 #[derive(PartialEq, Eq, Debug)]
 pub enum DispatchError {
-    TooHeavy,
     UnlistedHub(UnlistedHubError),
     OutOfCalendar(OutOfCalendarError),
 }
@@ -32,18 +31,18 @@ impl From<OutOfCalendarError> for DispatchError {
     }
 }
 
-/** Stage `Priced → Quote`: finds room in the order's hub, in arrival order (`hub::Hubs::find`, which rejects TOO_HEAVY first; `capacity` gives the rooms and `addressing` the hub of each day), adds the promise (the pickup plus transit, plus any extra days for distance), then takes the room.
+/** Stage `Priced → Quote`: finds room in the order's hubs, in arrival order (`hub::Hubs::find`; `capacity` gives each hub's daily capacity and `schemes` the hub of each day), adds the promise (the pickup plus transit, plus any extra days for distance), then takes the room.
 
-All or nothing: every way it fails comes before the take, so a `DispatchError` leaves the hubs as they were. `OutOfCalendarError` is a machine error, not a rejection: the pickup or promised day lies past year 9999.
+All or nothing: every way it fails comes before the take, so an error leaves the hubs as they were. Neither error is a rejection: an unlisted hub breaks spec 2.1, and a pickup or promised day past year 9999 is a machine limit.
 */
 pub fn dispatch(
     hubs: &mut Hubs,
     capacity: &CapacitySchedule,
-    addressing: &AddressingSchedule,
+    schemes: &AddressSchemeSchedule,
     priced: Priced,
 ) -> Result<Quote, DispatchError> {
-    let Priced { lane, distance, vehicle, origin, day, chargeable, price, transit, extra_days } = priced;
-    let slot = hubs.find(capacity, addressing, vehicle, origin, &chargeable, day)?; // takes nothing
+    let Priced { day, lane, chargeable, distance, price, transit, extra_days, vehicle, origin } = priced;
+    let slot = hubs.find(capacity, schemes, vehicle, origin, &chargeable, day)?; // takes nothing
     let promised = slot.pickup().promise(transit, extra_days)?; // a failure drops the slot: still nothing taken
     let pickup = slot.take();
     Ok(Quote { lane, chargeable, price, distance, pickup, promised })

@@ -6,9 +6,8 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::text::Ymd;
-use quote_core::leg::Lane;
-use quote_core::pricing::Distance;
-use quote_core::{Dong, Grams, InputRejection, Km, Quote, Rejection};
+use quote_core::routing::Distance;
+use quote_core::{Dong, Grams, InputRejection, Km, Lane, Quote, Rejection};
 
 /// One JSON line, keys in the spec's order, without its newline: `Ok` prints `"status": "quoted"`. The last stop for the outcome, so it is consumed.
 pub fn line(id: &str, outcome: Result<Quote, Rejection>, duplicate: bool) -> String {

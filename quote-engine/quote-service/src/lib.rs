@@ -26,7 +26,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::load::DataFolder;
 use crate::raw::RawOrder;
 use crate::record::Record;
-use crate::text::Ymd;
 use quote_core::geo::Geo;
 use quote_core::hub::{Hubs, UnlistedHubError};
 use quote_core::pricing::Order;
@@ -123,10 +122,10 @@ impl<R: Record> Engine<R> {
     }
 }
 
-/// The core checks, prices and dispatches, taking room in `hubs` only for a quote. A rejection is an output line; an unanswerable order (a volume weight past `u64` grams, a day past the calendar, a hub with no capacity in capacity.json, a price past `u64::MAX` dong) is an error. Either way an error took no room.
+/// The core checks, routes, fits, prices and dispatches, taking room in `hubs` only for a quote. A rejection is an output line; an unanswerable order (a volume weight past `u64` grams, a day past the calendar, an origin with no hub in capacity.json, a price past `u64::MAX` dong) is an error. Either way an error took no room.
 fn evaluate(data: &DataFolder, hubs: &mut Hubs, order: Order) -> Result<Result<Quote, Rejection>> {
-    let DataFolder { fees, start, fuel, addressing, routing, capacity, geo } = data;
-    match quote_core::quote(fees, start, fuel, addressing, routing, capacity, geo, hubs, order) {
+    let DataFolder { fees, start, fuel, schemes, routing, capacity, geo } = data;
+    match quote_core::quote(fees, start, fuel, schemes, routing, capacity, geo, hubs, order) {
         Ok(quote) => Ok(Ok(quote)),
         Err(QuoteError::Rejected(r)) => Ok(Err(r)), // NO_PRICE_BOARD … TOO_HEAVY
         Err(QuoteError::Unanswerable(e)) => Err(unanswerable(e, geo)),
@@ -139,10 +138,8 @@ fn unanswerable(e: UnanswerableError, geo: &Geo) -> anyhow::Error {
         UnanswerableError::OutOfCalendar(e) => e.into(),
         UnanswerableError::WeightOverflow(e) => e.into(),
         UnanswerableError::MoneyOverflow(e) => e.into(),
-        UnanswerableError::UnlistedHub(UnlistedHubError { hub, day }) => anyhow!(
-            "{} has no capacity in capacity.json on {} (spec 2.1: orders only use hubs that are in the file)",
-            hub.name(geo),
-            Ymd(day)
-        ),
+        UnanswerableError::UnlistedHub(UnlistedHubError { hub }) => {
+            anyhow!("{} is not in capacity.json (spec 2.1: orders only use hubs that are in the file)", hub.name(geo))
+        }
     }
 }

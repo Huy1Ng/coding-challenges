@@ -1,65 +1,54 @@
-/*! `Geo`'s tables, in two types. A `TableBuilder` only takes rows: `insert`, then `finish`. A `Table` only answers: by key (the lookups that can miss) or by id (cannot miss). Builders build, consumers consume; private to `geo`, so no id exists without its row.
+/*! `Geo`'s tables, in two types. A `TableBuilder` only takes rows: `insert` or `insert_or_first`, then `finish`. A `Table` only answers: by key (the lookups that can miss) or by id (cannot miss). Builders build, consumers consume; private to `geo`, so no id exists without its row.
  */
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::marker::PhantomData;
-use std::num::TryFromIntError;
 use std::ops::Index;
 
-/// An id that indexes one `Table`. Only `TableBuilder::insert` calls `new`.
+/// An id that indexes one `Table`: the row's position. Only `TableBuilder` calls `new`.
 pub(super) trait Id: Copy {
-    /// Fails past the last id the type's width holds.
-    fn new(i: usize) -> Result<Self, TryFromIntError>;
+    fn new(i: usize) -> Self;
     fn index(self) -> usize;
 }
 
-/// What a builder does with a key it already holds.
+/// `insert` found the key already there: provinces.json names a province twice.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum OnDuplicate {
-    /// A second row of the key is an error: provinces.json names each province once.
-    Refuse,
-    /// The first row stands, and the second gets its id: the spec's mapping is a function, the first row for a key wins (several old wards become one new ward).
-    KeepFirst,
-}
-
-/// Why a builder took no row. The load stops; the table's name says where.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum InsertError {
-    DuplicatedRow(&'static str),
-    TooManyRows(&'static str),
-}
+pub(super) struct DuplicatedRowError;
 
 /// Takes rows, each under a key, and nothing else. Becomes a `Table` by `finish`.
 pub(super) struct TableBuilder<K, I, T> {
-    name: &'static str,
-    on_duplicate: OnDuplicate,
     index: HashMap<K, I>,
     rows: Vec<T>,
 }
 
 impl<K: Hash + Eq, I: Id, T> TableBuilder<K, I, T> {
-    pub(super) fn new(name: &'static str, on_duplicate: OnDuplicate) -> Self {
-        TableBuilder { name, on_duplicate, index: HashMap::new(), rows: Vec::new() }
+    pub(super) fn new() -> Self {
+        TableBuilder { index: HashMap::new(), rows: Vec::new() }
     }
 
-    /// Adds the row `row` makes from its new id, under `key`: the only way to mint an id. Returns the id now holding `key`, which under `KeepFirst` may be an earlier row's.
-    pub(super) fn insert(&mut self, key: K, row: impl FnOnce(I) -> T) -> Result<I, InsertError> {
-        if let Some(&id) = self.index.get(&key) {
-            return match self.on_duplicate {
-                OnDuplicate::Refuse => Err(InsertError::DuplicatedRow(self.name)),
-                OnDuplicate::KeepFirst => Ok(id),
-            };
+    /// Adds the row `row` makes from its new id, under `key`, a key the table must not hold yet.
+    pub(super) fn insert(&mut self, key: K, row: impl FnOnce(I) -> T) -> Result<I, DuplicatedRowError> {
+        if self.index.contains_key(&key) {
+            return Err(DuplicatedRowError);
         }
-        let id = I::new(self.rows.len()).map_err(|_| InsertError::TooManyRows(self.name))?;
+        Ok(self.insert_or_first(key, row))
+    }
+
+    /// The id holding `key`: an earlier row's if there is one (the first row for a key wins: the spec's mapping is a function, so several old wards become one new ward), else a new row's, made by `row`.
+    pub(super) fn insert_or_first(&mut self, key: K, row: impl FnOnce(I) -> T) -> I {
+        if let Some(&id) = self.index.get(&key) {
+            return id;
+        }
+        let id = I::new(self.rows.len());
         self.rows.push(row(id));
         self.index.insert(key, id);
-        Ok(id)
+        id
     }
 
     pub(super) fn finish(self) -> Table<K, I, T> {
-        let TableBuilder { index, rows, .. } = self;
+        let TableBuilder { index, rows } = self;
         Table { index, rows, id: PhantomData }
     }
 }

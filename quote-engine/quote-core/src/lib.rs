@@ -1,32 +1,35 @@
 /*! The functional core: no IO. The data's own tables live here (`geo::Geo`), kept as the files spell them; names are looked up as `NormalizedName`s (spec 2.2, `quote_utils::name`), and every value owns what it holds. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`dispatch(&mut Hubs, ..)`): the caller owns the state and lends it; reaching outside the arguments is not.
 
-The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`vehicle::FuelSchedule`), addressing (`geo::AddressingSchedule`), routing (`routing::RoutingSchedule`), and each hub's daily room (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). Orders start on a day every schedule covers (`calendar::CalendarStartDate`), so on an order's day none is missing.
+The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`vehicle::FuelSchedule`), the address scheme (`geo::AddressSchemeSchedule`), routing (`routing::RoutingSchedule`), and each hub's daily capacity (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). Orders start on a day every schedule covers (`calendar::CalendarStartDate`), so on an order's day none is missing.
 
-Each stage is a spec verb, and its function is named after it: `pricing::check` (`Order → Checked`), `pricing::price` (`Checked → Priced`), `dispatch::dispatch` (`Priced → Quote`). Each fails with an error named after it too (`CheckError`, `PriceError`, `DispatchError`). This file is the entry point: it re-exports the stages and chains them in `quote`, so the story reads in one place.
+Each stage is a verb, and its function is named after it: `pricing::check` (`Order → Checked`), `routing::route` (`Checked → Routed`), `fit::fit` (`Routed → Fitted`), `pricing::price` (`Fitted → Priced`), `dispatch::dispatch` (`Priced → Quote`). A stage fails with an error named after it (`CheckError`, `FitError`, `DispatchError`) or after its one cause (`NoRouteError`, `MoneyOverflowError`). This file is the entry point: it re-exports the stages and chains them in `quote`, so the story reads in one place.
 */
 #![forbid(unsafe_code)]
 
 pub mod calendar;
 pub mod dispatch;
 pub mod fees;
+pub mod fit;
 pub mod geo;
 pub mod hub;
-pub mod leg;
 pub mod pricing;
 pub mod routing;
 pub mod vehicle;
 
 pub use dispatch::{Quote, dispatch};
+pub use fit::fit;
 pub use pricing::{check, price};
+pub use routing::route;
 pub use vehicle::Vehicle;
 
 use calendar::{CalendarStartDate, OutOfCalendarError};
 use dispatch::DispatchError;
 use fees::Fees;
-use geo::{AddressingSchedule, Geo};
+use fit::FitError;
+use geo::{AddressSchemeSchedule, Geo};
 use hub::{CapacitySchedule, Hubs, UnlistedHubError};
-use pricing::{CheckError, MoneyOverflowError, Order, PriceError, WeightOverflowError};
-use routing::RoutingSchedule;
+use pricing::{CheckError, MoneyOverflowError, Order, WeightOverflowError};
+use routing::{NoRouteError, RoutingSchedule};
 use vehicle::FuelSchedule;
 
 /* The shared vocabulary. Each unit is its own type, so a signature that takes `Grams` rejects `Dong`. The field is public: any number is a valid amount, and a body that mixes units unpacks them on purpose (`let Grams(g) = ..`).
@@ -49,7 +52,16 @@ pub struct Days(pub u32);
 /// A ratio, not a unit.
 pub type Percent = u32;
 
-/// Why an order is rejected: all nine reasons, in spec check order, grouped by the stage that raises them. A business answer, not a failure: it becomes an output line. Each stage's error holds only its own: the input seven (`check`), NO_ROUTE (`price`), TOO_HEAVY (`dispatch`, beside the rooms it reads).
+/// How an order's two addresses relate (spec 2.2 step 1). `pricing::check` works it out, in the provinces and by the locality (district or ward) of the order date's address scheme; the fees, the vehicle before the distance rule, and the transit time follow from it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lane {
+    Local,
+    SameProvince,
+    SameRegion,
+    CrossRegion,
+}
+
+/// Why an order is rejected: all nine reasons, in spec check order, grouped by the stage that raises them. A business answer, not a failure: it becomes an output line. Each stage's error holds only its own: the input seven (`check`), NO_ROUTE (`route`), TOO_HEAVY (`fit`, beside the capacity it reads).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rejection {
     Input(InputRejection),
@@ -69,7 +81,7 @@ pub enum InputRejection {
     UnknownNewAddress,
 }
 
-// ---- The flow: Order → Checked → Priced → Quote, one stage per step
+// ---- The flow: Order → Checked → Routed → Fitted → Priced → Quote, one stage per step
 
 /// Why `quote` made no quote: a business answer (a rejection: an output line) or no answer at all (unanswerable). The variants keep the two apart, so neither is taken for the other. Either way nothing changed: `dispatch` takes room only for a quote. What to do next is the caller's: the core says what happened, not whether to stop.
 #[derive(PartialEq, Eq, Debug)]
@@ -78,7 +90,7 @@ pub enum QuoteError {
     Unanswerable(UnanswerableError),
 }
 
-/// No output line would be right: a mechanical limit (a weight or price past `u64`, a day past the calendar) or a broken assumption (spec 2.1: an order's hub is in capacity.json). Not a rejection, which is an answer. Each kind keeps its own type; this only gathers them.
+/// No output line would be right: a mechanical limit (a volume weight or price past `u64`, a day past the calendar) or a broken assumption (spec 2.1: an order's hub is in capacity.json). Not a rejection, which is an answer. Each kind keeps its own type; this only gathers them.
 #[derive(PartialEq, Eq, Debug)]
 pub enum UnanswerableError {
     OutOfCalendar(OutOfCalendarError),
@@ -96,26 +108,38 @@ impl From<CheckError> for QuoteError {
     }
 }
 
-impl From<PriceError> for QuoteError {
-    fn from(e: PriceError) -> QuoteError {
+/// NO_ROUTE.
+impl From<NoRouteError> for QuoteError {
+    fn from(_none: NoRouteError) -> QuoteError {
+        QuoteError::Rejected(Rejection::NoRoute)
+    }
+}
+
+impl From<FitError> for QuoteError {
+    fn from(e: FitError) -> QuoteError {
         match e {
-            PriceError::NoRoute => QuoteError::Rejected(Rejection::NoRoute),
-            PriceError::MoneyOverflow(e) => QuoteError::Unanswerable(UnanswerableError::MoneyOverflow(e)),
+            FitError::TooHeavy => QuoteError::Rejected(Rejection::TooHeavy),
+            FitError::UnlistedHub(e) => QuoteError::Unanswerable(UnanswerableError::UnlistedHub(e)),
         }
+    }
+}
+
+impl From<MoneyOverflowError> for QuoteError {
+    fn from(e: MoneyOverflowError) -> QuoteError {
+        QuoteError::Unanswerable(UnanswerableError::MoneyOverflow(e))
     }
 }
 
 impl From<DispatchError> for QuoteError {
     fn from(e: DispatchError) -> QuoteError {
         match e {
-            DispatchError::TooHeavy => QuoteError::Rejected(Rejection::TooHeavy),
             DispatchError::UnlistedHub(e) => QuoteError::Unanswerable(UnanswerableError::UnlistedHub(e)),
             DispatchError::OutOfCalendar(e) => QuoteError::Unanswerable(UnanswerableError::OutOfCalendar(e)),
         }
     }
 }
 
-/// The whole flow for one order; each step raises its own reasons, in spec order. `check` admits the order's day, and it travels inside the order (`Checked`, then `Priced`); the schedules are borrowed, so each stage looks up what is in force on that day itself, and no stage can be handed another day's value. Only `dispatch` takes `hubs`: every step before it is pure.
+/// The whole flow for one order; each step raises its own reasons, in spec order. `check` admits the order's day, and it travels inside the order from stage to stage; the schedules are borrowed, so each stage looks up what is in force on that day itself, and no stage can be handed another day's value. Only `dispatch` takes `hubs`: every step before it is pure.
 #[expect(
     clippy::too_many_arguments,
     reason = "each schedule is its own argument, so the signature lists what the flow reads"
@@ -124,16 +148,18 @@ pub fn quote(
     fees: &Fees,
     start: &CalendarStartDate,
     fuel: &FuelSchedule,
-    addressing: &AddressingSchedule,
+    schemes: &AddressSchemeSchedule,
     routing: &RoutingSchedule,
     capacity: &CapacitySchedule,
     geo: &Geo,
     hubs: &mut Hubs,
     order: Order,
 ) -> Result<Quote, QuoteError> {
-    let checked = check(start, addressing, geo, order)?; // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
-    let priced = price(fees, fuel, routing, checked)?; // NO_ROUTE
-    Ok(dispatch(hubs, capacity, addressing, priced)?) // TOO_HEAVY
+    let checked = check(start, schemes, geo, order)?; // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
+    let routed = route(fees, routing, geo, checked)?; // NO_ROUTE
+    let fitted = fit(capacity, schemes, routed)?; // TOO_HEAVY
+    let priced = price(fees, fuel, fitted)?;
+    Ok(dispatch(hubs, capacity, schemes, priced)?)
 }
 
 /// A name as a test's literal, normalised: what the edge hands over for an input name.
@@ -151,8 +177,8 @@ mod tests {
 
     use super::*;
     use fees::{Blocks, Lanes, Service, SurchargeRate};
+    use geo::Address;
     use geo::build::{MappingRow, ProvinceRow};
-    use geo::{Address, Format};
     use hub::Capacity;
     use pricing::Field;
     use routing::ByRoad;
@@ -180,14 +206,14 @@ mod tests {
         ];
         let geo = Geo::build(&provinces, &mapping, &[]).unwrap(); // Bình Dương joins Hồ Chí Minh; no roads
         let (binh_duong, ho_chi_minh) = (
-            geo.provinces.query(&normalized("Bình Dương")).unwrap(),
-            geo.provinces.query(&normalized("Hồ Chí Minh")).unwrap(),
+            geo.provinces.query(&normalized("Bình Dương")).unwrap().legacy,
+            geo.provinces.query(&normalized("Hồ Chí Minh")).unwrap().legacy,
         );
         let prices = FuelPrices { petrol: Dong(21_507), diesel: Dong(19_707) };
         let fuel = FuelSchedule::collect((date!(2025 - 06 - 26), prices), []).unwrap();
         let by_road = ByRoad::new(Km(100), NonZeroU32::new(200).unwrap());
         let routing = RoutingSchedule::new(date!(2025 - 09 - 01), by_road);
-        let addressing = AddressingSchedule::new(date!(2025 - 07 - 01));
+        let schemes = AddressSchemeSchedule::new(date!(2025 - 07 - 01));
         let service = |first, extra, vehicle, transit| Service {
             first_block_fee: Dong(first),
             per_extra_block_fee: Dong(extra),
@@ -205,29 +231,33 @@ mod tests {
             surcharge_from: FuelPrices { petrol: Dong(20_000), diesel: Dong(18_000) },
             surcharge: SurchargeRate { per_step: 3, cap: 15 },
         };
-        let mut rooms = Capacity::builder();
-        rooms.motorbike(binh_duong, Grams(60_000)).unwrap();
-        rooms.motorbike(ho_chi_minh, Grams(60_000)).unwrap();
-        rooms.truck(binh_duong.region(), Grams(500_000)).unwrap();
-        let capacity = CapacitySchedule::collect((date!(2025 - 06 - 01), rooms.finish()), []).unwrap(); // one entry, in force from before the fuel prices
+        let mut board = Capacity::builder();
+        board.motorbike(binh_duong, Grams(60_000)).unwrap();
+        board.motorbike(ho_chi_minh, Grams(60_000)).unwrap();
+        board.truck(binh_duong.region(), Grams(500_000)).unwrap();
+        let capacity = CapacitySchedule::collect((date!(2025 - 06 - 01), board.finish()), []).unwrap(); // one board, in force from before the fuel prices
         let start = CalendarStartDate::new(&fuel); // 06-26: the first fuel prices
         let mut hubs = Hubs::default();
 
         // The order, as the edge builds it from JSON: names normalised, nothing looked up. Before the merger no check reads the wards.
-        let end = |province, district, ward| Address {
-            province: normalized(province),
-            format: Format::Old { district: normalized(district), ward: Some(normalized(ward)) },
-        };
         let order = Order {
             created_at: date!(2025 - 06 - 30),
-            from: end("Bình Dương", "Thủ Dầu Một", "Phú Cường"),
-            to: end("TP Hồ Chí Minh", "Q.1", "Bến Nghé"), // another district
+            from: Address::Old {
+                province: normalized("Bình Dương"),
+                district: normalized("Thủ Dầu Một"),
+                ward: Some(normalized("Phú Cường")),
+            },
+            to: Address::Old {
+                province: normalized("TP Hồ Chí Minh"),
+                district: normalized("Q.1"), // another district
+                ward: Some(normalized("Bến Nghé")),
+            },
             weight: Field::Positive(NonZeroU64::new(1500).unwrap()),
             dims: [Field::Absent, Field::Absent, Field::Absent],
         };
 
-        let quote = quote(&fees, &start, &fuel, &addressing, &routing, &capacity, &geo, &mut hubs, order).unwrap();
-        assert_eq!(quote.lane, leg::Lane::SameRegion); // two provinces, one region
+        let quote = quote(&fees, &start, &fuel, &schemes, &routing, &capacity, &geo, &mut hubs, order).unwrap();
+        assert_eq!(quote.lane, Lane::SameRegion); // two provinces, one region
         assert_eq!(quote.price, pricing::Price::new(Dong(35_000), Dong(1_050)).unwrap()); // 30,000 + one extra block; diesel 19,707: one step of 3%
         assert_eq!(Dong::from(quote.price.total()), Dong(36_000));
         assert_eq!(
