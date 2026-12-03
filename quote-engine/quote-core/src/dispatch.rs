@@ -56,7 +56,7 @@ pub struct Quote {
     pub price: Price,
     pub distance: Distance,
     pub pickup: PickupDate,
-    pub promised: PromisedDeliveryDate,
+    pub promised: PromisedDate,
 }
 
 /// The day an order is picked up: the first day from its order date on with room in its hub. A hub makes one (`new`) on the day it took that room; it reads as a `Date` (`From`), never the other way.
@@ -65,7 +65,7 @@ pub struct PickupDate(Date);
 
 /// The day a parcel is promised to arrive: its pickup, plus transit, plus any extra days for distance. Only `PickupDate::promise` makes one; it reads as a `Date` (`From`), never the other way.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct PromisedDeliveryDate(Date);
+pub struct PromisedDate(Date);
 
 impl PickupDate {
     /// For a hub only: `day` is the day its room was taken.
@@ -74,9 +74,9 @@ impl PickupDate {
     }
 
     /// The pickup plus transit, then plus the extra days for distance.
-    fn promise(&self, transit: Days, extra_days: Days) -> Result<PromisedDeliveryDate, OutOfCalendarError> {
+    fn promise(&self, transit: Days, extra_days: Days) -> Result<PromisedDate, OutOfCalendarError> {
         let PickupDate(day) = self;
-        Ok(PromisedDeliveryDate(extra_days.after(transit.after(*day)?)?))
+        Ok(PromisedDate(extra_days.after(transit.after(*day)?)?))
     }
 }
 
@@ -87,9 +87,9 @@ impl From<PickupDate> for Date {
     }
 }
 
-impl From<PromisedDeliveryDate> for Date {
-    fn from(promised: PromisedDeliveryDate) -> Date {
-        let PromisedDeliveryDate(day) = promised;
+impl From<PromisedDate> for Date {
+    fn from(promised: PromisedDate) -> Date {
+        let PromisedDate(day) = promised;
         day
     }
 }
