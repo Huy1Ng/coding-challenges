@@ -31,7 +31,7 @@ impl Days {
 
 // ---- The calendar start date
 
-/// The day the calendar starts, for the whole run: the date of the first fuel board (before it, NO_PRICE_BOARD). Every schedule has a value from it on: capacity's first board is in force from the beginning of time (spec 2.1 promises it is posted by then), and the address scheme and routing have a value on every day. Only `new` makes one.
+/// The day the calendar starts, for the whole run: the date of the first fuel board (before it, NO_PRICE_BOARD). Every schedule has a value from it on: capacity's first board is in force from the beginning of time (spec 2.1 promises it is posted by then), the address scheme and the distance rule are decided on every day. Only `new` makes one.
 #[derive(Debug)]
 pub struct CalendarStartDate(Date);
 
@@ -55,7 +55,7 @@ impl CalendarStartDate {
 #[derive(PartialEq, Eq, Debug)]
 pub struct NoPriceBoardError;
 
-/// The day an order was placed (`created_at`), on or after the calendar start date: it picks the fuel prices, the routing and the address scheme, and the walk for room starts on it. Only `CalendarStartDate::admit` makes one, so every schedule has a value on it and on every later day.
+/// The day an order was placed (`created_at`), on or after the calendar start date: it picks the fuel prices, the address scheme and whether the distance rule applies, and the walk for room starts on it. Only `CalendarStartDate::admit` makes one, so every schedule has a value on it and on every later day.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct OrderDate(Date);
 

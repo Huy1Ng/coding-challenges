@@ -10,8 +10,8 @@ use super::geo::Depot;
 use super::hub::{CapacitySchedule, Hub, UnlistedHubError};
 use super::merger::{AddressScheme, MergerDate};
 use super::pricing::ChargeableGrams;
-use super::routing::{Distance, Routed};
-use super::{Days, Grams, Lane, Vehicle};
+use super::routing::Routed;
+use super::{Days, Grams, Km, Lane, Vehicle};
 
 /// Why `fit` made no `Fitted`: TOO_HEAVY (an output line), or the run stops: the order's origin has no hub in capacity.json.
 #[derive(PartialEq, Eq, Debug)]
@@ -32,7 +32,7 @@ pub struct Fitted {
     pub(super) day: OrderDate,
     pub(super) lane: Lane,
     pub(super) chargeable: ChargeableGrams,
-    pub(super) distance: Distance,
+    pub(super) distance: Option<Km>,
     pub(super) vehicle: Vehicle,
     pub(super) extra_days: Days,
     pub(super) origin: Depot, // its province or region gives the hub

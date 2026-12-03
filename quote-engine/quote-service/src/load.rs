@@ -20,7 +20,7 @@ use quote_core::geo::build::{MappingRow, ProvinceRow, Road};
 use quote_core::geo::{Geo, Province, Region};
 use quote_core::hub::{CapacityBoard, CapacitySchedule};
 use quote_core::merger::MergerDate;
-use quote_core::routing::{ByRoad, RoutingSchedule};
+use quote_core::routing::DistanceRule;
 use quote_core::vehicle::{FuelBoard, FuelPrices, FuelSchedule};
 use quote_core::{Days, Dong, Grams, Km, Vehicle};
 use quote_utils::name::NormalizedName;
@@ -32,7 +32,7 @@ pub struct DataFolder {
     pub start: CalendarStartDate,
     pub fuel: FuelSchedule,
     pub merger: MergerDate,
-    pub routing: RoutingSchedule,
+    pub distance_rule: DistanceRule,
     pub capacity: CapacitySchedule,
     pub geo: Geo,
 }
@@ -97,9 +97,8 @@ pub fn compile(files: &DataFiles) -> Result<DataFolder> {
     let start = CalendarStartDate::new(&fuel);
 
     let merger = MergerDate::new(merger_date);
-    let by_road = ByRoad::new(Km(roads.motorbike_max_km), roads.extra_day_km);
-    let routing = RoutingSchedule::new(roads.effective_from, by_road);
-    Ok(DataFolder { fees, start, fuel, merger, routing, capacity, geo })
+    let distance_rule = DistanceRule::new(roads.effective_from, Km(roads.motorbike_max_km), roads.extra_day_km);
+    Ok(DataFolder { fees, start, fuel, merger, distance_rule, capacity, geo })
 }
 
 /// A JSON file, parsed straight into its typed shape: a missing key, a zero where a divisor goes, an unknown vehicle or a bad date stops the load here, named by serde.
@@ -287,7 +286,7 @@ fn mapping(csv: &str) -> Result<Mapping> {
     Ok(Mapping { merger_date, rows })
 }
 
-/** roads.json splits in two: the date and the distance rule go to the `RoutingSchedule`, the roads, by depot names as the file spells them, to `Geo::build`.
+/** roads.json splits in two: the date and the settings go to the `DistanceRule`, the roads, by depot names as the file spells them, to `Geo::build`.
 
 The spec promises no two roads join the same pair; nothing depends on it, since the shortest path takes the shorter of two.
 */

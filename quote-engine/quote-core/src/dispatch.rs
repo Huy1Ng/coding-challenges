@@ -9,8 +9,7 @@ use super::calendar::OutOfCalendarError;
 use super::hub::{CapacitySchedule, Hub, Hubs, UnlistedHubError};
 use super::merger::{AddressScheme, MergerDate};
 use super::pricing::{ChargeableGrams, Price, Priced};
-use super::routing::Distance;
-use super::{Days, Lane};
+use super::{Days, Km, Lane};
 
 /// Why `dispatch` made no `Quote`; either way the run stops. A hub the walk reaches that capacity.json does not list (spec 2.1 broken), or a pickup or promised day past the calendar.
 #[derive(PartialEq, Eq, Debug)]
@@ -68,7 +67,7 @@ pub struct Quote {
     pub lane: Lane,
     pub chargeable: ChargeableGrams,
     pub price: Price,
-    pub distance: Distance,
+    pub distance: Option<Km>, // spec 2.7 `distance_km`: null before the distance rule starts
     pub pickup: PickupDate,
     pub promised: PromisedDate,
 }
@@ -174,7 +173,7 @@ mod tests {
             lane: Lane::Local,
             origin,
             chargeable: grams(g),
-            distance: Distance::ByLane,
+            distance: None,
             vehicle,
             extra_days: Days(0),
         }

@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::text::Ymd;
-use quote_core::routing::Distance;
 use quote_core::{Dong, Grams, InputRejection, Km, Lane, Quote, Rejection};
 
 /// One JSON line, keys in the spec's order, without its newline: `Ok` prints `"status": "quoted"`. The last stop for the outcome, so it is consumed.
@@ -17,8 +16,8 @@ pub fn line(id: &str, outcome: Result<Quote, Rejection>, duplicate: bool) -> Str
             let (Dong(base), Dong(surcharge)) = (price.base(), price.surcharge());
             let (Grams(g), Dong(total)) = (chargeable.into(), price.total().into());
             let km = match distance {
-                Distance::ByLane => None, // spec 2.7: null before the distance rule starts
-                Distance::ByRoad(Km(km)) => Some(km),
+                None => None, // spec 2.7: null before the distance rule starts
+                Some(Km(km)) => Some(km),
             };
             format!(
                 "{{\"order_id\": {id}, \"status\": \"quoted\", \"lane\": \"{}\", \"chargeable_g\": {g}, \"base\": {base}, \

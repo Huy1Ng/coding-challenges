@@ -13,9 +13,8 @@ use super::fees::{Blocks, Fees, Service, SurchargeRate};
 use super::fit::Fitted;
 use super::geo::{Address, Depot, Geo};
 use super::merger::{AddressScheme, MergerDate};
-use super::routing::Distance;
 use super::vehicle::FuelSchedule;
-use super::{Days, Dong, Grams, InputRejection, Lane, Vehicle};
+use super::{Days, Dong, Grams, InputRejection, Km, Lane, Vehicle};
 
 // Every value is exact, or the step says why it is not. The few saturating steps are exact too: each bound is the spec's own answer (nothing over the first block, no step below the reference, the cap). A volume weight past `u64::MAX` grams is `WeightOverflowError`, and a price past `u64::MAX` dong is `MoneyOverflowError`: both fatal, and both raised where they arise.
 
@@ -321,7 +320,7 @@ pub struct Priced {
     pub(super) day: OrderDate,
     pub(super) lane: Lane,
     pub(super) chargeable: ChargeableGrams,
-    pub(super) distance: Distance,
+    pub(super) distance: Option<Km>,
     pub(super) price: Price,
     pub(super) transit: Days,    // the lane's
     pub(super) extra_days: Days, // for distance, added after `transit`

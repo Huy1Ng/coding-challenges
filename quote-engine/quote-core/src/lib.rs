@@ -1,6 +1,6 @@
 /*! The functional core: no IO. The data's own tables live here (`geo::Geo`), kept as the files spell them; names are looked up as `NormalizedName`s (spec 2.2, `quote_utils::name`), and every value owns what it holds. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`dispatch(&mut Hubs, ..)`): the caller owns the state and lends it; reaching outside the arguments is not.
 
-The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Beneath them, the core's own data structures, which know nothing of the spec (`collections`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`vehicle::FuelSchedule`), routing (`routing::RoutingSchedule`), and each hub's daily capacity (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). The address scheme has no schedule: it changes once, on the merger date (`merger::MergerDate`), a marker the stages split on. Orders start on a day every schedule covers (`calendar::CalendarStartDate`), so on an order's day none is missing.
+The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Beneath them, the core's own data structures, which know nothing of the spec (`collections`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`vehicle::FuelSchedule`), and each hub's daily capacity (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). The address scheme has no schedule: it changes once, on the merger date (`merger::MergerDate`), a marker the stages split on. The distance rule has none either: it starts once (`routing::DistanceRule`), a layer over the lane that replaces its vehicle for orders dated from then on. Orders start on a day every schedule covers (`calendar::CalendarStartDate`), so on an order's day none is missing.
 
 Each stage is a verb, and its function is named after it: `pricing::check` (`Order → Checked`), `routing::route` (`Checked → Routed`), `fit::fit` (`Routed → Fitted`), `pricing::price` (`Fitted → Priced`), `dispatch::dispatch` (`Priced → Quote`). A stage fails with an error named after it (`CheckError`, `FitError`, `DispatchError`) or after its one cause (`NoRouteError`, `MoneyOverflowError`). This file is the entry point: it re-exports the stages and chains them in `quote`, so the story reads in one place.
 */
@@ -30,7 +30,7 @@ use geo::Geo;
 use hub::{CapacitySchedule, Hubs, UnlistedHubError};
 use merger::MergerDate;
 use pricing::{CheckError, MoneyOverflowError, Order, WeightOverflowError};
-use routing::{NoRouteError, RoutingSchedule};
+use routing::{DistanceRule, NoRouteError};
 use vehicle::FuelSchedule;
 
 /* The shared vocabulary. Each unit is its own type, so a signature that takes `Grams` rejects `Dong`. The field is public: any number is a valid amount, and a body that mixes units unpacks them on purpose (`let Grams(g) = ..`).
@@ -150,14 +150,14 @@ pub fn quote(
     start: &CalendarStartDate,
     fuel: &FuelSchedule,
     merger: &MergerDate,
-    routing: &RoutingSchedule,
+    distance_rule: &DistanceRule,
     capacity: &CapacitySchedule,
     geo: &Geo,
     hubs: &mut Hubs,
     order: Order,
 ) -> Result<Quote, QuoteError> {
     let checked = check(start, merger, geo, order)?; // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
-    let routed = route(fees, routing, geo, checked)?; // NO_ROUTE
+    let routed = route(fees, distance_rule, geo, checked)?; // NO_ROUTE
     let fitted = fit(capacity, merger, routed)?; // TOO_HEAVY
     let priced = price(fees, fuel, fitted)?;
     Ok(dispatch(hubs, capacity, merger, priced)?)
@@ -183,7 +183,6 @@ mod tests {
     use geo::build::{MappingRow, ProvinceRow};
     use hub::CapacityBoard;
     use pricing::Field;
-    use routing::ByRoad;
     use vehicle::{FuelBoard, FuelPrices};
 
     /** The whole flow on order-0001 of the worked examples: 1,500 g from Bình Dương to Hồ Chí Minh on 2025-06-30. A tutorial: it builds every input from public constructors, the way `load` and the edge do.
@@ -214,8 +213,7 @@ mod tests {
         let prices = FuelPrices { petrol: Dong(21_507), diesel: Dong(19_707) };
         let fuel =
             FuelSchedule::collect(NonEmpty::new(FuelBoard { effective_from: date!(2025 - 06 - 26), prices })).unwrap();
-        let by_road = ByRoad::new(Km(100), NonZeroU32::new(200).unwrap());
-        let routing = RoutingSchedule::new(date!(2025 - 09 - 01), by_road);
+        let distance_rule = DistanceRule::new(date!(2025 - 09 - 01), Km(100), NonZeroU32::new(200).unwrap());
         let merger = MergerDate::new(date!(2025 - 07 - 01));
         let service = |first, extra, vehicle, transit| Service {
             first_block_fee: Dong(first),
@@ -259,7 +257,7 @@ mod tests {
             dims: [Field::Absent, Field::Absent, Field::Absent],
         };
 
-        let quote = quote(&fees, &start, &fuel, &merger, &routing, &capacity, &geo, &mut hubs, order).unwrap();
+        let quote = quote(&fees, &start, &fuel, &merger, &distance_rule, &capacity, &geo, &mut hubs, order).unwrap();
         assert_eq!(quote.lane, Lane::SameRegion); // two provinces, one region
         assert_eq!(quote.price, pricing::Price::new(Dong(35_000), Dong(1_050)).unwrap()); // 30,000 + one extra block; diesel 19,707: one step of 3%
         assert_eq!(Dong::from(quote.price.total()), Dong(36_000));

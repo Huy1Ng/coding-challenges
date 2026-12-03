@@ -1,4 +1,4 @@
-//! Spec 2.5: how an order travels. `RoutingSchedule` is routing by date, read on the order date with `RoutingSchedule::on`: by lane until the distance rule starts, by road distance from then. The stage `route` (`Checked → Routed`) picks the vehicle, the distance and the extra days, and raises NO_ROUTE.
+//! Spec 2.5: the distance rule, a layer over the lane. Until it starts, an order keeps its lane's vehicle (spec 2.2); from `effective_from` on, the road distance between the two depots replaces the vehicle, adds extra days and is printed. The stage `route` (`Checked → Routed`) applies it and raises NO_ROUTE.
 
 use std::num::NonZeroU32;
 
@@ -10,54 +10,34 @@ use super::geo::{Depot, Geo};
 use super::pricing::{ChargeableGrams, Checked};
 use super::{Days, Km, Lane, Vehicle};
 
-/// How orders travel by road (spec 2.5, the settings of the distance rule): the vehicle by distance, and extra days for long routes.
-#[derive(Clone, Debug)]
-pub struct ByRoad {
-    motorbike_max: Km,
-    extra_day: NonZeroU32, // km; it divides
-}
-
-impl ByRoad {
-    /// `extra_day` in km.
-    pub fn new(motorbike_max: Km, extra_day: NonZeroU32) -> Self {
-        ByRoad { motorbike_max, extra_day }
-    }
-
-    /// A motorbike up to `motorbike_max`, a truck beyond.
-    pub fn vehicle(&self, km: Km) -> Vehicle {
-        if km <= self.motorbike_max { Vehicle::Motorbike } else { Vehicle::Truck }
-    }
-
-    /// One day per full `extra_day` km.
-    pub fn extra_days(&self, distance: Km) -> Days {
-        let Km(km) = distance;
-        Days(km / self.extra_day) // by a non-zero: cannot fail
-    }
-}
-
-/// How orders travel on a day (spec 2.5): by lane until the distance rule starts, by road distance from then.
+/// The distance rule (spec 2.5), as roads.json gives it: the day it starts and its settings. Not a schedule: it starts once, and an order is under it or not by its order date.
 #[derive(Debug)]
-pub enum Routing {
-    ByLane,
-    ByRoad(ByRoad),
+pub struct DistanceRule {
+    effective_from: Date,
+    motorbike_max_km: Km,
+    extra_day_km: NonZeroU32, // it divides
 }
 
-/// Routing by date: by lane until `from`, by road distance (`by_road`) from it on.
-#[derive(Debug)]
-pub struct RoutingSchedule {
-    from: Date,
-    by_road: ByRoad,
-}
-
-impl RoutingSchedule {
-    pub fn new(from: Date, by_road: ByRoad) -> Self {
-        RoutingSchedule { from, by_road }
+impl DistanceRule {
+    pub fn new(effective_from: Date, motorbike_max_km: Km, extra_day_km: NonZeroU32) -> Self {
+        DistanceRule { effective_from, motorbike_max_km, extra_day_km }
     }
 
-    /// The routing in force on `day`: a new value.
-    pub fn on(&self, day: Date) -> Routing {
-        let RoutingSchedule { from, by_road } = self;
-        if day < *from { Routing::ByLane } else { Routing::ByRoad(by_road.clone()) }
+    /// Whether the rule applies to an order: by its order date, whenever it is picked up (rule 6).
+    pub fn has_started(&self, day: &OrderDate) -> bool {
+        let DistanceRule { effective_from, .. } = self;
+        &Date::from(day) >= effective_from
+    }
+
+    /// A motorbike up to `motorbike_max_km`, a truck beyond (rule 4).
+    pub fn vehicle(&self, km: &Km) -> Vehicle {
+        if km <= &self.motorbike_max_km { Vehicle::Motorbike } else { Vehicle::Truck }
+    }
+
+    /// One day per full `extra_day_km` (rule 5).
+    pub fn extra_days(&self, distance: &Km) -> Days {
+        let &Km(km) = distance;
+        Days(km / self.extra_day_km) // by a non-zero: cannot fail
     }
 }
 
@@ -67,34 +47,26 @@ impl RoutingSchedule {
 #[derive(PartialEq, Eq, Debug)]
 pub struct NoRouteError;
 
-/// The distance a quote went by: none before the distance rule starts, the road distance between the two depots from then.
-#[derive(PartialEq, Eq, Debug)]
-pub enum Distance {
-    ByLane,
-    ByRoad(Km),
-}
-
-/// A checked order with how it travels: the vehicle, the distance and the extra days come from one branch of `route`, so they cannot disagree. Only `route` makes one. Not `Clone`: `fit` consumes it.
+/// A checked order with how it travels: the vehicle, the extra days and the distance come from one branch of `route`, so they cannot disagree. Only `route` makes one. Not `Clone`: `fit` consumes it.
 #[derive(Debug)]
 pub struct Routed {
     pub(super) day: OrderDate,
     pub(super) lane: Lane,
     pub(super) origin: Depot,
     pub(super) chargeable: ChargeableGrams,
-    pub(super) distance: Distance,
     pub(super) vehicle: Vehicle,
     pub(super) extra_days: Days,
+    pub(super) distance: Option<Km>, // spec 2.7 `distance_km`: null before the rule starts
 }
 
-/// Stage `Checked → Routed`. Before the distance rule starts, by lane: the lane's vehicle (fees.json), no extra days, and the roads are not read. From then, by road distance between the two depots: NO_ROUTE if none joins them.
-pub fn route(fees: &Fees, routing: &RoutingSchedule, geo: &Geo, checked: Checked) -> Result<Routed, NoRouteError> {
+/// Stage `Checked → Routed`. The lane's vehicle (fees.json), no extra days and no distance, until the distance rule starts; from then the road distance between the two depots replaces them, or NO_ROUTE if none joins them. Before it the roads are not read.
+pub fn route(fees: &Fees, rule: &DistanceRule, geo: &Geo, checked: Checked) -> Result<Routed, NoRouteError> {
     let Checked { day, lane, origin, destination, chargeable } = checked;
-    let (distance, vehicle, extra_days) = match routing.on(Date::from(&day)) {
-        Routing::ByLane => (Distance::ByLane, fees.lanes.get(lane).vehicle, Days(0)),
-        Routing::ByRoad(by_road) => {
-            let km = geo.roads.km(origin, destination).ok_or(NoRouteError)?;
-            (Distance::ByRoad(km), by_road.vehicle(km), by_road.extra_days(km))
-        }
+    let (vehicle, extra_days, distance) = if rule.has_started(&day) {
+        let km = geo.roads.km(origin, destination).ok_or(NoRouteError)?;
+        (rule.vehicle(&km), rule.extra_days(&km), Some(km))
+    } else {
+        (fees.lanes.get(lane).vehicle, Days(0), None)
     };
-    Ok(Routed { day, lane, origin, chargeable, distance, vehicle, extra_days })
+    Ok(Routed { day, lane, origin, chargeable, vehicle, extra_days, distance })
 }
