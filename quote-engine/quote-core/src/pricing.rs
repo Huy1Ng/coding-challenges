@@ -9,7 +9,7 @@ use std::num::NonZeroU64;
 use time::Date;
 
 use super::calendar::{CalendarStartDate, NoPriceBoardError, OrderDate};
-use super::fees::{Blocks, Fees, Service, SurchargeRate};
+use super::fees::{Fees, LaneFees};
 use super::fit::Fitted;
 use super::geo::{Address, Depot, Geo};
 use super::merger::{AddressScheme, MergerDate};
@@ -253,22 +253,23 @@ impl fmt::Display for MoneyOverflowError {
 
 impl std::error::Error for MoneyOverflowError {}
 
-/// First block, plus one `per_extra_block_fee` for every started extra block.
-pub fn base_fee(service: &Service, blocks: &Blocks, g: &ChargeableGrams) -> Result<Dong, MoneyOverflowError> {
+/// `first_block` for the first `first_block_g`, plus one `per_extra_block` for every started `extra_block_g`.
+pub fn base_fee(fees: &Fees, lane: &LaneFees, g: &ChargeableGrams) -> Result<Dong, MoneyOverflowError> {
     let g = g.positive().get();
-    let Grams(first) = blocks.first;
-    let over = g.saturating_sub(first); // nothing over the first block: none started
-    let extra_blocks = over / blocks.extra + u64::from(over % blocks.extra != 0); // started blocks; cannot overflow
-    let (Dong(first), Dong(per_extra)) = (service.first_block_fee, service.per_extra_block_fee);
+    let Grams(first_block_g) = fees.first_block_g;
+    let extra_block_g = fees.extra_block_g;
+    let over = g.saturating_sub(first_block_g); // nothing over the first block: none started
+    let extra_blocks = over / extra_block_g + u64::from(over % extra_block_g != 0); // started blocks; cannot overflow
+    let (Dong(first), Dong(per_extra)) = (lane.first_block, lane.per_extra_block);
     let extra = per_extra.checked_mul(extra_blocks).ok_or(MoneyOverflowError)?;
     first.checked_add(extra).map(Dong).ok_or(MoneyOverflowError)
 }
 
-/// `rate.per_step` percent of the base per full 1,000 VND that `price` is above `from`, capped at `rate.cap`, rounded down. Past `u64::MAX` only when the cap is above 100%.
-pub fn surcharge(base: Dong, price: Dong, from: Dong, rate: &SurchargeRate) -> Result<Dong, MoneyOverflowError> {
-    let (Dong(base), Dong(price), Dong(from)) = (base, price, from);
-    let steps = price.saturating_sub(from) / FUEL_STEP; // below the reference: no step
-    let percent = steps.saturating_mul(u64::from(rate.per_step)).min(u64::from(rate.cap)); // the cap is the answer past it
+/// `surcharge_percent_per_step` of the base per full 1,000 VND that `price` is above `reference`, up to `cap_percent`, rounded down. Past `u64::MAX` only when the cap is above 100%.
+pub fn surcharge(fees: &Fees, base: Dong, price: Dong, reference: Dong) -> Result<Dong, MoneyOverflowError> {
+    let (Dong(base), Dong(price), Dong(reference)) = (base, price, reference);
+    let steps = price.saturating_sub(reference) / FUEL_STEP; // below the reference: no step
+    let percent = steps.saturating_mul(u64::from(fees.surcharge_percent_per_step)).min(u64::from(fees.cap_percent)); // the cap is the answer past it
     let (hundreds, rest) = (base / 100, base % 100); // base × percent / 100, exactly, without a wider type
     let share = hundreds.checked_mul(percent).ok_or(MoneyOverflowError)?;
     share.checked_add(rest * percent / 100).map(Dong).ok_or(MoneyOverflowError) // rest < 100 and percent ≤ cap, a `u32`: cannot overflow
@@ -331,11 +332,11 @@ pub struct Priced {
 /// Stage `Fitted → Priced`: spec 2.2 steps 2 to 4, one line per step. Pure. Raises no reason: every reason comes before it. A price past `u64::MAX` dong stops the run. Reads the fuel prices in force on the order's own day.
 pub fn price(fees: &Fees, fuel: &FuelSchedule, fitted: Fitted) -> Result<Priced, MoneyOverflowError> {
     let Fitted { day, lane, chargeable, distance, vehicle, extra_days, origin } = fitted;
-    let service = fees.lanes.get(lane);
-    let base = base_fee(service, &fees.blocks, &chargeable)?; // step 2
-    let surcharge = surcharge(base, fuel.on(&day).of(vehicle), fees.surcharge_from.of(vehicle), &fees.surcharge)?; // step 3
+    let lane_fees = fees.lanes.get(lane);
+    let base = base_fee(fees, lane_fees, &chargeable)?; // step 2
+    let surcharge = surcharge(fees, base, fuel.on(&day).of(vehicle), fees.reference_price.of(vehicle))?; // step 3
     let price = Price::new(base, surcharge)?; // step 4
-    Ok(Priced { day, lane, chargeable, distance, price, transit: service.transit_days, extra_days, vehicle, origin })
+    Ok(Priced { day, lane, chargeable, distance, price, transit: lane_fees.transit_days, extra_days, vehicle, origin })
 }
 
 #[cfg(test)]
@@ -343,6 +344,8 @@ mod tests {
 
     use super::*;
     use crate::Vehicle;
+    use crate::fees::Lanes;
+    use crate::vehicle::FuelPrices;
 
     fn n(x: u64) -> NonZeroU64 {
         NonZeroU64::new(x).unwrap()
@@ -352,9 +355,26 @@ mod tests {
         Ok(ChargeableGrams(n(g)))
     }
 
-    fn rate(first: u64, extra: u64) -> Service {
-        let (first_block_fee, per_extra_block_fee) = (Dong(first), Dong(extra));
-        Service { first_block_fee, per_extra_block_fee, vehicle: Vehicle::Motorbike, transit_days: Days(0) }
+    fn lane_fees(first_block: u64, per_extra_block: u64) -> LaneFees {
+        let (first_block, per_extra_block) = (Dong(first_block), Dong(per_extra_block));
+        LaneFees { first_block, per_extra_block, vehicle: Vehicle::Motorbike, transit_days: Days(0) }
+    }
+
+    /// The real fees.json.
+    fn fees() -> Fees {
+        Fees {
+            first_block_g: Grams(1000),
+            extra_block_g: n(500),
+            lanes: Lanes {
+                local: lane_fees(15_000, 3_000),
+                same_province: lane_fees(22_000, 4_000),
+                same_region: lane_fees(30_000, 5_000),
+                cross_region: lane_fees(38_000, 6_000),
+            },
+            reference_price: FuelPrices { petrol: Dong(20_000), diesel: Dong(18_000) },
+            surcharge_percent_per_step: 3,
+            cap_percent: 15,
+        }
     }
 
     #[test]
@@ -372,29 +392,29 @@ mod tests {
 
     #[test]
     fn base_fee_counts_started_blocks() {
-        let blocks = Blocks::new(Grams(1000), n(500));
-        let f = rate(30_000, 5_000);
-        let fee = |f: &Service, g| base_fee(f, &blocks, &ChargeableGrams(n(g)));
+        let fees = fees();
+        let f = lane_fees(30_000, 5_000);
+        let fee = |f: &LaneFees, g| base_fee(&fees, f, &ChargeableGrams(n(g)));
         assert_eq!(fee(&f, 800), Ok(Dong(30_000)));
         assert_eq!(fee(&f, 1000), Ok(Dong(30_000)));
         assert_eq!(fee(&f, 1001), Ok(Dong(35_000)));
         assert_eq!(fee(&f, 1500), Ok(Dong(35_000)));
-        assert_eq!(fee(&rate(22_000, 4_000), 2200), Ok(Dong(34_000))); // spec 2.2: three started blocks
+        assert_eq!(fee(&lane_fees(22_000, 4_000), 2200), Ok(Dong(34_000))); // spec 2.2: three started blocks
         assert_eq!(fee(&f, u64::MAX), Err(MoneyOverflowError)); // 3.7 × 10¹⁶ blocks of 5,000 dong
     }
 
     #[test]
     fn surcharge_counts_full_steps_rounds_down_and_caps() {
         let diesel = Dong(18_000); // the truck's surcharge starts above it
-        let s = SurchargeRate { per_step: 3, cap: 15 };
-        assert_eq!(surcharge(Dong(35_000), Dong(19_707), diesel, &s), Ok(Dong(1_050))); // order-0001
-        assert_eq!(surcharge(Dong(35_000), Dong(17_000), diesel, &s), Ok(Dong(0))); // below the reference
-        assert_eq!(surcharge(Dong(35_000), Dong(18_999), diesel, &s), Ok(Dong(0))); // no full step
-        assert_eq!(surcharge(Dong(35_000), Dong(99_000), diesel, &s), Ok(Dong(5_250))); // capped at 15%
-        assert_eq!(surcharge(Dong(33_333), Dong(19_000), diesel, &s), Ok(Dong(999))); // 999.99 rounds down
-        assert_eq!(surcharge(Dong(u64::MAX), Dong(99_000), diesel, &s), Ok(Dong(u64::MAX / 100 * 15 + 15 * 15 / 100))); // exact at the top
-        let doubling = SurchargeRate { per_step: 100, cap: 200 };
-        assert_eq!(surcharge(Dong(u64::MAX), Dong(99_000), diesel, &doubling), Err(MoneyOverflowError));
+        let s = fees();
+        assert_eq!(surcharge(&s, Dong(35_000), Dong(19_707), diesel), Ok(Dong(1_050))); // order-0001
+        assert_eq!(surcharge(&s, Dong(35_000), Dong(17_000), diesel), Ok(Dong(0))); // below the reference
+        assert_eq!(surcharge(&s, Dong(35_000), Dong(18_999), diesel), Ok(Dong(0))); // no full step
+        assert_eq!(surcharge(&s, Dong(35_000), Dong(99_000), diesel), Ok(Dong(5_250))); // capped at 15%
+        assert_eq!(surcharge(&s, Dong(33_333), Dong(19_000), diesel), Ok(Dong(999))); // 999.99 rounds down
+        assert_eq!(surcharge(&s, Dong(u64::MAX), Dong(99_000), diesel), Ok(Dong(u64::MAX / 100 * 15 + 15 * 15 / 100))); // exact at the top
+        let doubling = Fees { surcharge_percent_per_step: 100, cap_percent: 200, ..fees() };
+        assert_eq!(surcharge(&doubling, Dong(u64::MAX), Dong(99_000), diesel), Err(MoneyOverflowError));
     }
 
     #[test]

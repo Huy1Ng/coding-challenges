@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use crate::text::{self, Ymd};
 use quote_core::calendar::CalendarStartDate;
 use quote_core::collections::{DuplicatedKeyError, NonEmpty};
-use quote_core::fees::{Blocks, Fees, Lanes, Service, SurchargeRate};
+use quote_core::fees::{Fees, LaneFees, Lanes};
 use quote_core::geo::build::{MappingRow, ProvinceRow, Road};
 use quote_core::geo::{Geo, Province, Region};
 use quote_core::hub::{CapacityBoard, CapacitySchedule};
@@ -167,12 +167,12 @@ enum TruckFuel {
     Diesel { reference_price: u64 },
 }
 
-/// `fees.json`: one `Service` per lane, the fuel price above which the surcharge starts, and the surcharge rate. Parsed already, so it cannot fail.
+/// `fees.json`, key for key: the block sizes, one `LaneFees` per lane, each vehicle's reference price, and the surcharge settings. Parsed already, so it cannot fail.
 fn fees(f: FeesFile) -> Fees {
     let FeesFile { first_block_g, extra_block_g, lanes, fuel, surcharge_percent_per_step, cap_percent } = f;
-    let service = |l: LaneFile| Service {
-        first_block_fee: Dong(l.first_block),
-        per_extra_block_fee: Dong(l.per_extra_block),
+    let lane_fees = |l: LaneFile| LaneFees {
+        first_block: Dong(l.first_block),
+        per_extra_block: Dong(l.per_extra_block),
         vehicle: l.vehicle,
         transit_days: Days(l.transit_days),
     };
@@ -181,15 +181,17 @@ fn fees(f: FeesFile) -> Fees {
     let MotorbikeFuel::Petrol { reference_price: petrol } = fuel.motorbike;
     let TruckFuel::Diesel { reference_price: diesel } = fuel.truck;
     Fees {
-        blocks: Blocks::new(Grams(first_block_g), extra_block_g),
+        first_block_g: Grams(first_block_g),
+        extra_block_g,
         lanes: Lanes {
-            local: service(local),
-            same_province: service(same_province),
-            same_region: service(same_region),
-            cross_region: service(cross_region),
+            local: lane_fees(local),
+            same_province: lane_fees(same_province),
+            same_region: lane_fees(same_region),
+            cross_region: lane_fees(cross_region),
         },
-        surcharge_from: FuelPrices { petrol: Dong(petrol), diesel: Dong(diesel) },
-        surcharge: SurchargeRate { per_step: surcharge_percent_per_step, cap: cap_percent },
+        reference_price: FuelPrices { petrol: Dong(petrol), diesel: Dong(diesel) },
+        surcharge_percent_per_step,
+        cap_percent,
     }
 }
 

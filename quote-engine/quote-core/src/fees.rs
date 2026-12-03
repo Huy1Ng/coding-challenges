@@ -1,41 +1,32 @@
-//! Facts, undated: the fees (fees.json, spec 2.4): blocks, the price and service of each lane, the fuel price above which each vehicle's surcharge starts, and the fuel surcharge. fees.json has no effective period, so a fee change is a relaunch with another file.
+//! Facts, undated: the fees (fees.json, spec 2.4), named as the file names them: the block sizes, the fees and service of each lane, each vehicle's reference price, and the fuel surcharge. fees.json has no effective period, so a fee change is a relaunch with another file.
 
 use std::num::NonZeroU64;
 
 use super::vehicle::FuelPrices;
 use super::{Days, Dong, Grams, Lane, Percent, Vehicle};
 
+/// fees.json, one field per key.
 pub struct Fees {
-    pub blocks: Blocks,
+    pub first_block_g: Grams,
+    /// Grams; it divides.
+    pub extra_block_g: NonZeroU64,
     pub lanes: Lanes,
-    /// fees.json `fuel.*.reference_price` (spec: the reference price): the fuel price above which the surcharge starts.
-    pub surcharge_from: FuelPrices,
-    pub surcharge: SurchargeRate,
+    /// fees.json `fuel.*.reference_price`: the fuel price above which the surcharge starts.
+    pub reference_price: FuelPrices,
+    pub surcharge_percent_per_step: Percent,
+    pub cap_percent: Percent,
 }
 
-/// The first block and the size of every extra block.
-pub struct Blocks {
-    pub(crate) first: Grams,
-    pub(crate) extra: NonZeroU64, // grams; it divides
-}
-
-impl Blocks {
-    /// `extra` in grams.
-    pub fn new(first: Grams, extra: NonZeroU64) -> Self {
-        Blocks { first, extra }
-    }
-}
-
-/// fees.json `lanes`: one `Service` per lane.
+/// fees.json `lanes`: one `LaneFees` per lane.
 pub struct Lanes {
-    pub local: Service,
-    pub same_province: Service,
-    pub same_region: Service,
-    pub cross_region: Service,
+    pub local: LaneFees,
+    pub same_province: LaneFees,
+    pub same_region: LaneFees,
+    pub cross_region: LaneFees,
 }
 
 impl Lanes {
-    pub fn get(&self, lane: Lane) -> &Service {
+    pub fn get(&self, lane: Lane) -> &LaneFees {
         match lane {
             Lane::Local => &self.local,
             Lane::SameProvince => &self.same_province,
@@ -46,15 +37,9 @@ impl Lanes {
 }
 
 /// One row of fees.json `lanes`: what the lane costs, its vehicle before the distance rule starts, and its transit time.
-pub struct Service {
-    pub first_block_fee: Dong,
-    pub per_extra_block_fee: Dong,
+pub struct LaneFees {
+    pub first_block: Dong,
+    pub per_extra_block: Dong,
     pub vehicle: Vehicle,
     pub transit_days: Days,
-}
-
-/// fees.json `surcharge_percent_per_step` and `cap_percent`: how the fuel surcharge grows with the price above `surcharge_from` (spec 2.2 step 3).
-pub struct SurchargeRate {
-    pub per_step: Percent,
-    pub cap: Percent,
 }

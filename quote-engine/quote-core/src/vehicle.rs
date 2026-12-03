@@ -12,7 +12,7 @@ pub enum Vehicle {
     Truck,
 }
 
-/// A price for each fuel: petrol, which motorbikes burn, and diesel, which trucks burn. The prices of a fuel board (`FuelBoard`), or the price above which the surcharge starts (`Fees::surcharge_from`).
+/// A price for each fuel: petrol, which motorbikes burn, and diesel, which trucks burn. The prices of a fuel board (`FuelBoard`), or the reference price above which the surcharge starts (`Fees::reference_price`).
 #[derive(Clone, Debug)]
 pub struct FuelPrices {
     pub petrol: Dong,

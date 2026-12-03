@@ -178,7 +178,7 @@ mod tests {
 
     use super::*;
     use collections::NonEmpty;
-    use fees::{Blocks, Lanes, Service, SurchargeRate};
+    use fees::{LaneFees, Lanes};
     use geo::Address;
     use geo::build::{MappingRow, ProvinceRow};
     use hub::CapacityBoard;
@@ -215,22 +215,24 @@ mod tests {
             FuelSchedule::collect(NonEmpty::new(FuelBoard { effective_from: date!(2025 - 06 - 26), prices })).unwrap();
         let distance_rule = DistanceRule::new(date!(2025 - 09 - 01), Km(100), NonZeroU32::new(200).unwrap());
         let merger = MergerDate::new(date!(2025 - 07 - 01));
-        let service = |first, extra, vehicle, transit| Service {
-            first_block_fee: Dong(first),
-            per_extra_block_fee: Dong(extra),
+        let lane_fees = |first_block, per_extra_block, vehicle, transit| LaneFees {
+            first_block: Dong(first_block),
+            per_extra_block: Dong(per_extra_block),
             vehicle,
             transit_days: Days(transit),
         };
         let fees = Fees {
-            blocks: Blocks::new(Grams(1000), NonZeroU64::new(500).unwrap()),
+            first_block_g: Grams(1000),
+            extra_block_g: NonZeroU64::new(500).unwrap(),
             lanes: Lanes {
-                local: service(15_000, 3_000, Vehicle::Motorbike, 0),
-                same_province: service(22_000, 4_000, Vehicle::Motorbike, 1),
-                same_region: service(30_000, 5_000, Vehicle::Truck, 2),
-                cross_region: service(38_000, 6_000, Vehicle::Truck, 3),
+                local: lane_fees(15_000, 3_000, Vehicle::Motorbike, 0),
+                same_province: lane_fees(22_000, 4_000, Vehicle::Motorbike, 1),
+                same_region: lane_fees(30_000, 5_000, Vehicle::Truck, 2),
+                cross_region: lane_fees(38_000, 6_000, Vehicle::Truck, 3),
             },
-            surcharge_from: FuelPrices { petrol: Dong(20_000), diesel: Dong(18_000) },
-            surcharge: SurchargeRate { per_step: 3, cap: 15 },
+            reference_price: FuelPrices { petrol: Dong(20_000), diesel: Dong(18_000) },
+            surcharge_percent_per_step: 3,
+            cap_percent: 15,
         };
         let mut board = CapacityBoard::builder(date!(2025 - 06 - 01)); // in force from before the first fuel board
         board.motorbike(binh_duong, Grams(60_000)).unwrap();
