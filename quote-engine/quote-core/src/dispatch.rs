@@ -118,7 +118,7 @@ mod tests {
     use crate::collections::NonEmpty;
     use crate::fit::{FitError, Fitted, fit};
     use crate::geo::build::{MappingRow, ProvinceRow};
-    use crate::geo::{Depot, Geo, Province};
+    use crate::geo::{Depot, Geo};
     use crate::hub::tests::{JUNE, grams, shrinking};
     use crate::hub::{CapacityBoard, CapacitySchedule};
     use crate::routing::Routed;
@@ -212,25 +212,18 @@ mod tests {
             new_ward: "Thủ Dầu Một",
         }];
         let geo = Geo::build(&provinces, &mapping, &[]).unwrap();
-        let depot = |name| geo.provinces.query_depot(&NormalizedName::from(name)).unwrap();
-        let depots = [depot("Bình Dương"), depot("Hồ Chí Minh")];
-        let province = |name| geo.provinces.query_province(&NormalizedName::from(name)).unwrap();
-        let (bd, hcm) = (province("Bình Dương"), province("Hồ Chí Minh"));
-        let board = |effective_from, hubs: &[(Province, u64)]| {
-            let mut board = CapacityBoard::builder(effective_from);
-            for &(p, g) in hubs {
-                board.motorbike(p, Grams(g)).unwrap();
-            }
-            board.truck(bd.region(), Grams(20_000)).unwrap();
-            board.finish()
-        };
-        let world = World::new(
-            NonEmpty {
-                first: board(JUNE, &[(bd, 10_000), (hcm, 12_000)]),
-                rest: vec![board(MERGER, &[(hcm, 25_000)])],
-            },
-            MERGER,
-        );
+        let depots =
+            ["Bình Dương", "Hồ Chí Minh"].map(|name| geo.provinces.query_depot(&NormalizedName::from(name)).unwrap());
+        let [bd, hcm] = ["Bình Dương", "Hồ Chí Minh"]
+            .map(|name| geo.provinces.query_province(&NormalizedName::from(name)).unwrap());
+        let mut june = CapacityBoard::builder(JUNE);
+        june.motorbike(bd, Grams(10_000)).unwrap();
+        june.motorbike(hcm, Grams(12_000)).unwrap();
+        june.truck(bd.region(), Grams(20_000)).unwrap();
+        let mut merged = CapacityBoard::builder(MERGER);
+        merged.motorbike(hcm, Grams(25_000)).unwrap();
+        merged.truck(bd.region(), Grams(20_000)).unwrap();
+        let world = World::new(NonEmpty { first: june.finish(), rest: vec![merged.finish()] }, MERGER);
         (world, depots)
     }
 

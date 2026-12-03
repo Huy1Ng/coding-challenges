@@ -15,10 +15,7 @@ pub fn line(id: &str, outcome: Result<Quote, Rejection>, duplicate: bool) -> Str
         Ok(Quote { lane, chargeable, price, distance, pickup, promised }) => {
             let (Dong(base), Dong(surcharge)) = (price.base(), price.surcharge());
             let (Grams(g), Dong(total)) = (chargeable.into(), price.total().into());
-            let km = match distance {
-                None => None, // spec 2.7: null before the distance rule starts
-                Some(Km(km)) => Some(km),
-            };
+            let km = distance.map(|Km(km)| km); // spec 2.7: null before the distance rule starts
             format!(
                 "{{\"order_id\": {id}, \"status\": \"quoted\", \"lane\": \"{}\", \"chargeable_g\": {g}, \"base\": {base}, \
                  \"surcharge\": {surcharge}, \"total\": {total}, \"distance_km\": {}, \"pickup_date\": \"{}\", \

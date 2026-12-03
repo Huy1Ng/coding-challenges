@@ -193,17 +193,17 @@ mod tests {
         // The tables, built once per run, from rows as the files spell them.
         let provinces =
             [ProvinceRow { name: "Bình Dương", region: "Nam" }, ProvinceRow { name: "Hồ Chí Minh", region: "Nam" }];
-        let row = |old_province, old_district, old_ward, new_ward| MappingRow {
+        let mapping = [
+            ("Bình Dương", "Thủ Dầu Một", "Phú Cường", "Thủ Dầu Một"),
+            ("Hồ Chí Minh", "Quận 1", "Bến Nghé", "Sài Gòn"),
+        ]
+        .map(|(old_province, old_district, old_ward, new_ward)| MappingRow {
             old_province,
             old_district,
             old_ward,
             new_province: "Hồ Chí Minh",
             new_ward,
-        };
-        let mapping = [
-            row("Bình Dương", "Thủ Dầu Một", "Phú Cường", "Thủ Dầu Một"),
-            row("Hồ Chí Minh", "Quận 1", "Bến Nghé", "Sài Gòn"),
-        ];
+        });
         let geo = Geo::build(&provinces, &mapping, &[]).unwrap(); // Bình Dương joins Hồ Chí Minh; no roads
         let (binh_duong, ho_chi_minh) = (
             geo.provinces.query_province(&normalized("Bình Dương")).unwrap(),
@@ -214,21 +214,22 @@ mod tests {
             FuelSchedule::collect(NonEmpty::new(FuelBoard { effective_from: date!(2025 - 06 - 26), prices })).unwrap();
         let distance_rule = DistanceRule::new(date!(2025 - 09 - 01), Km(100), NonZeroU32::new(200).unwrap());
         let merger = MergerDate::new(date!(2025 - 07 - 01));
-        let lane_fees = |first_block, per_extra_block, vehicle, transit| LaneFees {
+        let [local, same_province, same_region, cross_region] = [
+            (15_000, 3_000, Vehicle::Motorbike, 0),
+            (22_000, 4_000, Vehicle::Motorbike, 1),
+            (30_000, 5_000, Vehicle::Truck, 2),
+            (38_000, 6_000, Vehicle::Truck, 3),
+        ]
+        .map(|(first_block, per_extra_block, vehicle, transit)| LaneFees {
             first_block: Dong(first_block),
             per_extra_block: Dong(per_extra_block),
             vehicle,
             transit_days: Days(transit),
-        };
+        });
         let fees = Fees {
             first_block_g: Grams(1000),
             extra_block_g: NonZeroU64::new(500).unwrap(),
-            lanes: Lanes {
-                local: lane_fees(15_000, 3_000, Vehicle::Motorbike, 0),
-                same_province: lane_fees(22_000, 4_000, Vehicle::Motorbike, 1),
-                same_region: lane_fees(30_000, 5_000, Vehicle::Truck, 2),
-                cross_region: lane_fees(38_000, 6_000, Vehicle::Truck, 3),
-            },
+            lanes: Lanes { local, same_province, same_region, cross_region },
             reference_price: FuelPrices { petrol: Dong(20_000), diesel: Dong(18_000) },
             surcharge_percent_per_step: 3,
             cap_percent: 15,

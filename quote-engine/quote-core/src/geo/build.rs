@@ -89,26 +89,27 @@ impl Geo {
                 id: regions
                     .insert_or_first(region.to_owned(), |id| Named { value: Region { id }, name: region.to_owned() }),
             };
-            let named = |id| Named { value: Province { id, region }, name: name.to_owned() };
             provinces
-                .insert(NormalizedName::from(name), named)
+                .insert(NormalizedName::from(name), |id| Named {
+                    value: Province { id, region },
+                    name: name.to_owned(),
+                })
                 .map_err(|_duplicated| BuildGeoError::DuplicatedProvince(name.to_owned()))?;
         }
         let table = provinces.finish();
         let regions = Regions { table: regions.finish() };
         let named = |name: &str| table.get(&NormalizedName::from(name)).map(|row| row.value);
-        let ends = |row: &MappingRow<'_>| {
-            let unknown = |name: &str| BuildGeoError::UnknownMappingProvince(name.to_owned());
-            let old = named(row.old_province).ok_or_else(|| unknown(row.old_province))?;
-            let new = named(row.new_province).ok_or_else(|| unknown(row.new_province))?;
-            Ok::<_, BuildGeoError>((old, new))
-        };
 
-        // 2. The mapping's moves
+        // 2. The mapping's moves; each row's two provinces, looked up once and kept for step 4
+        let mut ends = Vec::with_capacity(mapping.len());
         let mut moved_to = HashMap::new();
         for row in mapping {
-            let (old, new) = ends(row)?;
+            let old = named(row.old_province)
+                .ok_or_else(|| BuildGeoError::UnknownMappingProvince(row.old_province.to_owned()))?;
+            let new = named(row.new_province)
+                .ok_or_else(|| BuildGeoError::UnknownMappingProvince(row.new_province.to_owned()))?;
             moved_to.entry(old).or_insert(new);
+            ends.push((old, new));
         }
 
         // 3. The depots, in the provinces' order
@@ -121,8 +122,7 @@ impl Geo {
         // 4. The mapping's wards
         let mut wards = TableBuilder::new();
         let mut conversions = HashMap::new();
-        for row in mapping {
-            let (old, new) = ends(row)?;
+        for (row, &(old, new)) in mapping.iter().zip(&ends) {
             let depot = depots[old.id.index()];
             let ward = Ward {
                 id: wards.insert_or_first((new, NormalizedName::from(row.new_ward)), |id| (Ward { id }, depot)),
@@ -133,13 +133,13 @@ impl Geo {
         let wards = Wards { table: wards.finish(), conversions };
 
         // 5. The roads
-        let depot = |name: &str| {
-            let found = named(name).map(|p| p.id.index());
-            found.ok_or_else(|| BuildGeoError::UnknownRoadDepot(name.to_owned()))
-        };
         let edges = roads
             .iter()
-            .map(|r| Ok((depot(r.from)?, depot(r.to)?, r.km)))
+            .map(|r| {
+                let from = named(r.from).ok_or_else(|| BuildGeoError::UnknownRoadDepot(r.from.to_owned()))?;
+                let to = named(r.to).ok_or_else(|| BuildGeoError::UnknownRoadDepot(r.to.to_owned()))?;
+                Ok((from.id.index(), to.id.index(), r.km))
+            })
             .collect::<Result<Vec<_>, BuildGeoError>>()?;
         let roads = Roads { km: road_km(depots.len(), &edges)? };
 
@@ -207,12 +207,8 @@ pub(crate) mod tests {
 
     #[test]
     fn takes_the_shortest_route_not_the_direct_road() {
-        let road = |from, to, km| Road { from, to, km: Km(km) };
-        let roads = [
-            road("bình phước", "đồng nai", 120),
-            road("bình phước", "bình dương", 85),
-            road("bình dương", "đồng nai", 25),
-        ];
+        let roads = [("bình phước", "đồng nai", 120), ("bình phước", "bình dương", 85), ("bình dương", "đồng nai", 25)]
+            .map(|(from, to, km)| Road { from, to, km: Km(km) });
         let geo = Geo::build(&rows(&["bình phước", "đồng nai", "bình dương", "côn đảo"], "nam"), &[], &roads).unwrap();
         let d = |name| geo.provinces.query_depot(&normalized(name)).unwrap();
         assert_eq!(geo.roads.km(d("bình phước"), d("đồng nai")), Some(Km(110)));
@@ -231,8 +227,8 @@ pub(crate) mod tests {
             row(["Hồ Chí Minh", "Quận 7", "Tân Quy"], ["Hồ Chí Minh", "Tân Hưng"]),
         ];
         let geo = Geo::build(&rows(&["Bình Dương", "Hồ Chí Minh", "Hà Nội"], "Nam"), &mapping, &[]).unwrap();
-        let depot = |name| geo.provinces.query_depot(&normalized(name)).unwrap();
-        let (from_bd, from_hcm, from_hn) = (depot("Bình Dương"), depot("TP. Hồ Chí Minh"), depot("Hà Nội"));
+        let [from_bd, from_hcm, from_hn] = ["Bình Dương", "TP. Hồ Chí Minh", "Hà Nội"]
+            .map(|name| geo.provinces.query_depot(&normalized(name)).unwrap());
         let (bd, hcm, hn) = (from_bd.old, from_hcm.old, from_hn.old);
         assert_eq!((from_bd.old, from_bd.new), (bd, hcm));
         assert_eq!(from_hn.new, hn); // no row moves it
@@ -240,8 +236,8 @@ pub(crate) mod tests {
         assert_eq!(geo.wards.query(from_hcm, normalized("Thủ Dầu Một")), Some((from_bd, old))); // old and new address: one ward, from Bình Dương
         assert_eq!(geo.wards.query(from_bd, normalized("Thủ Dầu Một")), None); // retired: no new wards
         assert!(geo.wards.convert(from_hcm, normalized("Q.1"), normalized("Bến Nghé")).is_some()); // "Quận 1" in the file
-        let quan_7 = |old| geo.wards.convert(from_hcm, normalized("Quận 7"), normalized(old)).unwrap();
-        let (tan_phong, tan_quy) = (quan_7("Tân Phong"), quan_7("Tân Quy"));
+        let [tan_phong, tan_quy] = ["Tân Phong", "Tân Quy"]
+            .map(|old| geo.wards.convert(from_hcm, normalized("Quận 7"), normalized(old)).unwrap());
         assert_eq!(tan_phong, tan_quy); // two old wards, one new ward
         assert_eq!(geo.wards.query(from_hcm, normalized("Tân Hưng")), Some((from_hcm, tan_phong)));
         assert_eq!(geo.provinces.name(hcm), "Hồ Chí Minh");

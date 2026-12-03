@@ -58,10 +58,10 @@ struct RawAddress<'a> {
 /// Names normalised (spec 2.2), and the format decided (spec 2.4): a district, not absent and not empty once normalised, makes it old. A ward empty once normalised (`""`, `"  "`) is no ward.
 fn address<'de, D: Deserializer<'de>>(d: D) -> Result<Address, D::Error> {
     let RawAddress { province, district, ward } = RawAddress::deserialize(d)?;
-    let name = |s: Option<Cow<str>>| s.map(|s| NormalizedName::from(&*s)).filter(|n| !n.as_str().is_empty());
-    let ward = name(ward);
     let province = NormalizedName::from(&*province);
-    Ok(match name(district) {
+    let district = district.map(|s| NormalizedName::from(&*s)).filter(|n| !n.as_str().is_empty());
+    let ward = ward.map(|s| NormalizedName::from(&*s)).filter(|n| !n.as_str().is_empty());
+    Ok(match district {
         Some(district) => Address::Old { province, district, ward },
         None => Address::New { province, ward },
     })

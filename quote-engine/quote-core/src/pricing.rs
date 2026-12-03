@@ -176,19 +176,22 @@ pub fn check(fuel: &FuelSchedule, merger: &MergerDate, geo: &Geo, order: Order) 
     let day = fuel.check(created_at)?; // NO_PRICE_BOARD
     let from_depot = geo.provinces.query_depot(from.province()).ok_or(InputRejection::UnknownProvince)?;
     let to_depot = geo.provinces.query_depot(to.province()).ok_or(InputRejection::UnknownProvince)?;
+    // BAD_WEIGHT, BAD_DIMENSIONS: worked out here, raised where each scheme checks them. Pure, so only the place of its `?` is part of the order.
+    let chargeable = Parcel::new(weight, dims)
+        .map_err(CheckError::Rejected)
+        .and_then(|parcel| parcel.chargeable().map_err(CheckError::WeightOverflow));
     // What differs by scheme: how each address resolves, which of its depot's provinces it is in, and what LOCAL compares.
     let (from_depot, to_depot, from_province, to_province, same_locality, chargeable) = match merger.scheme(&day) {
         AddressScheme::Old => match (&from, &to) {
             // Before the merger: both old-format; LOCAL compares districts, by name. The ward is not read.
             (Address::Old { district: from_district, .. }, Address::Old { district: to_district, .. }) => {
-                let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(CheckError::WeightOverflow)?; // BAD_WEIGHT, BAD_DIMENSIONS
-                (from_depot, to_depot, from_depot.old, to_depot.old, from_district == to_district, chargeable)
+                (from_depot, to_depot, from_depot.old, to_depot.old, from_district == to_district, chargeable?) // after the district
             }
             _ => return Err(InputRejection::MissingDistrict.into()), // either one new-format
         },
         AddressScheme::New => {
             // From the merger: each address to its new ward, `from` first. An old-format one keeps its province's depot and converts its ward by the mapping (UNKNOWN_WARD); a new-format one names a new province, and its new ward leads to the depot it came from (UNKNOWN_NEW_ADDRESS). A missing ward is unknown either way. LOCAL compares wards.
-            let chargeable = Parcel::new(weight, dims)?.chargeable().map_err(CheckError::WeightOverflow)?; // BAD_WEIGHT, BAD_DIMENSIONS
+            let chargeable = chargeable?; // before the ward
             let (unknown_ward, unknown_new) = (InputRejection::UnknownWard, InputRejection::UnknownNewAddress);
             let (from_depot, from_ward, to_depot, to_ward) = match from {
                 Address::Old { district, ward, .. } => {
@@ -379,28 +382,35 @@ mod tests {
 
     #[test]
     fn chargeable_is_the_larger_weight() {
-        let m =
-            |weight, l, w, h| Parcel::Measured { weight: n(weight), dims: Dims::new(n(l), n(w), n(h)) }.chargeable();
-        assert_eq!(m(800, 30, 20, 20), grams(2400));
-        assert_eq!(m(800, 1, 1, 6), grams(800));
-        assert_eq!(m(1, 1, 1, 6), grams(2)); // 6 / 5 rounds up
+        for (case, weight, [l, w, h], chargeable) in [
+            ("the volume weight is larger", 800, [30, 20, 20], grams(2400)),
+            ("the actual weight is larger", 800, [1, 1, 6], grams(800)),
+            ("6 cm³ / 5 rounds up to 2 g", 1, [1, 1, 6], grams(2)),
+            ("cm³ past u128", 1, [u64::MAX, u64::MAX, u64::MAX], Err(WeightOverflowError)),
+            ("cm³ fit u128, grams past u64", 1, [u64::MAX, 6, 1], Err(WeightOverflowError)),
+        ] {
+            let parcel = Parcel::Measured { weight: n(weight), dims: Dims::new(n(l), n(w), n(h)) };
+            assert_eq!(parcel.chargeable(), chargeable, "{case}");
+        }
         assert_eq!(Parcel::WeightOnly(n(1500)).chargeable(), grams(1500));
         assert_eq!(Parcel::WeightOnly(n(u64::MAX)).chargeable(), grams(u64::MAX));
-        assert_eq!(m(1, u64::MAX, u64::MAX, u64::MAX), Err(WeightOverflowError)); // past `u128` cm³
-        assert_eq!(m(1, u64::MAX, 6, 1), Err(WeightOverflowError)); // fits `u128`, past `u64` grams
     }
 
     #[test]
     fn base_fee_counts_started_blocks() {
         let fees = fees();
         let f = lane_fees(30_000, 5_000);
-        let fee = |f: &LaneFees, g| base_fee(&fees, f, &ChargeableGrams(n(g)));
-        assert_eq!(fee(&f, 800), Ok(Dong(30_000)));
-        assert_eq!(fee(&f, 1000), Ok(Dong(30_000)));
-        assert_eq!(fee(&f, 1001), Ok(Dong(35_000)));
-        assert_eq!(fee(&f, 1500), Ok(Dong(35_000)));
-        assert_eq!(fee(&lane_fees(22_000, 4_000), 2200), Ok(Dong(34_000))); // spec 2.2: three started blocks
-        assert_eq!(fee(&f, u64::MAX), Err(MoneyOverflowError)); // 3.7 × 10¹⁶ blocks of 5,000 dong
+        for (case, g, base) in [
+            ("under the first block", 800, Ok(Dong(30_000))),
+            ("exactly the first block", 1000, Ok(Dong(30_000))),
+            ("1 g over starts a block", 1001, Ok(Dong(35_000))),
+            ("exactly one extra block", 1500, Ok(Dong(35_000))),
+            ("3.7 × 10¹⁶ blocks of 5,000 dong", u64::MAX, Err(MoneyOverflowError)),
+        ] {
+            assert_eq!(base_fee(&fees, &f, &ChargeableGrams(n(g))), base, "{case}");
+        }
+        let spec = base_fee(&fees, &lane_fees(22_000, 4_000), &ChargeableGrams(n(2200)));
+        assert_eq!(spec, Ok(Dong(34_000)), "spec 2.2: 2,200 g is three started blocks");
     }
 
     #[test]
@@ -436,11 +446,15 @@ mod tests {
 
     #[test]
     fn total_rounds_half_up_to_1000() {
-        let total = |base, surcharge| Dong::from(Price::new(Dong(base), Dong(surcharge)).unwrap().total());
-        assert_eq!(total(35_000, 1_050), Dong(36_000));
-        assert_eq!(total(15_000, 450), Dong(15_000));
-        assert_eq!(total(15_000, 500), Dong(16_000));
-        assert_eq!(total(15_000, 499), Dong(15_000));
+        for (case, base, surcharge, rounded) in [
+            ("order-0001", 35_000, 1_050, 36_000),
+            ("450 rounds down", 15_000, 450, 15_000),
+            ("500 rounds up", 15_000, 500, 16_000),
+            ("499 rounds down", 15_000, 499, 15_000),
+        ] {
+            let total = Price::new(Dong(base), Dong(surcharge)).unwrap().total();
+            assert_eq!(Dong::from(total), Dong(rounded), "{case}");
+        }
         assert_eq!(Price::new(Dong(u64::MAX - 499), Dong(0)), Err(MoneyOverflowError)); // rounding up would pass `u64::MAX`
     }
 }

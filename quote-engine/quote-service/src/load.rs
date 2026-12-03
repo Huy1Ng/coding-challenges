@@ -15,8 +15,8 @@ use serde::de::DeserializeOwned;
 use crate::text::{self, Ymd};
 use quote_core::collections::{DuplicatedKeyError, NonEmpty};
 use quote_core::fees::{Fees, LaneFees, Lanes};
+use quote_core::geo::Geo;
 use quote_core::geo::build::{MappingRow, ProvinceRow, Road};
-use quote_core::geo::{Geo, Province, Region};
 use quote_core::hub::{CapacityBoard, CapacitySchedule};
 use quote_core::merger::MergerDate;
 use quote_core::routing::DistanceRule;
@@ -85,13 +85,9 @@ pub fn compile(files: &DataFiles) -> Result<DataFolder> {
     let edges: Vec<Road> = roads.roads.iter().map(|r| Road { from: &r.from, to: &r.to, km: Km(r.km) }).collect();
     let geo = Geo::build(&provinces, &mapping, &edges)?;
 
-    let province = |name: &str| {
-        geo.provinces.query_province(&NormalizedName::from(name)).with_context(|| format!("unknown province {name}"))
-    };
-    let region = |name: &str| geo.regions.query(name).with_context(|| format!("unknown region {name}"));
     let fees = fees(json(files.fees, "fees.json")?);
     let fuel = fuel_boards(json(files.fuel_prices, "fuel-prices.json")?)?;
-    let capacity = capacity_boards(json(files.capacity, "capacity.json")?, &province, &region)?;
+    let capacity = capacity_boards(json(files.capacity, "capacity.json")?, &geo)?;
 
     let merger = MergerDate::new(merger_date);
     let distance_rule = DistanceRule::new(roads.effective_from, Km(roads.motorbike_max_km), roads.extra_day_km);
@@ -167,12 +163,6 @@ enum TruckFuel {
 /// `fees.json`, key for key: the block sizes, one `LaneFees` per lane, each vehicle's reference price, and the surcharge settings. Parsed already, so it cannot fail.
 fn fees(f: FeesFile) -> Fees {
     let FeesFile { first_block_g, extra_block_g, lanes, fuel, surcharge_percent_per_step, cap_percent } = f;
-    let lane_fees = |l: LaneFile| LaneFees {
-        first_block: Dong(l.first_block),
-        per_extra_block: Dong(l.per_extra_block),
-        vehicle: l.vehicle,
-        transit_days: Days(l.transit_days),
-    };
     let LanesFile { local, same_province, same_region, cross_region } = lanes;
     // The spec fixes what each vehicle burns: `FuelFile` parses only that, so a file that says otherwise stops the load.
     let MotorbikeFuel::Petrol { reference_price: petrol } = fuel.motorbike;
@@ -189,6 +179,17 @@ fn fees(f: FeesFile) -> Fees {
         reference_price: FuelPrices { petrol: Dong(petrol), diesel: Dong(diesel) },
         surcharge_percent_per_step,
         cap_percent,
+    }
+}
+
+/// One row of fees.json `lanes`.
+fn lane_fees(l: LaneFile) -> LaneFees {
+    let LaneFile { first_block, per_extra_block, vehicle, transit_days } = l;
+    LaneFees {
+        first_block: Dong(first_block),
+        per_extra_block: Dong(per_extra_block),
+        vehicle,
+        transit_days: Days(transit_days),
     }
 }
 
@@ -226,21 +227,25 @@ struct CapacityBoardFile {
     truck_kg_per_day: HashMap<String, u64>,
 }
 
-fn capacity_boards(
-    files: Vec<CapacityBoardFile>,
-    province: &impl Fn(&str) -> Result<Province>,
-    region: &impl Fn(&str) -> Result<Region>,
-) -> Result<CapacitySchedule> {
+fn capacity_boards(files: Vec<CapacityBoardFile>, geo: &Geo) -> Result<CapacitySchedule> {
     let mut boards = Vec::with_capacity(files.len());
     for b in files {
         let day = b.effective_from;
         let mut board = CapacityBoard::builder(day);
-        let on = |name: &str| format!("capacity.json: {name} twice on the board of {}", Ymd(day));
         for (name, n) in b.motorbike_kg_per_day {
-            board.motorbike(province(&name)?, kg(n)?).map_err(|_| anyhow!(on(&name)))?;
+            let province = geo
+                .provinces
+                .query_province(&NormalizedName::from(&*name))
+                .with_context(|| format!("unknown province {name}"))?;
+            board
+                .motorbike(province, kg(n)?)
+                .map_err(|_| anyhow!("capacity.json: {name} twice on the board of {}", Ymd(day)))?;
         }
         for (name, n) in b.truck_kg_per_day {
-            board.truck(region(&name)?, kg(n)?).map_err(|_| anyhow!(on(&name)))?;
+            let region = geo.regions.query(&name).with_context(|| format!("unknown region {name}"))?;
+            board
+                .truck(region, kg(n)?)
+                .map_err(|_| anyhow!("capacity.json: {name} twice on the board of {}", Ymd(day)))?;
         }
         boards.push(board.finish());
     }
