@@ -1,6 +1,6 @@
 /*! The functional core: no IO. The data's own tables live here (`geo::Geo`), kept as the files spell them; names are looked up as `NormalizedName`s (spec 2.2, `quote_utils::name`), and every value owns what it holds. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`dispatch(&mut Hubs, ..)`): the caller owns the state and lends it; reaching outside the arguments is not.
 
-The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Beneath them, the core's own data structures, which know nothing of the spec (`collections`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`vehicle::FuelSchedule`), and each hub's daily capacity (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). The address scheme has no schedule: it changes once, on the merger date (`merger::MergerDate`), a marker the stages split on. The distance rule has none either: it starts once (`routing::DistanceRule`), a layer over the lane that replaces its vehicle for orders dated from then on. Orders start on a day every schedule covers (`calendar::CalendarStartDate`), so on an order's day none is missing.
+The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Beneath them, the core's own data structures, which know nothing of the spec (`collections`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`vehicle::FuelSchedule`), and each hub's daily capacity (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). The address scheme has no schedule: it changes once, on the merger date (`merger::MergerDate`), a marker the stages split on. The distance rule has none either: it starts once (`routing::DistanceRule`), a layer over the lane that replaces its vehicle for orders dated from then on. No order is dated before the first fuel board (`vehicle::FuelSchedule::check`), and spec 2.1 puts the first capacity board no later, so on an order's day no schedule is missing.
 
 Each stage is a verb, and its function is named after it: `pricing::check` (`Order → Checked`), `routing::route` (`Checked → Routed`), `fit::fit` (`Routed → Fitted`), `pricing::price` (`Fitted → Priced`), `dispatch::dispatch` (`Priced → Quote`). A stage fails with an error named after it (`CheckError`, `FitError`, `DispatchError`) or after its one cause (`NoRouteError`, `MoneyOverflowError`). This file is the entry point: it re-exports the stages and chains them in `quote`, so the story reads in one place.
 */
@@ -22,7 +22,7 @@ pub use pricing::{check, price};
 pub use routing::route;
 pub use vehicle::Vehicle;
 
-use calendar::{CalendarStartDate, OutOfCalendarError};
+use calendar::OutOfCalendarError;
 use dispatch::DispatchError;
 use fees::Fees;
 use fit::FitError;
@@ -140,14 +140,13 @@ impl From<DispatchError> for QuoteError {
     }
 }
 
-/// The whole flow for one order; each step raises its own reasons, in spec order. `check` admits the order's day, and it travels inside the order from stage to stage; the schedules are borrowed, so each stage looks up what is in force on that day itself, and no stage can be handed another day's value. Only `dispatch` takes `hubs`: every step before it is pure.
+/// The whole flow for one order; each step raises its own reasons, in spec order. `check` checks the order's day against the first fuel board, and the day travels inside the order from stage to stage; the schedules are borrowed, so each stage looks up what is in force on that day itself, and no stage can be handed another day's value. Only `dispatch` takes `hubs`: every step before it is pure.
 #[expect(
     clippy::too_many_arguments,
     reason = "each schedule is its own argument, so the signature lists what the flow reads"
 )]
 pub fn quote(
     fees: &Fees,
-    start: &CalendarStartDate,
     fuel: &FuelSchedule,
     merger: &MergerDate,
     distance_rule: &DistanceRule,
@@ -156,7 +155,7 @@ pub fn quote(
     hubs: &mut Hubs,
     order: Order,
 ) -> Result<Quote, QuoteError> {
-    let checked = check(start, merger, geo, order)?; // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
+    let checked = check(fuel, merger, geo, order)?; // NO_PRICE_BOARD … UNKNOWN_NEW_ADDRESS
     let routed = route(fees, distance_rule, geo, checked)?; // NO_ROUTE
     let fitted = fit(capacity, merger, routed)?; // TOO_HEAVY
     let priced = price(fees, fuel, fitted)?;
@@ -239,7 +238,6 @@ mod tests {
         board.motorbike(ho_chi_minh, Grams(60_000)).unwrap();
         board.truck(binh_duong.region(), Grams(500_000)).unwrap();
         let capacity = CapacitySchedule::collect(NonEmpty::new(board.finish())).unwrap();
-        let start = CalendarStartDate::new(&fuel); // 06-26: the first fuel board
         let mut hubs = Hubs::default();
 
         // The order, as the edge builds it from JSON: names normalised, nothing looked up. Before the merger no check reads the wards.
@@ -259,7 +257,7 @@ mod tests {
             dims: [Field::Absent, Field::Absent, Field::Absent],
         };
 
-        let quote = quote(&fees, &start, &fuel, &merger, &distance_rule, &capacity, &geo, &mut hubs, order).unwrap();
+        let quote = quote(&fees, &fuel, &merger, &distance_rule, &capacity, &geo, &mut hubs, order).unwrap();
         assert_eq!(quote.lane, Lane::SameRegion); // two provinces, one region
         assert_eq!(quote.price, pricing::Price::new(Dong(35_000), Dong(1_050)).unwrap()); // 30,000 + one extra block; diesel 19,707: one step of 3%
         assert_eq!(Dong::from(quote.price.total()), Dong(36_000));

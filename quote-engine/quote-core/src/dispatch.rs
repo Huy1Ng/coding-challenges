@@ -169,7 +169,7 @@ mod tests {
     /// A routed order by hand, as `route` would make it: only the vehicle, the origin, the weight and the day matter here.
     fn routed(vehicle: Vehicle, origin: Depot, g: u64, day: Date) -> Routed {
         Routed {
-            day: OrderDate::any(day),
+            day: OrderDate::new(day),
             lane: Lane::Local,
             origin,
             chargeable: grams(g),

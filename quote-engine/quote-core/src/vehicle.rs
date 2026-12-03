@@ -1,4 +1,4 @@
-//! Vehicles (spec 2.2 step 3, 2.5): a motorbike or a truck, and the fuel each burns. A motorbike burns petrol and a truck diesel, always, so a fuel price is read by vehicle. `FuelSchedule` is fuel prices by date (spec 2.4), read on the order date with `FuelSchedule::on`. Its first board's date is the calendar start date: an order before it is NO_PRICE_BOARD.
+//! Vehicles (spec 2.2 step 3, 2.5): a motorbike or a truck, and the fuel each burns. A motorbike burns petrol and a truck diesel, always, so a fuel price is read by vehicle. `FuelSchedule` is fuel prices by date (spec 2.4), read on the order date with `FuelSchedule::on`. An order dated before its first board is NO_PRICE_BOARD (`FuelSchedule::check`).
 
 use time::Date;
 
@@ -36,7 +36,7 @@ pub struct FuelBoard {
     pub prices: FuelPrices,
 }
 
-/// Fuel prices by date: each board's from its date until the next. The first board's date is the calendar start date (`calendar::CalendarStartDate`): no order is admitted before it, so on an order date there are always prices.
+/// Fuel prices by date: each board's from its date until the next. `check` passes no order dated before the first board, so on an order date there are always prices.
 #[derive(Debug)]
 pub struct FuelSchedule {
     prices: StepFunction<Date, FuelPrices>,
@@ -55,13 +55,35 @@ impl FuelSchedule {
         Ok(FuelSchedule { prices: by_day })
     }
 
-    /// The first board's date: the calendar start date.
-    pub(crate) fn start(&self) -> Date {
-        self.prices.first_key()
+    /// `created_at` as an order date: on or after the first fuel board; before it, NO_PRICE_BOARD.
+    pub fn check(&self, created_at: Date) -> Result<OrderDate, NoPriceBoardError> {
+        if created_at < self.prices.first_key() {
+            return Err(NoPriceBoardError);
+        }
+        Ok(OrderDate::new(created_at))
     }
 
     /// The prices in force on `day`: the latest board's on or before it. A new value, cloned from the schedule.
     pub fn on(&self, day: &OrderDate) -> FuelPrices {
         self.prices.at(Date::from(day)).clone()
+    }
+}
+
+/// The order is dated before the first fuel board: NO_PRICE_BOARD.
+#[derive(PartialEq, Eq, Debug)]
+pub struct NoPriceBoardError;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::date;
+
+    #[test]
+    fn an_order_before_the_first_fuel_board_is_no_price_board() {
+        let prices = FuelPrices { petrol: Dong(20_000), diesel: Dong(18_000) };
+        let fuel =
+            FuelSchedule::collect(NonEmpty::new(FuelBoard { effective_from: date!(2025 - 06 - 26), prices })).unwrap();
+        assert_eq!(fuel.check(date!(2025 - 06 - 25)), Err(NoPriceBoardError));
+        assert_eq!(fuel.check(date!(2025 - 06 - 26)).map(Date::from), Ok(date!(2025 - 06 - 26)));
     }
 }

@@ -1,6 +1,6 @@
 /*! Spec 2.2, in two stages: `check` (`Order → Checked`: the input checks, the lane, the chargeable weight) and `price` (`Fitted → Priced`: base fee, surcharge and total), each step its own function. Between the two, `route` and `fit` raise NO_ROUTE and TOO_HEAVY, so `price` meets only parcels that fit a hub.
 
-The edge parses a line into an `Order` and judges nothing. `check` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the order date from `CalendarStartDate`, the side of the merger from `AddressScheme`, a name from `Geo`, the parcel from `Parcel::new`. Each name is looked up when its check comes, so a pre-merger order never reads the mapping. Only the first failing check is printed, so the order is part of the answer.
+The edge parses a line into an `Order` and judges nothing. `check` raises the input reasons in the spec's order (2.2 step 5, 2.3 step 5), each from the type that owns it: the order date from `FuelSchedule`, the side of the merger from `AddressScheme`, a name from `Geo`, the parcel from `Parcel::new`. Each name is looked up when its check comes, so a pre-merger order never reads the mapping. Only the first failing check is printed, so the order is part of the answer.
 */
 
 use std::fmt;
@@ -8,12 +8,12 @@ use std::num::NonZeroU64;
 
 use time::Date;
 
-use super::calendar::{CalendarStartDate, NoPriceBoardError, OrderDate};
+use super::calendar::OrderDate;
 use super::fees::{Fees, LaneFees};
 use super::fit::Fitted;
 use super::geo::{Address, Depot, Geo};
 use super::merger::{AddressScheme, MergerDate};
-use super::vehicle::FuelSchedule;
+use super::vehicle::{FuelSchedule, NoPriceBoardError};
 use super::{Days, Dong, Grams, InputRejection, Km, Lane, Vehicle};
 
 // Every value is exact, or the step says why it is not. The few saturating steps are exact too: each bound is the spec's own answer (nothing over the first block, no step below the reference, the cap). A volume weight past `u64::MAX` grams is `WeightOverflowError`, and a price past `u64::MAX` dong is `MoneyOverflowError`: both fatal, and both raised where they arise.
@@ -169,11 +169,11 @@ impl From<NoPriceBoardError> for CheckError {
 
 /** Stage `Order → Checked`: the input checks, in spec order (2.2 step 5): NO_PRICE_BOARD; UNKNOWN_PROVINCE; MISSING_DISTRICT (before the merger only); BAD_WEIGHT; BAD_DIMENSIONS; UNKNOWN_WARD or UNKNOWN_NEW_ADDRESS (from the merger on, `from` first). Each check looks at both ends before the next starts.
 
-The order date is admitted first (`CalendarStartDate::admit`), and the address scheme is the one in force on it, read here, so a missing district matters before the merger and an unknown ward from it on. Each scheme's arm runs its checks in its own spec order: the parcel comes after the district before the merger, and before the ward from it on.
+The order date is checked first (`FuelSchedule::check`), and the address scheme is the one in force on it, read here, so a missing district matters before the merger and an unknown ward from it on. Each scheme's arm runs its checks in its own spec order: the parcel comes after the district before the merger, and before the ward from it on.
 */
-pub fn check(start: &CalendarStartDate, merger: &MergerDate, geo: &Geo, order: Order) -> Result<Checked, CheckError> {
+pub fn check(fuel: &FuelSchedule, merger: &MergerDate, geo: &Geo, order: Order) -> Result<Checked, CheckError> {
     let Order { created_at, from, to, weight, dims } = order;
-    let day = start.admit(created_at)?;
+    let day = fuel.check(created_at)?; // NO_PRICE_BOARD
     let from_depot = geo.provinces.query_depot(from.province()).ok_or(InputRejection::UnknownProvince)?;
     let to_depot = geo.provinces.query_depot(to.province()).ok_or(InputRejection::UnknownProvince)?;
     // What differs by scheme: how each address resolves, which of its depot's provinces it is in, and what LOCAL compares.

@@ -13,7 +13,6 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::text::{self, Ymd};
-use quote_core::calendar::CalendarStartDate;
 use quote_core::collections::{DuplicatedKeyError, NonEmpty};
 use quote_core::fees::{Fees, LaneFees, Lanes};
 use quote_core::geo::build::{MappingRow, ProvinceRow, Road};
@@ -29,7 +28,6 @@ use time::Date;
 /// Everything in the data folder that a run only reads, compiled: one part per core concern. The core never sees this bundle, only its parts.
 pub struct DataFolder {
     pub fees: Fees,
-    pub start: CalendarStartDate,
     pub fuel: FuelSchedule,
     pub merger: MergerDate,
     pub distance_rule: DistanceRule,
@@ -94,11 +92,10 @@ pub fn compile(files: &DataFiles) -> Result<DataFolder> {
     let fees = fees(json(files.fees, "fees.json")?);
     let fuel = fuel_boards(json(files.fuel_prices, "fuel-prices.json")?)?;
     let capacity = capacity_boards(json(files.capacity, "capacity.json")?, &province, &region)?;
-    let start = CalendarStartDate::new(&fuel);
 
     let merger = MergerDate::new(merger_date);
     let distance_rule = DistanceRule::new(roads.effective_from, Km(roads.motorbike_max_km), roads.extra_day_km);
-    Ok(DataFolder { fees, start, fuel, merger, distance_rule, capacity, geo })
+    Ok(DataFolder { fees, fuel, merger, distance_rule, capacity, geo })
 }
 
 /// A JSON file, parsed straight into its typed shape: a missing key, a zero where a divisor goes, an unknown vehicle or a bad date stops the load here, named by serde.
@@ -203,7 +200,7 @@ struct FuelBoardFile {
     diesel: u64,
 }
 
-/// The first board's date is the calendar start date: an order before it is NO_PRICE_BOARD. The boards in any order in the file.
+/// An order dated before the first board is NO_PRICE_BOARD. The boards in any order in the file.
 fn fuel_boards(files: Vec<FuelBoardFile>) -> Result<FuelSchedule> {
     let boards = files
         .into_iter()
