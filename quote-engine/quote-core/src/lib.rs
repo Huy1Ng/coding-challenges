@@ -1,6 +1,6 @@
 /*! The functional core: no IO. The data's own tables live here (`geo::Geo`), kept as the files spell them; names are looked up as `NormalizedName`s (spec 2.2, `quote_utils::name`), and every value owns what it holds. Every function completes from its arguments alone: no files, stdin, network or clock. Mutation is fine (`dispatch(&mut Hubs, ..)`): the caller owns the state and lends it; reaching outside the arguments is not.
 
-The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Beneath them, the core's own data structures, which know nothing of the spec (`collections`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`vehicle::FuelSchedule`), and each hub's daily capacity (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). The address scheme has no schedule: it changes once, on the merger date (`merger::MergerDate`), a marker the stages split on. The distance rule has none either: it starts once (`routing::DistanceRule`), a layer over the lane that replaces its vehicle for orders dated from then on. No order is dated before the first fuel board (`vehicle::FuelSchedule::check`), and spec 2.1 puts the first capacity board no later, so on an order's day no schedule is missing.
+The data comes in three layers, each built on the ones before. Substrate never changes: depots, their names, the places they sit in before and after the merger, the wards of the mapping, and roads (`geo`), days (`calendar`). Beneath them, the core's own data structures, which know nothing of the spec (`collections`). Facts are what is true on a day; each dated one has a schedule, read with `on(day)`: fees per lane (`fees`, the same every day), fuel prices (`fuel::FuelSchedule`), and each hub's daily capacity (`hub::CapacitySchedule`), kept apart from what this run has used of it (`hub::Hubs`). The address scheme has no schedule: it changes once, on the merger date (`merger::MergerDate`), a marker the stages split on. The distance rule has none either: it starts once (`routing::DistanceRule`), a layer over the lane that replaces its vehicle for orders dated from then on. No order is dated before the first fuel board (`fuel::FuelSchedule::check`), and spec 2.1 puts the first capacity board no later, so on an order's day no schedule is missing.
 
 Each stage is a verb, and its function is named after it: `pricing::check` (`Order → Checked`), `routing::route` (`Checked → Routed`), `fit::fit` (`Routed → Fitted`), `pricing::price` (`Fitted → Priced`), `dispatch::dispatch` (`Priced → Quote`). A stage fails with an error named after it (`CheckError`, `FitError`, `DispatchError`) or after its one cause (`NoRouteError`, `MoneyOverflowError`). This file is the entry point: it re-exports the stages and chains them in `quote`, so the story reads in one place.
 */
@@ -9,29 +9,29 @@ pub mod collections;
 pub mod dispatch;
 pub mod fees;
 pub mod fit;
+pub mod fuel;
 pub mod geo;
 pub mod hub;
 pub mod merger;
 pub mod pricing;
 pub mod routing;
-pub mod vehicle;
 
 pub use dispatch::{Quote, dispatch};
 pub use fit::fit;
+pub use fuel::Vehicle;
 pub use pricing::{check, price};
 pub use routing::route;
-pub use vehicle::Vehicle;
 
 use calendar::OutOfCalendarError;
 use dispatch::DispatchError;
 use fees::Fees;
 use fit::FitError;
+use fuel::FuelSchedule;
 use geo::Geo;
 use hub::{CapacitySchedule, Hubs, UnlistedHubError};
 use merger::MergerDate;
 use pricing::{CheckError, MoneyOverflowError, Order, WeightOverflowError};
 use routing::{DistanceRule, NoRouteError};
-use vehicle::FuelSchedule;
 
 /* The shared vocabulary. Each unit is its own type, so a signature that takes `Grams` rejects `Dong`. The field is public: any number is a valid amount, and a body that mixes units unpacks them on purpose (`let Grams(g) = ..`).
 Arithmetic stays on the unpacked numbers, and the types add no operators. Where input or data can push a value past its type, the step checks it and says what that means (a rejection or an error), or saturates where the bound is the spec's own answer (a floor of zero, a cap); elsewhere plain operators, which panic on overflow in every build (`overflow-checks`), so only a bug reaches one.
@@ -178,11 +178,11 @@ mod tests {
     use super::*;
     use collections::NonEmpty;
     use fees::{LaneFees, Lanes};
+    use fuel::{FuelBoard, FuelPrices};
     use geo::Address;
     use geo::build::{MappingRow, ProvinceRow};
     use hub::CapacityBoard;
     use pricing::Field;
-    use vehicle::{FuelBoard, FuelPrices};
 
     /** The whole flow on order-0001 of the worked examples: 1,500 g from Bình Dương to Hồ Chí Minh on 2025-06-30. A tutorial: it builds every input from public constructors, the way `load` and the edge do.
 

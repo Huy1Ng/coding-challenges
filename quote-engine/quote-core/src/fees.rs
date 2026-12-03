@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU64;
 
-use super::vehicle::FuelPrices;
+use super::fuel::FuelPrices;
 use super::{Days, Dong, Grams, Lane, Percent, Vehicle};
 
 /// fees.json, one field per key.

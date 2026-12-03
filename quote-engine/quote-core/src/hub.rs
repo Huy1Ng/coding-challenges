@@ -12,7 +12,7 @@ use time::Date;
 
 use crate::calendar::OutOfCalendarError;
 use crate::collections::{DuplicatedKeyError, MaxTree, NonEmpty, StepFunction};
-use crate::dispatch::{DispatchError, PickupDate};
+use crate::dispatch::DispatchError;
 use crate::geo::{Geo, Province, Region};
 use crate::pricing::ChargeableGrams;
 use crate::{Grams, Vehicle};
@@ -231,13 +231,31 @@ impl Used {
         let stop = end.map_or(self.index(Date::MAX) + 1, |end| self.index(end)); // the days searched: before `stop`
         loop {
             if let Some(i) = self.left.first_at_least(start, g).filter(|&i| i < stop) {
-                return Ok(Some((i, PickupDate::new(self.day(i)?))));
+                return Ok(Some((i, PickupDate(self.day(i)?))));
             }
             if self.left.len() >= stop {
                 return Ok(None);
             }
             self.fill(capacity, (2 * self.left.len()).min(stop))?;
         }
+    }
+}
+
+/// The day an order is picked up: the first day from its order date on with room in its hub. Only a hub makes one, for the day it finds room, and the slot hands it over only on `PickupSlot::confirm`, once the room is taken. It reads as a `Date` (`From`), never the other way.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PickupDate(Date);
+
+impl From<&PickupDate> for Date {
+    fn from(pickup: &PickupDate) -> Date {
+        let &PickupDate(day) = pickup;
+        day
+    }
+}
+
+impl From<PickupDate> for Date {
+    fn from(pickup: PickupDate) -> Date {
+        let PickupDate(day) = pickup;
+        day
     }
 }
 
@@ -337,7 +355,7 @@ pub(crate) mod tests {
         {
             let World { capacity, hubs } = &mut world;
             let pickup_slot = hubs.find(capacity, motorbike(), &grams(60_000), day, None).unwrap().unwrap();
-            assert_eq!(pickup_slot.pickup(), &PickupDate::new(day));
+            assert_eq!(pickup_slot.pickup(), &PickupDate(day));
         } // the slot is dropped unconfirmed, as in `dispatch` when the promise fails
         assert_eq!(world.take(motorbike(), 60_000, day), Ok(Some(day)), "the whole day was still there");
         assert_eq!(world.take(motorbike(), 60_000, day), Ok(Some(date!(2025 - 06 - 27))), "and now it is taken");

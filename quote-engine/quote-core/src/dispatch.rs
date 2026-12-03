@@ -6,7 +6,7 @@ The hubs are the one piece of state a run changes. The core keeps none of its ow
 use time::Date;
 
 use super::calendar::OutOfCalendarError;
-use super::hub::{CapacitySchedule, Hub, Hubs, UnlistedHubError};
+use super::hub::{CapacitySchedule, Hub, Hubs, PickupDate, UnlistedHubError};
 use super::merger::{AddressScheme, MergerDate};
 use super::pricing::{ChargeableGrams, Price, Priced};
 use super::{Days, Km, Lane};
@@ -63,8 +63,7 @@ pub fn dispatch(
 
 /// The promise: the pickup plus transit, then plus the extra days for distance.
 fn promise(pickup: &PickupDate, transit: Days, extra_days: Days) -> Result<PromisedDate, OutOfCalendarError> {
-    let &PickupDate(day) = pickup;
-    Ok(PromisedDate(extra_days.after(transit.after(day)?)?))
+    Ok(PromisedDate(extra_days.after(transit.after(Date::from(pickup))?)?))
 }
 
 /// The spec's quote: the price and its days, printed as `"status": "quoted"`. Plain data to read: only `dispatch` makes one, since only the core makes its two dates.
@@ -78,27 +77,9 @@ pub struct Quote {
     pub promised: PromisedDate,
 }
 
-/// The day an order is picked up: the first day from its order date on with room in its hub. A hub makes one (`new`) for the day it finds room, and the slot hands it over only on `PickupSlot::confirm`, once the room is taken; it reads as a `Date` (`From`), never the other way.
-#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct PickupDate(Date);
-
 /// The day a parcel is promised to arrive: its pickup, plus transit, plus any extra days for distance. Only `promise` makes one, from a pickup; it reads as a `Date` (`From`), never the other way.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PromisedDate(Date);
-
-impl PickupDate {
-    /// For a hub only: `day` is the day it found room on.
-    pub(crate) fn new(day: Date) -> PickupDate {
-        PickupDate(day)
-    }
-}
-
-impl From<PickupDate> for Date {
-    fn from(pickup: PickupDate) -> Date {
-        let PickupDate(day) = pickup;
-        day
-    }
-}
 
 impl From<PromisedDate> for Date {
     fn from(promised: PromisedDate) -> Date {
@@ -114,9 +95,9 @@ mod tests {
     use time::macros::date;
 
     use super::*;
-    use crate::calendar::OrderDate;
     use crate::collections::NonEmpty;
     use crate::fit::{FitError, Fitted, fit};
+    use crate::fuel::{EffectiveOrderDate, FuelBoard, FuelPrices, FuelSchedule};
     use crate::geo::build::{MappingRow, ProvinceRow};
     use crate::geo::{Depot, Geo};
     use crate::hub::tests::{JUNE, grams, shrinking};
@@ -127,8 +108,11 @@ mod tests {
 
     #[test]
     fn a_promise_past_the_calendar_is_out_of_calendar() {
-        let last = PickupDate::new(date!(9999 - 12 - 31));
-        assert_eq!(promise(&last, Days(1), Days(0)), Err(OutOfCalendarError));
+        let capacity = CapacitySchedule::collect(shrinking()).unwrap();
+        let mut hubs = Hubs::default();
+        let hub = Hub::of(Vehicle::Motorbike, ha_noi().old);
+        let pickup_slot = hubs.find(&capacity, hub, &grams(1), date!(9999 - 12 - 31), None).unwrap().unwrap();
+        assert_eq!(promise(pickup_slot.pickup(), Days(1), Days(0)), Err(OutOfCalendarError));
     }
 
     // ---- The stages that read the hubs: `fit`, then `dispatch`
@@ -169,7 +153,7 @@ mod tests {
     /// A routed order by hand, as `route` would make it: only the vehicle, the origin, the weight and the day matter here.
     fn routed(vehicle: Vehicle, origin: Depot, g: u64, day: Date) -> Routed {
         Routed {
-            day: OrderDate::new(day),
+            day: order_date(day),
             lane: Lane::Local,
             origin,
             chargeable: grams(g),
@@ -177,6 +161,13 @@ mod tests {
             vehicle,
             extra_days: Days(0),
         }
+    }
+
+    /// `day` as an order date, the real way: a fuel board in force since the start of the calendar.
+    fn order_date(day: Date) -> EffectiveOrderDate {
+        let prices = FuelPrices { petrol: Dong(0), diesel: Dong(0) };
+        let fuel = FuelSchedule::collect(NonEmpty::new(FuelBoard { effective_from: Date::MIN, prices })).unwrap();
+        fuel.check(day).unwrap()
     }
 
     // ---- One depot, alone in its province and region; the merger far off

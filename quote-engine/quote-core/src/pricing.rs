@@ -8,12 +8,12 @@ use std::num::NonZeroU64;
 
 use time::Date;
 
-use super::calendar::OrderDate;
 use super::fees::{Fees, LaneFees};
 use super::fit::Fitted;
+use super::fuel::EffectiveOrderDate;
+use super::fuel::{FuelSchedule, NoPriceBoardError};
 use super::geo::{Address, Depot, Geo};
 use super::merger::{AddressScheme, MergerDate};
-use super::vehicle::{FuelSchedule, NoPriceBoardError};
 use super::{Days, Dong, Grams, InputRejection, Km, Lane, Vehicle};
 
 // Every value is exact, or the step says why it is not. The few saturating steps are exact too: each bound is the spec's own answer (nothing over the first block, no step below the reference, the cap). A volume weight past `u64::MAX` grams is `WeightOverflowError`, and a price past `u64::MAX` dong is `MoneyOverflowError`: both fatal, and both raised where they arise.
@@ -140,7 +140,7 @@ pub struct Order {
 
 /// An order that passed every input check for its date: the order date, the lane, the depots of its two addresses (the road distance runs between them; the origin's gives the hub), and the weight it is charged by. Only `check` makes one. Not `Clone`: `route` consumes it.
 pub struct Checked {
-    pub(super) day: OrderDate,
+    pub(super) day: EffectiveOrderDate,
     pub(super) lane: Lane,
     pub(super) origin: Depot,
     pub(super) destination: Depot,
@@ -321,7 +321,7 @@ impl From<RoundedTotal> for Dong {
 /// A fitted order with its price and its days to add. Opaque outside the core: only `price` builds one, and `dispatch::dispatch` consumes it. Not `Clone`: one checked, one priced, one quote.
 #[derive(Debug)]
 pub struct Priced {
-    pub(super) day: OrderDate,
+    pub(super) day: EffectiveOrderDate,
     pub(super) lane: Lane,
     pub(super) chargeable: ChargeableGrams,
     pub(super) distance: Option<Km>,
@@ -348,7 +348,7 @@ mod tests {
     use super::*;
     use crate::Vehicle;
     use crate::fees::Lanes;
-    use crate::vehicle::FuelPrices;
+    use crate::fuel::FuelPrices;
 
     fn n(x: u64) -> NonZeroU64 {
         NonZeroU64::new(x).unwrap()

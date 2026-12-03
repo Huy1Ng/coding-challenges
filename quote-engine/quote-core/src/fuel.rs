@@ -1,9 +1,8 @@
-//! Vehicles (spec 2.2 step 3, 2.5): a motorbike or a truck, and the fuel each burns. A motorbike burns petrol and a truck diesel, always, so a fuel price is read by vehicle. `FuelSchedule` is fuel prices by date (spec 2.4), read on the order date with `FuelSchedule::on`. An order dated before its first board is NO_PRICE_BOARD (`FuelSchedule::check`).
+//! Fuel (spec 2.4): fuel prices by date (`FuelSchedule`), read on the order date with `FuelSchedule::on`, and the order date itself: an order dated before the first board is NO_PRICE_BOARD, and one on or after it becomes an `EffectiveOrderDate` (`FuelSchedule::check`), the day every later stage reads. Prices are read by vehicle (spec 2.2 step 3, 2.5): a motorbike burns petrol and a truck diesel, always.
 
 use time::Date;
 
 use super::Dong;
-use super::calendar::OrderDate;
 use super::collections::{DuplicatedKeyError, NonEmpty, StepFunction};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,16 +55,34 @@ impl FuelSchedule {
     }
 
     /// `created_at` as an order date: on or after the first fuel board; before it, NO_PRICE_BOARD.
-    pub fn check(&self, created_at: Date) -> Result<OrderDate, NoPriceBoardError> {
+    pub fn check(&self, created_at: Date) -> Result<EffectiveOrderDate, NoPriceBoardError> {
         if created_at < self.prices.first_key() {
             return Err(NoPriceBoardError);
         }
-        Ok(OrderDate::new(created_at))
+        Ok(EffectiveOrderDate(created_at))
     }
 
     /// The prices in force on `day`: the latest board's on or before it. A new value, cloned from the schedule.
-    pub fn on(&self, day: &OrderDate) -> FuelPrices {
+    pub fn on(&self, day: &EffectiveOrderDate) -> FuelPrices {
         self.prices.at(Date::from(day)).clone()
+    }
+}
+
+/// The day an order was placed (`created_at`), known to be on or after the first fuel board, so every schedule is in effect on it. A domain type every stage downstream of `check` reads: it picks the fuel prices, the address scheme and whether the distance rule applies, and the walk for room starts on it. Only `FuelSchedule::check` makes one, so fuel has prices on it and on every later day, and so does capacity: spec 2.1 promises the first capacity board is no later than the first fuel board. It reads as a `Date` (`From`), never the other way.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct EffectiveOrderDate(Date);
+
+impl From<&EffectiveOrderDate> for Date {
+    fn from(order: &EffectiveOrderDate) -> Date {
+        let &EffectiveOrderDate(day) = order;
+        day
+    }
+}
+
+impl From<EffectiveOrderDate> for Date {
+    fn from(order: EffectiveOrderDate) -> Date {
+        let EffectiveOrderDate(day) = order;
+        day
     }
 }
 

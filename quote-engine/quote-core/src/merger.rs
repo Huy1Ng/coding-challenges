@@ -3,7 +3,7 @@
 
 use time::Date;
 
-use super::calendar::OrderDate;
+use super::fuel::EffectiveOrderDate;
 
 /// The address scheme in force on a day (spec 2.4): the old one (63 provinces, with districts) before the merger, the new one (34 provinces, wards of the mapping) from it on. It says which of a depot's two provinces applies. `MergerDate` gives it: the order date picks the checks and the order day's hub (`pricing::check`, `fit`), each pickup day the hub it takes room in (`hub`).
 #[derive(PartialEq, Eq, Debug)]
@@ -22,7 +22,7 @@ impl MergerDate {
     }
 
     /// The scheme an order is checked and fitted under: its order date's (spec 2.4 rules 1–3, 2.3). An order dated before the merger keeps the old one, however late it is picked up.
-    pub fn scheme(&self, day: &OrderDate) -> AddressScheme {
+    pub fn scheme(&self, day: &EffectiveOrderDate) -> AddressScheme {
         let MergerDate(merger) = self;
         if &Date::from(day) < merger { AddressScheme::Old } else { AddressScheme::New }
     }

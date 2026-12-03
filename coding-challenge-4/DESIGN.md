@@ -41,7 +41,7 @@ Status: implemented; all 22 worked examples pass, and 1M orders run in about 3.4
 3. **Functional core, edge at the boundary.** "Functional" means no IO, not no `mut`: a core function depends only on its arguments. The core owns the data's tables, kept as the files spell them, and looks names up itself by `NormalizedName`. JSON and numbers from input are handled at the edge, which also normalises input names. The rule for "same name" (spec 2.2) is shared, in `quote-utils`. **Shape at the edge, meaning in the core:** libraries parse everything that needs no judgement into typed values (serde for the input line and the JSON data files, `csv` for mapping.csv, clap for arguments): a date, an `Address` in its format, a `NonZero` divisor, the core's `Vehicle`. Checks that depend on the spec's order, on the data or on the order's date stay in the core, so the edge judges nothing.
 4. **Everything dated comes from data.** Fuel boards, capacity boards, the merger date and the distance rule's start all come from files.
 5. **One owner of state.** The record (dedupe) and the room used in each hub are the only mutable state, and both are owned by the service `Engine`.
-6. **A type earns its place.** Add a type only when it removes a bug we can name or a check that would otherwise repeat; no new domain concept without need. A unit (`Grams`, `Dong`, `Km`, `Days`) is a plain newtype with a public field. A type that proves a step ran (`ChargeableGrams`, `RoundedTotal`, `Fitted`, `OrderDate`) keeps its field private. A newtype is unpacked with `let` (`let Dong(reference) = ..;`), never `.0`, never in a parameter pattern, and a reference is unpacked through the reference (`let &Grams(g) = daily.at(day);`), never with `*x`.
+6. **A type earns its place.** Add a type only when it removes a bug we can name or a check that would otherwise repeat; no new domain concept without need. A unit (`Grams`, `Dong`, `Km`, `Days`) is a plain newtype with a public field. A type that proves a step ran (`ChargeableGrams`, `RoundedTotal`, `Fitted`, `EffectiveOrderDate`) keeps its field private. A newtype is unpacked with `let` (`let Dong(reference) = ..;`), never `.0`, never in a parameter pattern, and a reference is unpacked through the reference (`let &Grams(g) = daily.at(day);`), never with `*x`.
 7. **No relying on panics.** A failure in the data or the input is a value (`Result`), never a crash. A panic means a bug: lookups by id index their table directly, because an id exists only with its row. Enforced by `[workspace.lints.clippy]`: `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented` are `deny` (tests exempt via `clippy.toml`); `unsafe_code` is `forbid` in `[workspace.lints.rust]`. Divisors are `NonZero` types, so division cannot fail. Nothing saturates or wraps into a valid-looking value: a wrong number is worse than a stopped run. Where input or data can push a value past its type, the step checks it and names the outcome; elsewhere plain operators panic on overflow (`overflow-checks = true`). The clamps that remain (`saturating_sub` to 0 below the first block or the reference price, `min(cap_percent)`) are the spec's own floor and cap.
 8. **Trust the spec's promises.** A promise the spec makes about the data (README 2.1) gets no check, no error variant and no test. The one exception: where the input itself names the thing, a miss gets a named error (`UnlistedHubError` for an origin capacity.json does not list). Where breaking a promise would still need an answer, the code takes a defined one and cites the promise: mapping rows are read first-row-wins, and the first capacity board is in force from the beginning of time. The loader still refuses data it cannot build, or data that states a rule the spec fixes differently (a truck burning petrol).
 9. **Fix by refining the type, not by validating or handling.** When a bug, a repeated check or an error path shows up, the first question is which type would make it impossible. A repeated call around a refined type is a sign the steps are composed badly, not that the type is wrong (`check` works the parcel out once and raises it where each scheme's order puts it, section 5.3). A check or a handler is the fallback when no type can carry the fact.
@@ -93,7 +93,7 @@ quote-engine/              (repo root: ../quote-engine)
   quote-core/      the domain: no IO
     src/lib.rs       the story: re-exports the stages and chains them in `quote`; QuoteError, UnanswerableError;
                      shared vocabulary: Grams, Dong, Km, Days (units), Percent, Lane, Rejection, InputRejection
-    calendar.rs      substrate, time: Days::after, OutOfCalendarError, OrderDate (made only by FuelSchedule::check)
+    calendar.rs      substrate, time: Days::after, OutOfCalendarError
     geo.rs           substrate, space: Province (with its Region), Region, Ward, Depot { old, new }, each Copy with a
                      private id; Address { Old, New }; Geo { provinces, regions, wards, roads }, each part answering by
                      name (query, an Option) or by a value it gave out
@@ -104,15 +104,15 @@ quote-engine/              (repo root: ../quote-engine)
       step_function.rs  StepFunction<K, V>: a value at every key, in force until the next; DuplicatedKeyError<K>
       segtree.rs     MaxTree: the first index from i with a value at least x, in O(log n)
     merger.rs        spec 2.4: MergerDate (a marker: scheme, pickup_period), AddressScheme { Old, New }
-    vehicle.rs       Vehicle, FuelPrices, FuelBoard, FuelSchedule (on, check: NO_PRICE_BOARD), NoPriceBoardError
+    fuel.rs          Vehicle, FuelPrices, FuelBoard, FuelSchedule (on, check: NO_PRICE_BOARD), EffectiveOrderDate (only check makes one), NoPriceBoardError
     fees.rs          fees.json, key for key: Fees, Lanes, LaneFees
     pricing.rs       spec 2.2: Field, Parcel + Dims + ChargeableGrams, Order, Checked, CheckError, stage check;
                      base_fee, surcharge, Price + RoundedTotal, Priced, MoneyOverflowError, stage price
     routing.rs       spec 2.5: DistanceRule, Routed, NoRouteError, stage route
     fit.rs           spec 2.3: Fitted, FitError, stage fit (TOO_HEAVY)
     hub.rs           spec 2.1, 2.3: Hub { Motorbike(Province), Truck(Region) }, CapacityBoard (+ builder), CapacitySchedule,
-                     Hubs (room used), PickupSlot, UnlistedHubError, DuplicatedHubError
-    dispatch.rs      spec 2.3: Quote, PickupDate, PromisedDate, DispatchError, stage dispatch
+                     Hubs (room used), PickupSlot, PickupDate (only a hub makes one), UnlistedHubError, DuplicatedHubError
+    dispatch.rs      spec 2.3: Quote, PromisedDate (only promise makes one), DispatchError, stage dispatch
   quote-utils/     pure helpers both layers use; no dependencies
     src/name.rs      spec 2.2, "same name": NormalizedName (owned; From<&str>, the only maker, normalises)
   quote-service/   everything around the core (serde, serde_json, csv, anyhow; rusqlite and tempfile behind `sqlite`)
@@ -140,7 +140,7 @@ The data comes in three layers, each built on the ones before:
 | --- | --- | --- |
 | substrate: never changes | depots, their names, the provinces they sit in before and after the merger, the wards of the mapping, roads; days | `geo`, `calendar` |
 | data structures: know nothing of the spec | `NonEmpty`, `StepFunction`, `MaxTree` | `collections` |
-| facts: what is true on a day | fees (the same every day), fuel prices by date, each hub's daily capacity by date | `fees`, `vehicle::FuelSchedule`, `hub::CapacitySchedule` |
+| facts: what is true on a day | fees (the same every day), fuel prices by date, each hub's daily capacity by date | `fees`, `fuel::FuelSchedule`, `hub::CapacitySchedule` |
 
 Two dated facts have no schedule: each changes once. The address scheme changes on the merger date (`merger::MergerDate`, a marker the stages split on), and the distance rule starts once (`routing::DistanceRule`, a layer over the lane that replaces its vehicle for orders dated from then on).
 
@@ -178,11 +178,11 @@ pub enum Hub { Motorbike(Province), Truck(Region) }         // hub.rs: capacity 
 | `price(fees, fuel, fitted)` | `Fees`; the fuel prices on the order date |
 | `dispatch(hubs, capacity, merger, priced)` | the room left, period by period |
 
-`check` makes the order's day an `OrderDate` once, and it travels inside the order from stage to stage; each stage borrows the facts it reads and looks them up on that day, so no stage can be handed another day's value.
+`check` makes the order's day an `EffectiveOrderDate` once, and it travels inside the order from stage to stage; each stage borrows the facts it reads and looks them up on that day, so no stage can be handed another day's value.
 
 **Boards carry their date [decided].** A fuel board is `FuelBoard { effective_from, prices }` and a capacity board `CapacityBoard`, built by `CapacityBoard::builder(effective_from)`, as the spec's boards do. Each schedule `collect`s a `NonEmpty` of boards, in any order, into a `StepFunction`, and refuses two boards on one day (`DuplicatedKeyError<Date>`): neither may replace the other. A capacity board refuses a hub twice (`DuplicatedHubError`), so two spellings of one province on a board, which normalise to one, stop the load. The schedules share only the data structure: their rules are not generalised (no `Schedule<T>`).
 
-**The first fuel board starts the calendar [decided].** An order dated before it is NO_PRICE_BOARD: `FuelSchedule::check(created_at) -> Result<OrderDate, NoPriceBoardError>`, the only maker of an `OrderDate`. Spec 2.1 promises the first capacity board is no later, so every schedule has a value on every order date, and `StepFunction::at` never misses.
+**The first fuel board starts the calendar [decided].** An order dated before it is NO_PRICE_BOARD: `FuelSchedule::check(created_at) -> Result<EffectiveOrderDate, NoPriceBoardError>`, the only maker of an `EffectiveOrderDate`. Spec 2.1 promises the first capacity board is no later, so every schedule has a value on every order date, and `StepFunction::at` never misses.
 
 **The merger is two provinces per depot [decided].** All the redrawn map says about a depot is the province it sits in on each side, so a `Depot` holds both (`old`, `new`, each a `Province` that carries its region). The merger is handled at stage level only: `check`, `fit` and `dispatch` match the `AddressScheme` and read `depot.old` or `depot.new` in the arm. Nothing below the stages knows the merger date. `Address { Old, New }`, the input format of one address, is a different fact: one order may mix formats from the merger on.
 
@@ -383,7 +383,7 @@ Every name lookup goes through one function (`quote_utils::name`), the spec's st
 | edge | serde → `RawOrder` | JSON shape |
 | edge | `field` → `Field` | each number absent, invalid or a positive whole number within `u64` |
 | edge | `address` → `Address` | each name a `NormalizedName`; the format decided |
-| core | `FuelSchedule::check` → `OrderDate` | a fuel board is in force, and so a capacity board |
+| core | `FuelSchedule::check` → `EffectiveOrderDate` | a fuel board is in force, and so a capacity board |
 | core | `Parcel::new` → `Parcel` | a positive weight, and all three dimensions or none |
 | core | `check` → `Checked` | every input check passed for the order date: the lane and both depots worked out, the chargeable weight within `u64` grams |
 | core | `route` → `Routed` | a route exists once the distance rule applies; the vehicle is chosen |
@@ -398,7 +398,7 @@ Every name lookup goes through one function (`quote_utils::name`), the spec's st
 | one or two dimensions | `Parcel::{WeightOnly, Measured}`, `Dims` needs all three |
 | zero, negative or fractional weight | `Parcel` holds a `NonZeroU64` |
 | an id without its row | ids are minted only by a `TableBuilder`, with the row they index |
-| an order dated before the first fuel board | `OrderDate` is made only by `FuelSchedule::check` |
+| an order dated before the first fuel board | `EffectiveOrderDate` is made only by `FuelSchedule::check` |
 | a depot passed where a province is meant | `Depot` and `Province` are distinct types; `depot.old` / `depot.new` the way across |
 | a `Dong` passed as `Grams` | unit newtypes `Grams`, `Dong`, `Km`, `Days` |
 | a raw weight priced as chargeable | `base_fee` takes `ChargeableGrams`, only from `Parcel::chargeable` |
@@ -407,7 +407,7 @@ Every name lookup goes through one function (`quote_utils::name`), the spec's st
 | a price for a parcel no hub takes | `price` takes `Fitted`, only from `fit` |
 | one order dispatched twice | no stage output is `Clone`; each stage consumes its input |
 | room taken and the promise failing after | `PickupSlot`: find, promise, then confirm |
-| an order day that disagrees with the day its facts were read for | one source: `OrderDate` inside `Checked → Routed → Fitted → Priced` |
+| an order day that disagrees with the day its facts were read for | one source: `EffectiveOrderDate` inside `Checked → Routed → Fitted → Priced` |
 | a duplicate taking capacity | `handle` replays the recorded line without running the core |
 | a half-filled answer | `Result<Quote, Rejection>` |
 
@@ -627,7 +627,7 @@ Rules: stdout is the protocol; labels are bounded (`lane`, `reason`, never `orde
 - Types that prove a step ran convert one way with `From`: `ChargeableGrams` → `Grams`, `RoundedTotal` → `Dong`, `PickupDate`/`PromisedDate` → `Date`.
 - The volumetric divisor 5, the fuel step 1,000 and the total step 1,000 are named constants: the spec fixes them and the files do not hold them.
 - Dates are `time::Date` with `default-features = false`: no `std`, so no `now()` to call. `Date` ends at year 9999, so day arithmetic is checked (`OutOfCalendarError`). The core has no date text: `YYYY-MM-DD` lives in `quote_service::text`.
-- **Three dates, three types.** `OrderDate` (made by `FuelSchedule::check`), `PickupDate` (made by a hub when it finds room, handed over only by `PickupSlot::confirm`), `PromisedDate` (made only by `dispatch::promise`, from a pickup): none passes for another.
+- **Three dates, three types.** `EffectiveOrderDate` (made by `FuelSchedule::check`), `PickupDate` (made by a hub when it finds room, handed over only by `PickupSlot::confirm`), `PromisedDate` (made only by `dispatch::promise`, from a pickup): none passes for another.
 
 ### Dropped
 

@@ -5,7 +5,7 @@ It runs before `price`, so a price is only worked out for a parcel that fits a h
 
 use time::Date;
 
-use super::calendar::OrderDate;
+use super::fuel::EffectiveOrderDate;
 use super::geo::Depot;
 use super::hub::{CapacitySchedule, Hub, UnlistedHubError};
 use super::merger::{AddressScheme, MergerDate};
@@ -29,7 +29,7 @@ impl From<UnlistedHubError> for FitError {
 /// A routed order known to fit the daily capacity of its hub on its order day. Only `fit` makes one. Not `Clone`: `price` consumes it.
 #[derive(Debug)]
 pub struct Fitted {
-    pub(super) day: OrderDate,
+    pub(super) day: EffectiveOrderDate,
     pub(super) lane: Lane,
     pub(super) chargeable: ChargeableGrams,
     pub(super) distance: Option<Km>,
