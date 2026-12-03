@@ -417,12 +417,16 @@ mod tests {
     fn surcharge_counts_full_steps_rounds_down_and_caps() {
         let diesel = Dong(18_000); // the truck's surcharge starts above it
         let s = fees();
-        assert_eq!(surcharge(&s, Dong(35_000), Dong(19_707), diesel), Ok(Dong(1_050))); // order-0001
-        assert_eq!(surcharge(&s, Dong(35_000), Dong(17_000), diesel), Ok(Dong(0))); // below the reference
-        assert_eq!(surcharge(&s, Dong(35_000), Dong(18_999), diesel), Ok(Dong(0))); // no full step
-        assert_eq!(surcharge(&s, Dong(35_000), Dong(99_000), diesel), Ok(Dong(5_250))); // capped at 15%
-        assert_eq!(surcharge(&s, Dong(33_333), Dong(19_000), diesel), Ok(Dong(999))); // 999.99 rounds down
-        assert_eq!(surcharge(&s, Dong(u64::MAX), Dong(99_000), diesel), Ok(Dong(u64::MAX / 100 * 15 + 15 * 15 / 100))); // exact at the top
+        assert_eq!(surcharge(&s, Dong(35_000), Dong(19_707), diesel), Ok(Dong(1_050)), "order-0001");
+        assert_eq!(surcharge(&s, Dong(35_000), Dong(17_000), diesel), Ok(Dong(0)), "below the reference");
+        assert_eq!(surcharge(&s, Dong(35_000), Dong(18_999), diesel), Ok(Dong(0)), "no full step");
+        assert_eq!(surcharge(&s, Dong(35_000), Dong(99_000), diesel), Ok(Dong(5_250)), "capped at 15%");
+        assert_eq!(surcharge(&s, Dong(33_333), Dong(19_000), diesel), Ok(Dong(999)), "999.99 rounds down");
+        assert_eq!(
+            surcharge(&s, Dong(u64::MAX), Dong(99_000), diesel),
+            Ok(Dong(u64::MAX / 100 * 15 + 15 * 15 / 100)),
+            "exact at the top"
+        );
         let doubling = Fees { surcharge_percent_per_step: 100, cap_percent: 200, ..fees() };
         assert_eq!(surcharge(&doubling, Dong(u64::MAX), Dong(99_000), diesel), Err(MoneyOverflowError));
     }
@@ -436,8 +440,9 @@ mod tests {
         assert_eq!(Parcel::new(p(1), [p(1), p(2), Field::Invalid]).err(), Some(InputRejection::BadDimensions));
         assert_eq!(
             Parcel::new(Field::Invalid, [p(1), Field::Absent, Field::Absent]).err(),
-            Some(InputRejection::BadWeight)
-        ); // the weight first
+            Some(InputRejection::BadWeight),
+            "the weight first",
+        );
         assert_eq!(
             Parcel::new(Field::Absent, [Field::Absent, Field::Absent, Field::Absent]).err(),
             Some(InputRejection::BadWeight)
@@ -455,6 +460,10 @@ mod tests {
             let total = Price::new(Dong(base), Dong(surcharge)).unwrap().total();
             assert_eq!(Dong::from(total), Dong(rounded), "{case}");
         }
-        assert_eq!(Price::new(Dong(u64::MAX - 499), Dong(0)), Err(MoneyOverflowError)); // rounding up would pass `u64::MAX`
+        assert_eq!(
+            Price::new(Dong(u64::MAX - 499), Dong(0)),
+            Err(MoneyOverflowError),
+            "rounding up would pass `u64::MAX`"
+        );
     }
 }

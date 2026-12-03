@@ -116,7 +116,7 @@ mod tests {
         assert_eq!(t.first_at_least(0, at_least(5)), Some(2));
         assert_eq!(t.first_at_least(3, at_least(5)), Some(4));
         assert_eq!(t.first_at_least(0, at_least(8)), None);
-        assert_eq!(t.first_at_least(5, at_least(1)), None); // past the end
+        assert_eq!(t.first_at_least(5, at_least(1)), None, "past the end");
         t.set(2, 1);
         assert_eq!(t.first_at_least(0, at_least(5)), Some(4));
     }

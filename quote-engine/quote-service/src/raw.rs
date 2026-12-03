@@ -115,8 +115,8 @@ mod tests {
         assert_eq!(parse("1500.0"), Ok(Some(1500)));
         assert_eq!(parse("1e3"), Ok(Some(1000)));
         assert_eq!(parse("18446744073709551615"), Ok(Some(u64::MAX)));
-        assert_eq!(parse("1e19"), Ok(Some(10_000_000_000_000_000_000))); // as an `f64`, below 2⁶⁴
-        assert_eq!(parse("18446744073709551616"), Err(NumberTooLargeError)); // 2⁶⁴
+        assert_eq!(parse("1e19"), Ok(Some(10_000_000_000_000_000_000)), "as an `f64`, below 2⁶⁴");
+        assert_eq!(parse("18446744073709551616"), Err(NumberTooLargeError), "2⁶⁴");
         assert_eq!(parse("1e30"), Err(NumberTooLargeError));
         for bad in ["1.5", "\"1500\"", "true", "null", "0", "-5", "0.0"] {
             assert_eq!(parse(bad), Ok(None), "{bad}");

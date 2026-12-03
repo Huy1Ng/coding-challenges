@@ -192,8 +192,8 @@ mod tests {
     fn a_parcel_heavier_than_the_capacity_on_its_order_day_is_too_heavy() {
         let mut world = World::new(shrinking(), FAR_OFF);
         let mut take = |g, day| world.take(Vehicle::Motorbike, ha_noi(), g, day);
-        assert_eq!(take(60_001, date!(2025 - 06 - 26)), Err(Refused::Fit(FitError::TooHeavy))); // 60 kg that day
-        assert_eq!(take(11_000, date!(2025 - 06 - 28)), Err(Refused::Fit(FitError::TooHeavy))); // 10 kg that day
+        assert_eq!(take(60_001, date!(2025 - 06 - 26)), Err(Refused::Fit(FitError::TooHeavy)), "60 kg that day");
+        assert_eq!(take(11_000, date!(2025 - 06 - 28)), Err(Refused::Fit(FitError::TooHeavy)), "10 kg that day");
     }
 
     // ---- The merger: Bình Dương joins Hồ Chí Minh on 07-01
@@ -232,9 +232,9 @@ mod tests {
     fn an_old_order_that_slips_past_the_merger_takes_room_in_its_new_hub() {
         let (mut world, [bd, hcm]) = merging();
         let mut take = |origin, g, day| world.take(Vehicle::Motorbike, origin, g, day);
-        assert_eq!(take(bd, 10_000, date!(2025 - 06 - 30)), Ok(date!(2025 - 06 - 30))); // Bình Dương's 10 kg, full
-        assert_eq!(take(bd, 10_000, date!(2025 - 06 - 30)), Ok(MERGER)); // slips into Hồ Chí Minh
-        assert_eq!(take(hcm, 20_000, MERGER), Ok(date!(2025 - 07 - 02))); // 25 kg there, 10 taken
+        assert_eq!(take(bd, 10_000, date!(2025 - 06 - 30)), Ok(date!(2025 - 06 - 30)), "Bình Dương's 10 kg, full");
+        assert_eq!(take(bd, 10_000, date!(2025 - 06 - 30)), Ok(MERGER), "slips into Hồ Chí Minh");
+        assert_eq!(take(hcm, 20_000, MERGER), Ok(date!(2025 - 07 - 02)), "25 kg there, 10 taken");
     }
 
     /// Spec 2.3 (order-0015): 20 kg is heavier than Bình Dương's 10 kg on the order date, so TOO_HEAVY, though Hồ Chí Minh's 25 kg would take it from the merger.
@@ -243,7 +243,11 @@ mod tests {
         let (mut world, [bd, _]) = merging();
         let too_heavy = Err(Refused::Fit(FitError::TooHeavy));
         assert_eq!(world.take(Vehicle::Motorbike, bd, 20_000, date!(2025 - 06 - 30)), too_heavy);
-        assert_eq!(world.take(Vehicle::Motorbike, bd, 20_000, MERGER), Ok(MERGER)); // from the merger, its hub is Hồ Chí Minh's
+        assert_eq!(
+            world.take(Vehicle::Motorbike, bd, 20_000, MERGER),
+            Ok(MERGER),
+            "from the merger, its hub is Hồ Chí Minh's"
+        );
     }
 
     /// The spec's definition, one day at a time: the hub of each day by the side of the merger it is on, its capacity from that day's board.

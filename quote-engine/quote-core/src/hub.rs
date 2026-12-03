@@ -339,8 +339,8 @@ pub(crate) mod tests {
             let slot = hubs.find(capacity, motorbike(), &grams(60_000), day, None).unwrap().unwrap();
             assert_eq!(slot.pickup(), &PickupDate::new(day));
         } // the slot is dropped untaken, as in `dispatch` when the promise fails
-        assert_eq!(world.take(motorbike(), 60_000, day), Ok(Some(day))); // the whole day was still there
-        assert_eq!(world.take(motorbike(), 60_000, day), Ok(Some(date!(2025 - 06 - 27)))); // and now it is taken
+        assert_eq!(world.take(motorbike(), 60_000, day), Ok(Some(day)), "the whole day was still there");
+        assert_eq!(world.take(motorbike(), 60_000, day), Ok(Some(date!(2025 - 06 - 27))), "and now it is taken");
     }
 
     #[test]
@@ -350,7 +350,10 @@ pub(crate) mod tests {
         let World { capacity, hubs } = &mut world;
         let first = hubs.find(capacity, motorbike(), &grams(60_000), day, Some(end)).unwrap().unwrap();
         assert_eq!(Date::from(first.take()), day);
-        assert!(hubs.find(capacity, motorbike(), &grams(1), day, Some(end)).unwrap().is_none()); // 06-27 has room, but is not searched
+        assert!(
+            hubs.find(capacity, motorbike(), &grams(1), day, Some(end)).unwrap().is_none(),
+            "06-27 has room, but is not searched"
+        );
     }
 
     #[test]
@@ -359,7 +362,7 @@ pub(crate) mod tests {
         let day = date!(2025 - 06 - 26);
         let mut pickup = || world.take(motorbike(), u64::MAX - 1, day).unwrap().unwrap();
         assert_eq!(pickup(), day);
-        assert_eq!(pickup(), date!(2025 - 06 - 27)); // saturating would have put both on 06-26
+        assert_eq!(pickup(), date!(2025 - 06 - 27), "saturating would have put both on 06-26");
     }
 
     /// "Hà Nội" and "TP. Hà Nội" on one board are one province twice: refused, not one quietly replacing the other.

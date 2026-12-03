@@ -231,14 +231,21 @@ pub(crate) mod tests {
             .map(|name| geo.provinces.query_depot(&normalized(name)).unwrap());
         let (bd, hcm, hn) = (from_bd.old, from_hcm.old, from_hn.old);
         assert_eq!((from_bd.old, from_bd.new), (bd, hcm));
-        assert_eq!(from_hn.new, hn); // no row moves it
+        assert_eq!(from_hn.new, hn, "no row moves it");
         let old = geo.wards.convert(from_bd, normalized("thủ dầu một"), normalized("P. Phú Cường")).unwrap();
-        assert_eq!(geo.wards.query(from_hcm, normalized("Thủ Dầu Một")), Some((from_bd, old))); // old and new address: one ward, from Bình Dương
-        assert_eq!(geo.wards.query(from_bd, normalized("Thủ Dầu Một")), None); // retired: no new wards
-        assert!(geo.wards.convert(from_hcm, normalized("Q.1"), normalized("Bến Nghé")).is_some()); // "Quận 1" in the file
+        assert_eq!(
+            geo.wards.query(from_hcm, normalized("Thủ Dầu Một")),
+            Some((from_bd, old)),
+            "old and new address: one ward, from Bình Dương"
+        );
+        assert_eq!(geo.wards.query(from_bd, normalized("Thủ Dầu Một")), None, "retired: no new wards");
+        assert!(
+            geo.wards.convert(from_hcm, normalized("Q.1"), normalized("Bến Nghé")).is_some(),
+            "\"Quận 1\" in the file"
+        );
         let [tan_phong, tan_quy] = ["Tân Phong", "Tân Quy"]
             .map(|old| geo.wards.convert(from_hcm, normalized("Quận 7"), normalized(old)).unwrap());
-        assert_eq!(tan_phong, tan_quy); // two old wards, one new ward
+        assert_eq!(tan_phong, tan_quy, "two old wards, one new ward");
         assert_eq!(geo.wards.query(from_hcm, normalized("Tân Hưng")), Some((from_hcm, tan_phong)));
         assert_eq!(geo.provinces.name(hcm), "Hồ Chí Minh");
     }

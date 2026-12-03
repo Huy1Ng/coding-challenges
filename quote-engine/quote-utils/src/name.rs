@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn a_prefix_needs_a_delimiter() {
-        assert_eq!(NormalizedName::from("Xuân Lộc").as_str(), "xuân lộc"); // x, then a letter
+        assert_eq!(NormalizedName::from("Xuân Lộc").as_str(), "xuân lộc", "x, then a letter");
         assert_eq!(NormalizedName::from("Hà Nội").as_str(), "hà nội");
         assert_eq!(NormalizedName::from("Huế").as_str(), "huế");
         assert_eq!(NormalizedName::from("Tân Phú").as_str(), "tân phú");

@@ -48,7 +48,7 @@ fn every_pairing_quotes_alike(created_at: &str) -> Value {
 fn mixed_formats_after_the_merger_give_order_0007s_quote() {
     let line = every_pairing_quotes_alike("2025-07-07");
     assert_eq!(line["status"], "quoted");
-    assert_eq!(line["lane"], "SAME_PROVINCE"); // both in Hồ Chí Minh now
+    assert_eq!(line["lane"], "SAME_PROVINCE", "both in Hồ Chí Minh now");
     assert_eq!(line["total"], 26000);
 }
 

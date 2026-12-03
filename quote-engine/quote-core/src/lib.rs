@@ -259,12 +259,17 @@ mod tests {
         };
 
         let quote = quote(&fees, &fuel, &merger, &distance_rule, &capacity, &geo, &mut hubs, order).unwrap();
-        assert_eq!(quote.lane, Lane::SameRegion); // two provinces, one region
-        assert_eq!(quote.price, pricing::Price::new(Dong(35_000), Dong(1_050)).unwrap()); // 30,000 + one extra block; diesel 19,707: one step of 3%
+        assert_eq!(quote.lane, Lane::SameRegion, "two provinces, one region");
+        assert_eq!(
+            quote.price,
+            pricing::Price::new(Dong(35_000), Dong(1_050)).unwrap(),
+            "30,000 + one extra block; diesel 19,707: one step of 3%"
+        );
         assert_eq!(Dong::from(quote.price.total()), Dong(36_000));
         assert_eq!(
             (Date::from(quote.pickup), Date::from(quote.promised)),
-            (date!(2025 - 06 - 30), date!(2025 - 07 - 02))
-        ); // SAME_REGION: 2 days
+            (date!(2025 - 06 - 30), date!(2025 - 07 - 02)),
+            "SAME_REGION: 2 days",
+        );
     }
 }

@@ -64,7 +64,7 @@ mod tests {
         steps.insert(10, 'a').unwrap(); // before the first: becomes the first
         steps.insert(20, 'b').unwrap();
         assert_eq!(steps.first_key(), 10);
-        assert_eq!(steps.at(0), &'a'); // before every key: the first
+        assert_eq!(steps.at(0), &'a', "before every key: the first");
         assert_eq!(steps.at(10), &'a');
         assert_eq!(steps.at(19), &'a');
         assert_eq!(steps.at(20), &'b');
@@ -75,11 +75,11 @@ mod tests {
     #[test]
     fn a_key_twice_is_refused() {
         let mut steps = StepFunction::new(10, 'a');
-        assert_eq!(steps.insert(10, 'b'), Err(DuplicatedKeyError(10))); // the first's key
+        assert_eq!(steps.insert(10, 'b'), Err(DuplicatedKeyError(10)), "the first's key");
         steps.insert(20, 'b').unwrap();
-        assert_eq!(steps.insert(20, 'c'), Err(DuplicatedKeyError(20))); // a later key
+        assert_eq!(steps.insert(20, 'c'), Err(DuplicatedKeyError(20)), "a later key");
         steps.insert(5, 'z').unwrap();
-        assert_eq!(steps.insert(10, 'c'), Err(DuplicatedKeyError(10))); // the old first, moved to the steps
+        assert_eq!(steps.insert(10, 'c'), Err(DuplicatedKeyError(10)), "the old first, moved to the steps");
         assert_eq!(steps.at(10), &'a');
     }
 }
