@@ -232,12 +232,13 @@ pub fn check(fuel: &FuelSchedule, merger: &MergerDate, geo: &Geo, order: Order) 
     };
 
     // The lane (spec 2.2 step 1), the same tree in both schemes, on the provinces each arm gave.
-    let lane = if from_province != to_province {
-        if from_province.region() == to_province.region() { Lane::SameRegion } else { Lane::CrossRegion }
-    } else if same_locality {
-        Lane::Local
-    } else {
-        Lane::SameProvince
+    let same_province = from_province == to_province;
+    let same_region = from_province.region() == to_province.region();
+    let lane = match (same_province, same_locality, same_region) {
+        (true, true, _) => Lane::Local,
+        (true, false, _) => Lane::SameProvince,
+        (false, _, true) => Lane::SameRegion,
+        (false, _, false) => Lane::CrossRegion,
     };
     Ok(Checked { day, lane, origin: from_depot, destination: to_depot, chargeable })
 }

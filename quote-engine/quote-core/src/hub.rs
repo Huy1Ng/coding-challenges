@@ -150,9 +150,9 @@ impl CapacitySchedule {
 pub struct Hubs(HashMap<Hub, Used>);
 
 impl Hubs {
-    /** Finds room for `chargeable` in `hub`: the first day from `from` on, before `end` (`None`: to the end of the calendar), that has it left; `None` when no such day has it. Takes none: the `PickupSlot` holds the day, and `PickupSlot::confirm` takes it. A slot dropped takes nothing, so a step between the two that fails (the promise, in `dispatch`) leaves the hubs as they were. The search may add days to the hub, each with its full capacity: no room is used.
+    /** Finds room for `chargeable` in `hub`: the first day from `from` on, before `next_start` (`None`: to the end of the calendar), that has it left; `None` when no such day has it. Takes none: the `PickupSlot` holds the day, and `PickupSlot::confirm` takes it. A slot dropped takes nothing, so a step between the two that fails (the promise, in `dispatch`) leaves the hubs as they were. The search may add days to the hub, each with its full capacity: no room is used.
 
-    A hub capacity.json does not list stops it with `UnlistedHubError`, before any room is taken. Why the days end at `end` is not the hub's to know: which hub serves which days is the caller's (`dispatch`).
+    A hub capacity.json does not list stops it with `UnlistedHubError`, before any room is taken. Why the days end before `next_start` is not the hub's to know: which hub serves which days is the caller's (`dispatch`).
     */
     pub(crate) fn find(
         &mut self,
@@ -160,13 +160,13 @@ impl Hubs {
         hub: Hub,
         chargeable: &ChargeableGrams,
         from: Date,
-        end: Option<Date>,
+        next_start: Option<Date>,
     ) -> Result<Option<PickupSlot<'_>>, DispatchError> {
         let Hubs(hubs) = self;
         let g = chargeable.positive();
         let daily = capacity.query(hub).ok_or(UnlistedHubError { hub })?; // before any room is taken
         let used = hubs.entry(hub).or_insert_with(|| Used { first: from, left: MaxTree::default() });
-        let found = used.find_before(daily, g, from, end)?;
+        let found = used.find_before(daily, g, from, next_start)?;
         Ok(found.map(|(i, pickup)| PickupSlot { used, i, g: g.get(), pickup }))
     }
 }
@@ -224,19 +224,19 @@ impl Used {
         capacity: &StepFunction<Date, Grams>,
         g: NonZeroU64,
         from: Date,
-        end: Option<Date>,
+        next_start: Option<Date>,
     ) -> Result<Option<(usize, PickupDate)>, OutOfCalendarError> {
         self.reach(capacity, from)?;
         let start = self.index(from);
-        let stop = end.map_or(self.index(Date::MAX) + 1, |end| self.index(end)); // the days searched: before `stop`
+        let stop = next_start.map_or(self.index(Date::MAX) + 1, |next_start| self.index(next_start)); // the days searched: before `stop`
         loop {
-            if let Some(i) = self.left.first_at_least(start, g).filter(|&i| i < stop) {
-                return Ok(Some((i, PickupDate(self.day(i)?))));
+            let found = self.left.first_at_least(start, g).filter(|&i| i < stop);
+            let searched_all = self.left.len() >= stop;
+            match (found, searched_all) {
+                (Some(i), _) => return Ok(Some((i, PickupDate(self.day(i)?)))),
+                (None, true) => return Ok(None),
+                (None, false) => self.fill(capacity, (2 * self.left.len()).min(stop))?,
             }
-            if self.left.len() >= stop {
-                return Ok(None);
-            }
-            self.fill(capacity, (2 * self.left.len()).min(stop))?;
         }
     }
 }
@@ -364,12 +364,12 @@ pub(crate) mod tests {
     #[test]
     fn a_search_stops_before_its_end() {
         let mut world = World::new(shrinking());
-        let (day, end) = (date!(2025 - 06 - 26), date!(2025 - 06 - 27));
+        let (day, next_start) = (date!(2025 - 06 - 26), date!(2025 - 06 - 27));
         let World { capacity, hubs } = &mut world;
-        let first = hubs.find(capacity, motorbike(), &grams(60_000), day, Some(end)).unwrap().unwrap();
+        let first = hubs.find(capacity, motorbike(), &grams(60_000), day, Some(next_start)).unwrap().unwrap();
         assert_eq!(Date::from(first.confirm()), day);
         assert!(
-            hubs.find(capacity, motorbike(), &grams(1), day, Some(end)).unwrap().is_none(),
+            hubs.find(capacity, motorbike(), &grams(1), day, Some(next_start)).unwrap().is_none(),
             "06-27 has room, but is not searched"
         );
     }

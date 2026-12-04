@@ -27,7 +27,7 @@ impl MergerDate {
         if &Date::from(day) < merger { AddressScheme::Old } else { AddressScheme::New }
     }
 
-    /// The scheme of pickups from `from` on, and the day it ends (`None`: never): the walk for room takes it period by period, so an order that slips past the merger takes room in its new hub (spec 2.4 rule 6).
+    /// The scheme of pickups from `from` on, and the day the next period starts (`None`: no next period): the walk for room takes it period by period, so an order that slips past the merger takes room in its new hub (spec 2.4 rule 6).
     pub fn pickup_period(&self, from: Date) -> (AddressScheme, Option<Date>) {
         let &MergerDate(merger) = self;
         if from < merger { (AddressScheme::Old, Some(merger)) } else { (AddressScheme::New, None) }

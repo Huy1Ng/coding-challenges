@@ -154,30 +154,30 @@ fn day_text(day: Date) -> String {
 
 /// One order line. `rng` decides everything but the id, so a duplicate gets a fresh body, as the spec allows.
 fn order(case: Case, rng: &mut Rng, id: &str) -> Result<String, time::error::ComponentRange> {
-    let (day, from, to, weight) = match case {
-        Case::Drift => (SALE_DAY, HA_NOI, HA_NOI, HA_NOI_ROOM_G),
-        Case::Fragment => (SALE_DAY, HA_NOI, HA_NOI, rng.between(1, HA_NOI_ROOM_G)),
-        Case::Sale | Case::RandomIds | Case::FarDates => {
-            let day = match case {
-                Case::FarDates => {
-                    let (first, last) = (SALE_DAY.to_julian_day(), LAST_DAY.to_julian_day());
-                    let offset = rng.between(0, u64::from(last.abs_diff(first)));
-                    Date::from_julian_day(first + offset as i32)? // within `first..=last`
-                }
-                Case::Sale | Case::RandomIds | Case::Drift | Case::Fragment => SALE_DAY,
-            };
-            (day, rng.pick(&ADDRESSES), rng.pick(&ADDRESSES), rng.between(1, 5_000))
+    let (day, from, to, weight, may_have_dims) = match case {
+        Case::Drift => (SALE_DAY, HA_NOI, HA_NOI, HA_NOI_ROOM_G, false),
+        Case::Fragment => (SALE_DAY, HA_NOI, HA_NOI, rng.between(1, HA_NOI_ROOM_G), false),
+        Case::Sale | Case::RandomIds => {
+            (SALE_DAY, rng.pick(&ADDRESSES), rng.pick(&ADDRESSES), rng.between(1, 5_000), true)
         }
+        Case::FarDates => (far_day(rng)?, rng.pick(&ADDRESSES), rng.pick(&ADDRESSES), rng.between(1, 5_000), true),
     };
     let day = day_text(day);
     let mut line =
         format!(r#"{{"order_id": "{id}", "created_at": "{day}", "weight_g": {weight}, "from": {from}, "to": {to}"#);
-    if matches!(case, Case::Sale | Case::RandomIds | Case::FarDates) && rng.chance(20) {
+    if may_have_dims && rng.chance(20) {
         let [l, w, h] = [rng.between(5, 40), rng.between(5, 40), rng.between(5, 40)];
         line.push_str(&format!(r#", "length_cm": {l}, "width_cm": {w}, "height_cm": {h}"#));
     }
     line.push('}');
     Ok(line)
+}
+
+/// A day from the sale to the last day, both included.
+fn far_day(rng: &mut Rng) -> Result<Date, time::error::ComponentRange> {
+    let (first, last) = (SALE_DAY.to_julian_day(), LAST_DAY.to_julian_day());
+    let offset = rng.between(0, u64::from(last.abs_diff(first)));
+    Date::from_julian_day(first + offset as i32) // within `first..=last`
 }
 
 fn run() -> Result<()> {

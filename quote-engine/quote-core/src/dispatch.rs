@@ -45,14 +45,15 @@ pub fn dispatch(
     let Priced { day, lane, chargeable, distance, price, transit, extra_days, vehicle, origin } = priced;
     let mut from = Date::from(day);
     let pickup_slot = loop {
-        let (scheme, end) = merger.pickup_period(from);
+        let (scheme, next_start) = merger.pickup_period(from);
         let hub = match scheme {
             AddressScheme::Old => Hub::of(vehicle, origin.old),
             AddressScheme::New => Hub::of(vehicle, origin.new),
         };
-        match (hubs.find(capacity, hub, &chargeable, from, end)?, end) {
+        let found = hubs.find(capacity, hub, &chargeable, from, next_start)?;
+        match (found, next_start) {
             (Some(pickup_slot), _) => break pickup_slot,           // takes nothing
-            (None, Some(end)) => from = end,                       // no room before the hub changes: on in the next one
+            (None, Some(next_start)) => from = next_start,         // no room before the hub changes: on in the next one
             (None, None) => return Err(OutOfCalendarError.into()), // every day to the end of the calendar is full
         }
     };

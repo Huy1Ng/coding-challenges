@@ -154,10 +154,13 @@ fn road_km(depots: usize, roads: &[(usize, usize, Km)]) -> Result<Vec<Vec<Option
         .map(|p| {
             roads
                 .iter()
-                .filter_map(|&(a, b, km)| match (a == p, b == p) {
-                    (true, _) => Some((b, km)),
-                    (_, true) => Some((a, km)),
-                    _ => None,
+                .filter_map(|&(a, b, km)| {
+                    let (starts_here, ends_here) = (a == p, b == p);
+                    match (starts_here, ends_here) {
+                        (true, _) => Some((b, km)),
+                        (_, true) => Some((a, km)),
+                        (false, false) => None,
+                    }
                 })
                 .collect()
         })
