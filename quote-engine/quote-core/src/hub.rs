@@ -36,8 +36,8 @@ impl Hub {
     /// As the data spells it: its province (motorbike) or region (truck), and its vehicle.
     pub fn name(&self, geo: &Geo) -> String {
         match self {
-            Hub::Motorbike(p) => format!("the motorbike hub of {}", geo.provinces.name(*p)),
-            Hub::Truck(r) => format!("the truck hub of {}", geo.regions.name(*r)),
+            Hub::Motorbike(p) => format!("the motorbike hub of {}", geo.province_name(*p)),
+            Hub::Truck(r) => format!("the truck hub of {}", geo.region_name(*r)),
         }
     }
 }
@@ -323,7 +323,7 @@ pub(crate) mod tests {
 
     fn ha_noi() -> (Geo, Province) {
         let geo = Geo::build(&[ProvinceRow { name: "Hà Nội", region: "Bắc" }], &[], &[]).unwrap();
-        let province = geo.provinces.query_province(&NormalizedName::from("Hà Nội")).unwrap();
+        let province = geo.query_province(&NormalizedName::from("Hà Nội")).unwrap();
         (geo, province)
     }
 
@@ -387,7 +387,7 @@ pub(crate) mod tests {
     #[test]
     fn a_province_twice_on_one_board_is_refused() {
         let (geo, _) = ha_noi();
-        let ha_noi = |spelled| geo.provinces.query_province(&NormalizedName::from(spelled)).unwrap();
+        let ha_noi = |spelled| geo.query_province(&NormalizedName::from(spelled)).unwrap();
         let mut board = CapacityBoard::builder(JUNE);
         board.motorbike(ha_noi("Hà Nội"), Grams(60_000)).unwrap();
         let twice = board.motorbike(ha_noi("TP. Hà Nội"), Grams(40_000));

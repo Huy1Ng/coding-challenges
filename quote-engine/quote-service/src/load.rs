@@ -234,7 +234,6 @@ fn capacity_boards(files: Vec<CapacityBoardFile>, geo: &Geo) -> Result<CapacityS
         let mut board = CapacityBoard::builder(day);
         for (name, n) in b.motorbike_kg_per_day {
             let province = geo
-                .provinces
                 .query_province(&NormalizedName::from(&*name))
                 .with_context(|| format!("unknown province {name}"))?;
             board
@@ -242,7 +241,7 @@ fn capacity_boards(files: Vec<CapacityBoardFile>, geo: &Geo) -> Result<CapacityS
                 .map_err(|_| anyhow!("capacity.json: {name} twice on the board of {}", Ymd(day)))?;
         }
         for (name, n) in b.truck_kg_per_day {
-            let region = geo.regions.query(&name).with_context(|| format!("unknown region {name}"))?;
+            let region = geo.query_region(&name).with_context(|| format!("unknown region {name}"))?;
             board
                 .truck(region, kg(n)?)
                 .map_err(|_| anyhow!("capacity.json: {name} twice on the board of {}", Ymd(day)))?;
@@ -280,11 +279,11 @@ struct Mapping {
 fn mapping(csv: &str) -> Result<Mapping> {
     let mut reader = csv::ReaderBuilder::new().trim(csv::Trim::All).from_reader(csv.as_bytes());
     let rows = reader.deserialize().collect::<Result<Vec<MappingFile>, _>>()?;
-    let Some(first) = rows.first() else {
+    let [first, rest @ ..] = rows.as_slice() else {
         bail!("no rows, so no merger date");
     };
     let merger_date = first.effective_from;
-    if let Some(second) = rows.iter().find(|r| r.effective_from != merger_date) {
+    if let Some(second) = rest.iter().find(|r| r.effective_from != merger_date) {
         bail!("a second effective_from {}: a second redraw needs code (geo::Depot)", Ymd(second.effective_from));
     }
     Ok(Mapping { merger_date, rows })

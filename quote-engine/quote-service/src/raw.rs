@@ -85,17 +85,18 @@ pub fn field(v: Option<&Value>) -> Result<Field, NumberTooLargeError> {
     Ok(positive_whole(v)?.map_or(Field::Invalid, Field::Positive))
 }
 
+/** serde_json keeps a number as a `u64` when it fits, else as an `f64` (`1500.0`, `1e3`, a whole number past `u64`). Of a float only a whole one counts, and below 1 it is not positive.
+ */
 fn positive_whole(v: &Value) -> Result<Option<NonZeroU64>, NumberTooLargeError> {
-    let Value::Number(n) = v else { return Ok(None) };
-    if let Some(u) = n.as_u64() {
-        return Ok(NonZeroU64::new(u));
-    }
-    let Some(f) = n.as_f64().filter(|f| f.fract() == 0.0 && *f >= 1.0) else { return Ok(None) };
     const TWO_TO_64: f64 = 18_446_744_073_709_551_616.0;
-    if f >= TWO_TO_64 {
-        return Err(NumberTooLargeError);
+    let Value::Number(n) = v else { return Ok(None) };
+    match (n.as_u64(), n.as_f64()) {
+        (Some(u), _) => Ok(NonZeroU64::new(u)),
+        (None, Some(f)) if f.fract() != 0.0 || f < 1.0 => Ok(None),
+        (None, Some(f)) if f >= TWO_TO_64 => Err(NumberTooLargeError),
+        (None, Some(f)) => Ok(NonZeroU64::new(f as u64)), // whole, from 1 to below 2⁶⁴: exact
+        (None, None) => Ok(None),
     }
-    Ok(NonZeroU64::new(f as u64)) // whole and below 2⁶⁴: exact
 }
 
 #[cfg(test)]

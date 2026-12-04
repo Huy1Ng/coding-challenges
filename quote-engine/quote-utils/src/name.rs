@@ -25,19 +25,23 @@ impl From<&str> for NormalizedName {
 const PREFIXES: [&str; 15] =
     ["tỉnh", "thành phố", "tp", "quận", "q", "huyện", "h", "thị xã", "tx", "phường", "p", "xã", "x", "thị trấn", "tt"];
 
-/** One pass with two states, in a word or in a run of whitespace: leading and trailing whitespace never reach the name, and a run inside becomes one space. Then at most one prefix is cut from the front.
+/** One pass with two states, a space pending or not: leading and trailing whitespace never reach the name, and a run inside becomes one space. Then at most one prefix is cut from the front.
  */
 fn normalize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut in_space = false;
+    let mut space_pending = false; // whitespace was skipped after a character: one space is owed before the next
     for c in s.chars() {
-        if c.is_whitespace() {
-            in_space = !out.is_empty();
-            continue;
-        }
-        if in_space {
-            out.push(' ');
-            in_space = false;
+        let is_space = c.is_whitespace();
+        match (is_space, space_pending) {
+            (true, _) => {
+                space_pending = !out.is_empty(); // leading whitespace owes nothing
+                continue;
+            }
+            (false, true) => {
+                out.push(' ');
+                space_pending = false;
+            }
+            (false, false) => {}
         }
         if c.is_ascii() {
             out.push(c.to_ascii_lowercase());

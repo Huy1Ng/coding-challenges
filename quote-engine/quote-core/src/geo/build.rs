@@ -1,14 +1,13 @@
 /*! `Geo::build`: the data folder's rows in, the map out, once at load, in stages: each stage fills insert-only builders and reads only tables an earlier stage finished. Mints every id with the row it indexes, applies the mapping (each depot's move, the new wards and the old wards they convert from), and works out the road distances. The rows are the core's declared input: the loader fills them from the files, as spelled; nothing here reads a file.
  */
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 
 use quote_utils::name::NormalizedName;
 
 use super::table::{Id, TableBuilder};
-use super::{Depot, Geo, Named, Province, Provinces, Region, Regions, Roads, Ward, Wards};
+use super::{Depot, Geo, Named, Province, Region, Ward, row};
 use crate::Km;
 
 /// A row of provinces.json, with its region from regions.json. The region is spelled as the file spells it: no input names a region, so only data looks one up, and data to data is an exact match.
@@ -73,7 +72,7 @@ impl Geo {
     4. the mapping's wards: each new ward with its depot, and the old wards that convert to it;
     5. the roads.
 
-    The mapping is a function, as the spec promises (2.1: one new province per old province, one old province per new ward, no ward split): taken at its word, the first row for each key wins. Roads go both ways; one shortest-path search per depot. Fails on a province name twice, a name unknown, or when the roads add up to more than `u32::MAX` km: a shortest route uses each road at most once, so then no route, and no step of the search, can pass `Km`.
+    The mapping is a function, as the spec promises (2.1: one new province per old province, one old province per new ward, no ward split): taken at its word, the first row for each key wins. Roads go both ways; the shortest routes between every two depots in one search over all of them (Floyd–Warshall: the depots are a bounded set, 63, so its cubic cost is known and small). Fails on a province name twice, a name unknown, or when the roads add up to more than `u32::MAX` km: a shortest route uses each road at most once, so then no route can pass `Km`.
     */
     pub fn build(
         rows: &[ProvinceRow<'_>],
@@ -96,9 +95,9 @@ impl Geo {
                 })
                 .map_err(|_duplicated| BuildGeoError::DuplicatedProvince(name.to_owned()))?;
         }
-        let table = provinces.finish();
-        let regions = Regions { table: regions.finish() };
-        let named = |name: &str| table.get(&NormalizedName::from(name)).map(|row| row.value);
+        let provinces = provinces.finish();
+        let regions = regions.finish();
+        let named = |name: &str| provinces.get(&NormalizedName::from(name)).map(|row| row.value);
 
         // 2. The mapping's moves; each row's two provinces, looked up once and kept for step 4
         let mut ends = Vec::with_capacity(mapping.len());
@@ -113,7 +112,7 @@ impl Geo {
         }
 
         // 3. The depots, in the provinces' order
-        let rows = table.rows().iter().map(|named| {
+        let rows = provinces.rows().iter().map(|named| {
             let own = named.value;
             Depot { old: own, new: moved_to.get(&own).copied().unwrap_or(own) } // no row moves it: it stays itself
         });
@@ -130,7 +129,7 @@ impl Geo {
             let old_ward = (depot, NormalizedName::from(row.old_district), NormalizedName::from(row.old_ward));
             conversions.entry(old_ward).or_insert(ward);
         }
-        let wards = Wards { table: wards.finish(), conversions };
+        let wards = wards.finish();
 
         // 5. The roads
         let edges = roads
@@ -138,52 +137,53 @@ impl Geo {
             .map(|r| {
                 let from = named(r.from).ok_or_else(|| BuildGeoError::UnknownRoadDepot(r.from.to_owned()))?;
                 let to = named(r.to).ok_or_else(|| BuildGeoError::UnknownRoadDepot(r.to.to_owned()))?;
-                Ok((from.id.index(), to.id.index(), r.km))
+                Ok((depots[from.id.index()], depots[to.id.index()], r.km))
             })
             .collect::<Result<Vec<_>, BuildGeoError>>()?;
-        let roads = Roads { km: road_km(depots.len(), &edges)? };
+        let roads = road_km(&depots, &edges)?;
 
-        Ok(Geo { provinces: Provinces { table, depots }, regions, wards, roads })
+        Ok(Geo { provinces, depots, regions, wards, conversions, roads })
     }
 }
 
-/// The road distance between every two of `depots` depots. Fails when the roads add up to more than `u32::MAX` km.
-fn road_km(depots: usize, roads: &[(usize, usize, Km)]) -> Result<Vec<Vec<Option<Km>>>, BuildGeoError> {
-    roads.iter().try_fold(0u32, |sum, &(_, _, Km(km))| sum.checked_add(km)).ok_or(BuildGeoError::RoadsTooLong)?;
-    let adj: Vec<Vec<(usize, Km)>> = (0..depots)
-        .map(|p| {
-            roads
-                .iter()
-                .filter_map(|&(a, b, km)| {
-                    let (starts_here, ends_here) = (a == p, b == p);
-                    match (starts_here, ends_here) {
-                        (true, _) => Some((b, km)),
-                        (_, true) => Some((a, km)),
-                        (false, false) => None,
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    Ok((0..depots).map(|src| shortest_km(&adj, src)).collect())
-}
+/** The road distance between every two depots, by their own rows (`row`); `None` where no route joins them. Fails when the roads add up to more than `u32::MAX` km.
 
-/// Dijkstra from `src` over an adjacency list. The same depot is 0 km. Private: its sums fit `u32` only because `Geo::build` checked the total.
-fn shortest_km(adj: &[Vec<(usize, Km)>], src: usize) -> Vec<Option<Km>> {
-    let mut dist: Vec<Option<Km>> = vec![None; adj.len()];
-    let mut heap = BinaryHeap::from([Reverse((0u32, src))]);
-    while let Some(Reverse((d, u))) = heap.pop() {
-        if dist[u].is_some() {
-            continue; // settled already
-        }
-        dist[u] = Some(Km(d));
-        for &(v, Km(w)) in &adj[u] {
-            if dist[v].is_none() {
-                heap.push(Reverse((d + w, v))); // within the total `build` checked
+Floyd–Warshall: each depot in turn may be a stop between every two, and a route through it replaces a longer one. After each turn every distance is a shortest route over the stops so far, so a route of distinct roads, within the total checked here.
+*/
+fn road_km(depots: &[Depot], roads: &[(Depot, Depot, Km)]) -> Result<Vec<Vec<Option<Km>>>, BuildGeoError> {
+    roads.iter().try_fold(0u32, |sum, &(_, _, Km(km))| sum.checked_add(km)).ok_or(BuildGeoError::RoadsTooLong)?;
+    let mut km = vec![vec![None; depots.len()]; depots.len()];
+    for &depot in depots {
+        km[row(depot)][row(depot)] = Some(Km(0));
+    }
+    for &(a, b, road) in roads {
+        shorter(&mut km, a, b, road);
+        shorter(&mut km, b, a, road);
+    }
+    for &stop in depots {
+        for &from in depots {
+            for &to in depots {
+                let (to_stop, from_stop) = (km[row(from)][row(stop)], km[row(stop)][row(to)]);
+                if let (Some(Km(a)), Some(Km(b))) = (to_stop, from_stop) {
+                    // Past `u32`: longer than all the roads together, so a shorter route already holds the cell.
+                    if let Some(through) = a.checked_add(b) {
+                        shorter(&mut km, from, to, Km(through));
+                    }
+                }
             }
         }
     }
-    dist
+    Ok(km)
+}
+
+/// Keeps `route` from `from` to `to` if no shorter one is known.
+fn shorter(km: &mut [Vec<Option<Km>>], from: Depot, to: Depot, route: Km) {
+    let Km(new) = route;
+    let known = km[row(from)][row(to)];
+    match known {
+        Some(Km(known)) if known <= new => {}
+        _ => km[row(from)][row(to)] = Some(route),
+    }
 }
 
 #[cfg(test)]
@@ -213,11 +213,11 @@ pub(crate) mod tests {
         let roads = [("bình phước", "đồng nai", 120), ("bình phước", "bình dương", 85), ("bình dương", "đồng nai", 25)]
             .map(|(from, to, km)| Road { from, to, km: Km(km) });
         let geo = Geo::build(&rows(&["bình phước", "đồng nai", "bình dương", "côn đảo"], "nam"), &[], &roads).unwrap();
-        let d = |name| geo.provinces.query_depot(&normalized(name)).unwrap();
-        assert_eq!(geo.roads.km(d("bình phước"), d("đồng nai")), Some(Km(110)));
-        assert_eq!(geo.roads.km(d("đồng nai"), d("bình phước")), Some(Km(110)));
-        assert_eq!(geo.roads.km(d("côn đảo"), d("côn đảo")), Some(Km(0)));
-        assert_eq!(geo.roads.km(d("côn đảo"), d("bình phước")), None);
+        let d = |name| geo.query_depot(&normalized(name)).unwrap();
+        assert_eq!(geo.query_road_distance(d("bình phước"), d("đồng nai")), Some(Km(110)));
+        assert_eq!(geo.query_road_distance(d("đồng nai"), d("bình phước")), Some(Km(110)));
+        assert_eq!(geo.query_road_distance(d("côn đảo"), d("côn đảo")), Some(Km(0)));
+        assert_eq!(geo.query_road_distance(d("côn đảo"), d("bình phước")), None);
     }
 
     /// Bình Dương joins Hồ Chí Minh: its depot moves, its old ward converts, and the new ward leads back to it. Tân Phong and Tân Quy both become Tân Hưng: one new ward, the first row's.
@@ -230,27 +230,27 @@ pub(crate) mod tests {
             row(["Hồ Chí Minh", "Quận 7", "Tân Quy"], ["Hồ Chí Minh", "Tân Hưng"]),
         ];
         let geo = Geo::build(&rows(&["Bình Dương", "Hồ Chí Minh", "Hà Nội"], "Nam"), &mapping, &[]).unwrap();
-        let [from_bd, from_hcm, from_hn] = ["Bình Dương", "TP. Hồ Chí Minh", "Hà Nội"]
-            .map(|name| geo.provinces.query_depot(&normalized(name)).unwrap());
+        let [from_bd, from_hcm, from_hn] =
+            ["Bình Dương", "TP. Hồ Chí Minh", "Hà Nội"].map(|name| geo.query_depot(&normalized(name)).unwrap());
         let (bd, hcm, hn) = (from_bd.old, from_hcm.old, from_hn.old);
         assert_eq!((from_bd.old, from_bd.new), (bd, hcm));
         assert_eq!(from_hn.new, hn, "no row moves it");
-        let old = geo.wards.convert(from_bd, normalized("thủ dầu một"), normalized("P. Phú Cường")).unwrap();
+        let old = geo.convert_ward(from_bd, normalized("thủ dầu một"), normalized("P. Phú Cường")).unwrap();
         assert_eq!(
-            geo.wards.query(from_hcm, normalized("Thủ Dầu Một")),
+            geo.query_ward(from_hcm, normalized("Thủ Dầu Một")),
             Some((from_bd, old)),
             "old and new address: one ward, from Bình Dương"
         );
-        assert_eq!(geo.wards.query(from_bd, normalized("Thủ Dầu Một")), None, "retired: no new wards");
+        assert_eq!(geo.query_ward(from_bd, normalized("Thủ Dầu Một")), None, "retired: no new wards");
         assert!(
-            geo.wards.convert(from_hcm, normalized("Q.1"), normalized("Bến Nghé")).is_some(),
+            geo.convert_ward(from_hcm, normalized("Q.1"), normalized("Bến Nghé")).is_some(),
             "\"Quận 1\" in the file"
         );
         let [tan_phong, tan_quy] = ["Tân Phong", "Tân Quy"]
-            .map(|old| geo.wards.convert(from_hcm, normalized("Quận 7"), normalized(old)).unwrap());
+            .map(|old| geo.convert_ward(from_hcm, normalized("Quận 7"), normalized(old)).unwrap());
         assert_eq!(tan_phong, tan_quy, "two old wards, one new ward");
-        assert_eq!(geo.wards.query(from_hcm, normalized("Tân Hưng")), Some((from_hcm, tan_phong)));
-        assert_eq!(geo.provinces.name(hcm), "Hồ Chí Minh");
+        assert_eq!(geo.query_ward(from_hcm, normalized("Tân Hưng")), Some((from_hcm, tan_phong)));
+        assert_eq!(geo.province_name(hcm), "Hồ Chí Minh");
     }
 
     #[test]

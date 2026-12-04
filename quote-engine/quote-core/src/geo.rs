@@ -2,7 +2,7 @@
 
 One list of names, provinces.json, gives both the provinces and the depots: each row is a province, and the depot named after it. Before the merger every depot is its own province (63); from it on, it sits in the province mapping.csv moves it to (34, among the same names). Every depot so sits in two provinces, `old` and `new` (spec 2.4). Code that knows which applies reads that one. The order date picks the checks and the lane (`pricing::check`), the pickup day the hub (`hub`). So an order dated before the merger that slips past it is priced by its old places and picked up by its new ones (spec 2.4 rule 6).
 
-The values (`Province`, `Region`, `Ward`, `Depot`) are small and `Copy`, and carry their identity: a private id that only `Geo` reads, to index its tables. Callers never hold a raw id: each part of `Geo` answers either by name (`query`, or `query_<what>` where a part has two lookups; an `Option`: a miss is a normal answer, and the caller says what it means, such as UNKNOWN_PROVINCE in `pricing::check` or a load error in the loader) or by a value it gave out (cannot miss). A province's name answers with the depot named after it (`query_depot`, for an order's address), or with the province itself (`query_province`, for a name from the data). Ids are minted only by `Geo::build` (`geo::build`), each with its row.
+The values (`Province`, `Region`, `Ward`, `Depot`) are small and `Copy`, and carry their identity: a private id that only `Geo` reads, to index its tables. Callers never hold a raw id: `Geo` answers either by name (`query_<what>`; an `Option`: a miss is a normal answer, and the caller says what it means, such as UNKNOWN_PROVINCE in `pricing::check` or a load error in the loader) or by values it gave out (cannot miss, but for the road distance: no route is a normal answer). A province's name answers with the depot named after it (`query_depot`, for an order's address), or with the province itself (`query_province`, for a name from the data). Ids are minted only by `Geo::build` (`geo::build`), each with its row.
 
 The data is kept as the files spell it. Normalised names (spec 2.2, `quote_utils::name`) only index it: a query takes a `NormalizedName`, finds the row, and the row still reads as the file has it.
 */
@@ -119,7 +119,7 @@ impl Address {
     }
 }
 
-// ---- The map: one part per kind of thing
+// ---- The map: one table per kind of thing, every lookup on `Geo`
 
 /// A row of a table with a name: its value, and its name as the file spells it.
 struct Named<T> {
@@ -127,83 +127,65 @@ struct Named<T> {
     name: String,
 }
 
-/** The geography of the data folder, built once and borrowed for the whole run, in four parts, one per kind of thing. Each part answers by name (`query`, or `query_<what>` where it has two lookups; `None` on a miss) or by a value it gave out (cannot miss).
+/** The geography of the data folder, built once and borrowed for the whole run. Every lookup is a method of `Geo`. One that can miss is `query_<what>`, and its `None` is a normal answer the caller names: by name (no such row), or `query_road_distance` by two depots (no route). By values it gave out, the rest cannot miss.
 
-Not held: districts as things. Before the merger only a district's presence is checked and LOCAL compares two districts' names, listed or not, so the old pairs in `wards` are only the mapping's keys.
+provinces.json gives the provinces and their depots, regions.json the regions, the mapping the new wards and the old wards they convert from, roads.json the road distance between every two depots: all by the private position of the values `Geo` gave out.
+
+Not held: districts as things. Before the merger only a district's presence is checked and LOCAL compares two districts' names, listed or not, so the old pairs in `conversions` are only the mapping's keys.
 */
 pub struct Geo {
-    pub provinces: Provinces,
-    pub regions: Regions,
-    pub wards: Wards,
-    pub roads: Roads,
-}
-
-/// provinces.json: every province by normalised name, each with the depot named after it.
-pub struct Provinces {
-    table: Table<NormalizedName, ProvinceId, Named<Province>>,
+    provinces: Table<NormalizedName, ProvinceId, Named<Province>>,
     depots: Vec<Depot>, // by the province of the same row
+    regions: Table<String, RegionId, Named<Region>>,
+    wards: Table<(Province, NormalizedName), WardId, (Ward, Depot)>, // a new ward by its new province, with the depot its old wards came from
+    conversions: HashMap<(Depot, NormalizedName, NormalizedName), Ward>, // old district and ward of a depot → its new ward
+    roads: Vec<Vec<Option<Km>>>,                                         // by the depots' own rows; `None`: no route
 }
 
-impl Provinces {
+impl Geo {
     /// The depot named after the province of `name` (spec 2.5 rule 1: an old-format address's province is its depot); its old province is that province. `None` when provinces.json has no province of the name.
     pub fn query_depot(&self, name: &NormalizedName) -> Option<Depot> {
-        self.table.get(name).map(|row| self.depots[row.value.id.index()])
+        self.provinces.get(name).map(|row| self.depots[row.value.id.index()])
     }
 
     /// The province of `name`, for names the data gives (capacity.json's hubs): a name, on no side of the merger. `None` when provinces.json has no province of the name.
     pub fn query_province(&self, name: &NormalizedName) -> Option<Province> {
-        self.table.get(name).map(|row| row.value)
+        self.provinces.get(name).map(|row| row.value)
     }
 
-    /// As provinces.json spells it. A depot's own name is its old province's.
-    pub fn name(&self, province: Province) -> &str {
-        &self.table[province.id].name
-    }
-}
-
-/// regions.json: every region, by its name as spelled. No input names a region, so only data queries one, and data to data is an exact match.
-pub struct Regions {
-    table: Table<String, RegionId, Named<Region>>,
-}
-
-impl Regions {
-    /// `None` when regions.json has no region of the name.
-    pub fn query(&self, name: &str) -> Option<Region> {
-        self.table.get(name).map(|row| row.value)
+    /// The region of `name`, spelled as regions.json spells it: no input names a region, so only data queries one, and data to data is an exact match. `None` when regions.json has no region of the name.
+    pub fn query_region(&self, name: &str) -> Option<Region> {
+        self.regions.get(name).map(|row| row.value)
     }
 
-    /// As regions.json spells it.
-    pub fn name(&self, region: Region) -> &str {
-        &self.table[region.id].name
-    }
-}
-
-/// The mapping's wards: every new ward by its province and name, with the depot its old wards came from (spec 2.1: one old province per new ward), and the old wards each depot's district and ward convert to.
-pub struct Wards {
-    table: Table<(Province, NormalizedName), WardId, (Ward, Depot)>,
-    conversions: HashMap<(Depot, NormalizedName, NormalizedName), Ward>, // old district and ward of a depot → its new ward
-}
-
-impl Wards {
     /// A new-format end's new ward, and the depot its old wards came from: the end's depot (spec 2.5 rule 1). `depot` is the one named after the end's new province. `None` when that province has no such ward. Takes the name: it becomes the key.
-    pub fn query(&self, depot: Depot, ward: NormalizedName) -> Option<(Depot, Ward)> {
-        self.table.get(&(depot.old, ward)).map(|&(found, came_from)| (came_from, found))
+    pub fn query_ward(&self, depot: Depot, ward: NormalizedName) -> Option<(Depot, Ward)> {
+        self.wards.get(&(depot.old, ward)).map(|&(found, came_from)| (came_from, found))
     }
 
     /// The new ward an old-format end's district and ward became: the mapping row of its depot. `None` when the mapping has none. Takes the names: they become the key.
-    pub fn convert(&self, depot: Depot, district: NormalizedName, ward: NormalizedName) -> Option<Ward> {
+    pub fn convert_ward(&self, depot: Depot, district: NormalizedName, ward: NormalizedName) -> Option<Ward> {
         self.conversions.get(&(depot, district, ward)).copied()
     }
-}
 
-/// roads.json: the road distance between every two depots, Dijkstra once per depot at load.
-pub struct Roads {
-    km: Vec<Vec<Option<Km>>>, // by the depots' own rows
-}
-
-impl Roads {
     /// The length of the shortest route between two depots (spec 2.5); `None` when no route joins them.
-    pub fn km(&self, from: Depot, to: Depot) -> Option<Km> {
-        self.km[from.old.id.index()][to.old.id.index()]
+    pub fn query_road_distance(&self, from: Depot, to: Depot) -> Option<Km> {
+        self.roads[row(from)][row(to)]
     }
+
+    /// As provinces.json spells it. A depot's own name is its old province's.
+    pub fn province_name(&self, province: Province) -> &str {
+        &self.provinces[province.id].name
+    }
+
+    /// As regions.json spells it.
+    pub fn region_name(&self, region: Region) -> &str {
+        &self.regions[region.id].name
+    }
+}
+
+/// A depot's own row: its old province's, the row roads are kept by.
+fn row(depot: Depot) -> usize {
+    let Depot { old, .. } = depot;
+    old.id.index()
 }

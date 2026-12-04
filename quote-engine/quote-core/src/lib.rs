@@ -206,8 +206,8 @@ mod tests {
         });
         let geo = Geo::build(&provinces, &mapping, &[]).unwrap(); // Bình Dương joins Hồ Chí Minh; no roads
         let (binh_duong, ho_chi_minh) = (
-            geo.provinces.query_province(&normalized("Bình Dương")).unwrap(),
-            geo.provinces.query_province(&normalized("Hồ Chí Minh")).unwrap(),
+            geo.query_province(&normalized("Bình Dương")).unwrap(),
+            geo.query_province(&normalized("Hồ Chí Minh")).unwrap(),
         );
         let prices = FuelPrices { petrol: Dong(21_507), diesel: Dong(19_707) };
         let fuel =

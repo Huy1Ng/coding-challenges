@@ -177,7 +177,7 @@ mod tests {
 
     fn ha_noi() -> Depot {
         let geo = Geo::build(&[ProvinceRow { name: "Hà Nội", region: "Bắc" }], &[], &[]).unwrap();
-        geo.provinces.query_depot(&NormalizedName::from("Hà Nội")).unwrap()
+        geo.query_depot(&NormalizedName::from("Hà Nội")).unwrap()
     }
 
     #[test]
@@ -204,10 +204,9 @@ mod tests {
             new_ward: "Thủ Dầu Một",
         }];
         let geo = Geo::build(&provinces, &mapping, &[]).unwrap();
-        let depots =
-            ["Bình Dương", "Hồ Chí Minh"].map(|name| geo.provinces.query_depot(&NormalizedName::from(name)).unwrap());
-        let [bd, hcm] = ["Bình Dương", "Hồ Chí Minh"]
-            .map(|name| geo.provinces.query_province(&NormalizedName::from(name)).unwrap());
+        let depots = ["Bình Dương", "Hồ Chí Minh"].map(|name| geo.query_depot(&NormalizedName::from(name)).unwrap());
+        let [bd, hcm] =
+            ["Bình Dương", "Hồ Chí Minh"].map(|name| geo.query_province(&NormalizedName::from(name)).unwrap());
         let mut june = CapacityBoard::builder(JUNE);
         june.motorbike(bd, Grams(10_000)).unwrap();
         june.motorbike(hcm, Grams(12_000)).unwrap();

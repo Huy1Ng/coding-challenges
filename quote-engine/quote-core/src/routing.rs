@@ -63,7 +63,7 @@ pub struct Routed {
 pub fn route(fees: &Fees, rule: &DistanceRule, geo: &Geo, checked: Checked) -> Result<Routed, NoRouteError> {
     let Checked { day, lane, origin, destination, chargeable } = checked;
     let (vehicle, extra_days, distance) = if rule.has_started(&day) {
-        let km = geo.roads.km(origin, destination).ok_or(NoRouteError)?;
+        let km = geo.query_road_distance(origin, destination).ok_or(NoRouteError)?;
         (rule.vehicle(&km), rule.extra_days(&km), Some(km))
     } else {
         (fees.lanes.get(lane).vehicle, Days(0), None)

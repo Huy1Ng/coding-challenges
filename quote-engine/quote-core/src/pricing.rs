@@ -4,7 +4,7 @@ The edge parses a line into an `Order` and judges nothing. `check` raises the in
 */
 
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroU128};
 
 use time::Date;
 
@@ -12,14 +12,14 @@ use super::fees::{Fees, LaneFees};
 use super::fit::Fitted;
 use super::fuel::EffectiveOrderDate;
 use super::fuel::{FuelSchedule, NoPriceBoardError};
-use super::geo::{Address, Depot, Geo, Province, Ward, Wards};
+use super::geo::{Address, Depot, Geo, Province, Ward};
 use super::merger::{AddressScheme, MergerDate};
 use super::{Days, Dong, Grams, InputRejection, Km, Lane, Vehicle};
 
 // Every value is exact, or the step says why it is not. The few saturating steps are exact too: each bound is the spec's own answer (nothing over the first block, no step below the reference, the cap). A volume weight past `u64::MAX` grams is `WeightOverflowError`, and a price past `u64::MAX` dong is `MoneyOverflowError`: both fatal, and both raised where they arise.
 
 /// cm³ per gram of volume weight (spec 2.2 step 2).
-const VOLUMETRIC_DIVISOR: u128 = 5;
+const VOLUMETRIC_DIVISOR: NonZeroU128 = NonZeroU128::new(5).unwrap();
 /// Spec 2.2 step 3: a step is each full 1,000 VND above the reference price.
 const FUEL_STEP: u64 = 1_000;
 /// Spec 2.2 step 4: the total is rounded to the nearest 1,000 VND, half up.
@@ -100,13 +100,11 @@ impl Parcel {
         }
     }
 
-    /// The larger of actual and volume weight (l × w × h / 5, rounded up).
-    pub fn chargeable(&self) -> Result<ChargeableGrams, WeightOverflowError> {
+    /// The larger of actual and volume weight (l × w × h / 5, rounded up). The parcel's last step, so it is consumed.
+    pub fn chargeable(self) -> Result<ChargeableGrams, WeightOverflowError> {
         let grams = match self {
-            Parcel::WeightOnly(weight) => *weight,
-            Parcel::Measured { weight, dims } => {
-                NonZeroU64::new(dims.volume_weight()?).map_or(*weight, |v| (*weight).max(v))
-            } // three positive sides: never 0
+            Parcel::WeightOnly(weight) => weight,
+            Parcel::Measured { weight, dims } => weight.max(dims.volume_weight()?),
         };
         Ok(ChargeableGrams(grams))
     }
@@ -117,12 +115,12 @@ impl Dims {
         Dims([l, w, h])
     }
 
-    /// Grams, rounded up. Three `u64` sides multiply past `u128`, so both the volume and the grams are checked.
-    fn volume_weight(&self) -> Result<u64, WeightOverflowError> {
+    /// Grams, rounded up: positive, as three positive sides are. Three `u64` sides multiply past `u128`, so both the volume and the grams are checked.
+    fn volume_weight(&self) -> Result<NonZeroU64, WeightOverflowError> {
         let Dims(sides) = self;
-        let [l, w, h] = sides.map(|x| u128::from(x.get()));
+        let [l, w, h] = sides.map(NonZeroU128::from);
         let cm3 = l.checked_mul(w).and_then(|lw| lw.checked_mul(h)).ok_or(WeightOverflowError)?;
-        u64::try_from(cm3.div_ceil(VOLUMETRIC_DIVISOR)).map_err(|_| WeightOverflowError)
+        NonZeroU64::try_from(cm3.div_ceil(VOLUMETRIC_DIVISOR)).map_err(|_| WeightOverflowError)
     }
 }
 
@@ -174,8 +172,8 @@ The order date is checked first (`FuelSchedule::check`), and the address scheme 
 pub fn check(fuel: &FuelSchedule, merger: &MergerDate, geo: &Geo, order: Order) -> Result<Checked, CheckError> {
     let Order { created_at, from, to, weight, dims } = order;
     let day = fuel.check(created_at)?; // NO_PRICE_BOARD
-    let from_depot = geo.provinces.query_depot(from.province()).ok_or(InputRejection::UnknownProvince)?;
-    let to_depot = geo.provinces.query_depot(to.province()).ok_or(InputRejection::UnknownProvince)?;
+    let from_depot = geo.query_depot(from.province()).ok_or(InputRejection::UnknownProvince)?;
+    let to_depot = geo.query_depot(to.province()).ok_or(InputRejection::UnknownProvince)?;
     // BAD_WEIGHT, BAD_DIMENSIONS: worked out here, raised where each scheme checks them. Pure, so only the place of its `?` is part of the order.
     let chargeable = Parcel::new(weight, dims)
         .map_err(CheckError::Rejected)
@@ -194,8 +192,8 @@ pub fn check(fuel: &FuelSchedule, merger: &MergerDate, geo: &Geo, order: Order) 
         }
         AddressScheme::New => {
             let chargeable = chargeable?;
-            let (origin, from_ward) = to_new_ward(&geo.wards, from_depot, from)?;
-            let (destination, to_ward) = to_new_ward(&geo.wards, to_depot, to)?;
+            let (origin, from_ward) = to_new_ward(geo, from_depot, from)?;
+            let (destination, to_ward) = to_new_ward(geo, to_depot, to)?;
             let same_ward = from_ward == to_ward;
             let lane = lane_between(&origin.new, &destination.new, same_ward);
             Ok(Checked { day, lane, origin, destination, chargeable })
@@ -216,16 +214,16 @@ fn lane_between(from: &Province, to: &Province, same_locality: bool) -> Lane {
 }
 
 /// Spec 2.5 rule 1: a new-format address counts from the depot its new ward came from.
-fn to_new_ward(wards: &Wards, depot: Depot, address: Address) -> Result<(Depot, Ward), InputRejection> {
+fn to_new_ward(geo: &Geo, depot: Depot, address: Address) -> Result<(Depot, Ward), InputRejection> {
     match address {
         Address::Old { district, ward, .. } => {
             let ward_name = ward.ok_or(InputRejection::UnknownWard)?;
-            let new_ward = wards.convert(depot, district, ward_name).ok_or(InputRejection::UnknownWard)?;
+            let new_ward = geo.convert_ward(depot, district, ward_name).ok_or(InputRejection::UnknownWard)?;
             Ok((depot, new_ward))
         }
         Address::New { ward, .. } => {
             let ward_name = ward.ok_or(InputRejection::UnknownNewAddress)?;
-            let (came_from, new_ward) = wards.query(depot, ward_name).ok_or(InputRejection::UnknownNewAddress)?;
+            let (came_from, new_ward) = geo.query_ward(depot, ward_name).ok_or(InputRejection::UnknownNewAddress)?;
             Ok((came_from, new_ward))
         }
     }
