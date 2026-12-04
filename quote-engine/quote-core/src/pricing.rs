@@ -12,7 +12,7 @@ use super::fees::{Fees, LaneFees};
 use super::fit::Fitted;
 use super::fuel::EffectiveOrderDate;
 use super::fuel::{FuelSchedule, NoPriceBoardError};
-use super::geo::{Address, Depot, Geo};
+use super::geo::{Address, Depot, Geo, Province, Ward, Wards};
 use super::merger::{AddressScheme, MergerDate};
 use super::{Days, Dong, Grams, InputRejection, Km, Lane, Vehicle};
 
@@ -180,67 +180,55 @@ pub fn check(fuel: &FuelSchedule, merger: &MergerDate, geo: &Geo, order: Order) 
     let chargeable = Parcel::new(weight, dims)
         .map_err(CheckError::Rejected)
         .and_then(|parcel| parcel.chargeable().map_err(CheckError::WeightOverflow));
-    // What differs by scheme: how each address resolves, which of its depot's provinces it is in, and what LOCAL compares.
-    let (from_depot, to_depot, from_province, to_province, same_locality, chargeable) = match merger.scheme(&day) {
-        AddressScheme::Old => match (&from, &to) {
-            // Before the merger: both old-format; LOCAL compares districts, by name. The ward is not read.
-            (Address::Old { district: from_district, .. }, Address::Old { district: to_district, .. }) => {
-                (from_depot, to_depot, from_depot.old, to_depot.old, from_district == to_district, chargeable?) // after the district
-            }
-            _ => return Err(InputRejection::MissingDistrict.into()), // either one new-format
-        },
-        AddressScheme::New => {
-            // From the merger: each address to its new ward, `from` first. An old-format one keeps its province's depot and converts its ward by the mapping (UNKNOWN_WARD); a new-format one names a new province, and its new ward leads to the depot it came from (UNKNOWN_NEW_ADDRESS). A missing ward is unknown either way. LOCAL compares wards.
-            let chargeable = chargeable?; // before the ward
-            let (unknown_ward, unknown_new) = (InputRejection::UnknownWard, InputRejection::UnknownNewAddress);
-            let (from_depot, from_ward, to_depot, to_ward) = match from {
-                Address::Old { district, ward, .. } => {
-                    let from_ward =
-                        geo.wards.convert(from_depot, district, ward.ok_or(unknown_ward)?).ok_or(unknown_ward)?;
-                    match to {
-                        Address::Old { district, ward, .. } => {
-                            let to_ward =
-                                geo.wards.convert(to_depot, district, ward.ok_or(unknown_ward)?).ok_or(unknown_ward)?;
-                            (from_depot, from_ward, to_depot, to_ward)
-                        }
-                        Address::New { ward, .. } => {
-                            let (to_depot, to_ward) =
-                                geo.wards.query(to_depot, ward.ok_or(unknown_new)?).ok_or(unknown_new)?;
-                            (from_depot, from_ward, to_depot, to_ward)
-                        }
-                    }
-                }
-                Address::New { ward, .. } => {
-                    let (from_depot, from_ward) =
-                        geo.wards.query(from_depot, ward.ok_or(unknown_new)?).ok_or(unknown_new)?;
-                    match to {
-                        Address::Old { district, ward, .. } => {
-                            let to_ward =
-                                geo.wards.convert(to_depot, district, ward.ok_or(unknown_ward)?).ok_or(unknown_ward)?;
-                            (from_depot, from_ward, to_depot, to_ward)
-                        }
-                        Address::New { ward, .. } => {
-                            let (to_depot, to_ward) =
-                                geo.wards.query(to_depot, ward.ok_or(unknown_new)?).ok_or(unknown_new)?;
-                            (from_depot, from_ward, to_depot, to_ward)
-                        }
-                    }
-                }
+    match merger.scheme(&day) {
+        AddressScheme::Old => {
+            let (Address::Old { district: from_district, .. }, Address::Old { district: to_district, .. }) =
+                (&from, &to)
+            else {
+                return Err(InputRejection::MissingDistrict.into());
             };
-            (from_depot, to_depot, from_depot.new, to_depot.new, from_ward == to_ward, chargeable)
+            let chargeable = chargeable?;
+            let same_district = from_district == to_district;
+            let lane = lane_between(&from_depot.old, &to_depot.old, same_district);
+            Ok(Checked { day, lane, origin: from_depot, destination: to_depot, chargeable })
         }
-    };
+        AddressScheme::New => {
+            let chargeable = chargeable?;
+            let (origin, from_ward) = to_new_ward(&geo.wards, from_depot, from)?;
+            let (destination, to_ward) = to_new_ward(&geo.wards, to_depot, to)?;
+            let same_ward = from_ward == to_ward;
+            let lane = lane_between(&origin.new, &destination.new, same_ward);
+            Ok(Checked { day, lane, origin, destination, chargeable })
+        }
+    }
+}
 
-    // The lane (spec 2.2 step 1), the same tree in both schemes, on the provinces each arm gave.
-    let same_province = from_province == to_province;
-    let same_region = from_province.region() == to_province.region();
-    let lane = match (same_province, same_locality, same_region) {
+/// Spec 2.2 step 1. `same_locality`: the same district before the merger, the same ward from it on.
+fn lane_between(from: &Province, to: &Province, same_locality: bool) -> Lane {
+    let same_province = from == to;
+    let same_region = from.region() == to.region();
+    match (same_province, same_locality, same_region) {
         (true, true, _) => Lane::Local,
         (true, false, _) => Lane::SameProvince,
         (false, _, true) => Lane::SameRegion,
         (false, _, false) => Lane::CrossRegion,
-    };
-    Ok(Checked { day, lane, origin: from_depot, destination: to_depot, chargeable })
+    }
+}
+
+/// Spec 2.5 rule 1: a new-format address counts from the depot its new ward came from.
+fn to_new_ward(wards: &Wards, depot: Depot, address: Address) -> Result<(Depot, Ward), InputRejection> {
+    match address {
+        Address::Old { district, ward, .. } => {
+            let ward_name = ward.ok_or(InputRejection::UnknownWard)?;
+            let new_ward = wards.convert(depot, district, ward_name).ok_or(InputRejection::UnknownWard)?;
+            Ok((depot, new_ward))
+        }
+        Address::New { ward, .. } => {
+            let ward_name = ward.ok_or(InputRejection::UnknownNewAddress)?;
+            let (came_from, new_ward) = wards.query(depot, ward_name).ok_or(InputRejection::UnknownNewAddress)?;
+            Ok((came_from, new_ward))
+        }
+    }
 }
 
 // ---- The steps
