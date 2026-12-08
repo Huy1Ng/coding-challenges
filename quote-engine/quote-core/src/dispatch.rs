@@ -6,10 +6,10 @@ The hubs are the one piece of state a run changes. The core keeps none of its ow
 use time::Date;
 
 use super::calendar::OutOfCalendarError;
-use super::hub::{CapacitySchedule, Hub, Hubs, PickupDate, UnlistedHubError};
+use super::hub::{Booking, CapacitySchedule, Hub, Hubs, PickupDate, PromisedDate, UnlistedHubError};
 use super::merger::{AddressScheme, MergerDate};
 use super::pricing::{ChargeableGrams, Price, Priced};
-use super::{Days, Km, Lane};
+use super::{Km, Lane};
 
 /// Why `dispatch` made no `Quote`; either way the run stops. A hub the walk reaches that capacity.json does not list (spec 2.1 broken), or a pickup or promised day past the calendar.
 #[derive(PartialEq, Eq, Debug)]
@@ -34,7 +34,7 @@ impl From<OutOfCalendarError> for DispatchError {
 
 The search goes period by period, in the hub the merger gives (`MergerDate::pickup_period`), until a day has room (`hub::Hubs::find`), so an order that slips past the merger takes room in its new hub (spec 2.4 rule 6). `fit` checked the parcel against the order day's capacity, and the spec promises capacity never gets smaller (2.1), so the search finds a day; on data that breaks the promise it may run to the end of the calendar, `OutOfCalendarError`, never a wrong day.
 
-All or nothing: every way it fails comes before `PickupSlot::confirm`, so an error leaves the hubs as they were. Neither error is a rejection: an unlisted hub breaks spec 2.1, and a pickup or promised day past year 9999 is a machine limit.
+All or nothing: the search takes nothing, and `PickupSlot::book` works out the promise before it takes the room, so an error leaves the hubs as they were. Neither error is a rejection: an unlisted hub breaks spec 2.1, and a pickup or promised day past year 9999 is a machine limit.
 */
 pub fn dispatch(
     hubs: &mut Hubs,
@@ -57,14 +57,8 @@ pub fn dispatch(
             (None, None) => return Err(OutOfCalendarError.into()), // every day to the end of the calendar is full
         }
     };
-    let promised_date = promise(pickup_slot.pickup(), transit, extra_days)?; // a failure drops the slot: still nothing taken
-    let pickup_date = pickup_slot.confirm();
-    Ok(Quote { lane, chargeable, price, distance, pickup: pickup_date, promised: promised_date })
-}
-
-/// The promise: the pickup plus transit, then plus the extra days for distance.
-fn promise(pickup: &PickupDate, transit: Days, extra_days: Days) -> Result<PromisedDate, OutOfCalendarError> {
-    Ok(PromisedDate(extra_days.after(transit.after(Date::from(pickup))?)?))
+    let Booking { pickup, promised } = pickup_slot.book(transit, extra_days)?;
+    Ok(Quote { lane, chargeable, price, distance, pickup, promised })
 }
 
 /// The spec's quote: the price and its days, printed as `"status": "quoted"`. Plain data to read: only `dispatch` makes one, since only the core makes its two dates.
@@ -76,17 +70,6 @@ pub struct Quote {
     pub distance: Option<Km>, // spec 2.7 `distance_km`: null before the distance rule starts
     pub pickup: PickupDate,
     pub promised: PromisedDate,
-}
-
-/// The day a parcel is promised to arrive: its pickup, plus transit, plus any extra days for distance. Only `promise` makes one, from a pickup; it reads as a `Date` (`From`), never the other way.
-#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct PromisedDate(Date);
-
-impl From<PromisedDate> for Date {
-    fn from(promised: PromisedDate) -> Date {
-        let PromisedDate(day) = promised;
-        day
-    }
 }
 
 #[cfg(test)]
@@ -104,17 +87,8 @@ mod tests {
     use crate::hub::tests::{JUNE, grams, shrinking};
     use crate::hub::{CapacityBoard, CapacitySchedule};
     use crate::routing::Routed;
-    use crate::{Dong, Grams, Vehicle};
+    use crate::{Days, Dong, Grams, Vehicle};
     use quote_utils::name::NormalizedName;
-
-    #[test]
-    fn a_promise_past_the_calendar_is_out_of_calendar() {
-        let capacity = CapacitySchedule::collect(shrinking()).unwrap();
-        let mut hubs = Hubs::default();
-        let hub = Hub::of(Vehicle::Motorbike, ha_noi().old);
-        let pickup_slot = hubs.find(&capacity, hub, &grams(1), date!(9999 - 12 - 31), None).unwrap().unwrap();
-        assert_eq!(promise(pickup_slot.pickup(), Days(1), Days(0)), Err(OutOfCalendarError));
-    }
 
     // ---- The stages that read the hubs: `fit`, then `dispatch`
 

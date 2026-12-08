@@ -15,7 +15,7 @@ use crate::collections::{DuplicatedKeyError, MaxTree, NonEmpty, StepFunction};
 use crate::dispatch::DispatchError;
 use crate::geo::{Geo, Province, Region};
 use crate::pricing::ChargeableGrams;
-use crate::{Grams, Vehicle};
+use crate::{Days, Grams, Vehicle};
 
 /// A hub (spec 2.1): a province's, for motorbikes, or a region's, for trucks. Named by the place it serves, so no id leaks. Whether capacity.json lists it is `CapacitySchedule::query`'s to say.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -150,7 +150,7 @@ impl CapacitySchedule {
 pub struct Hubs(HashMap<Hub, Used>);
 
 impl Hubs {
-    /** Finds room for `chargeable` in `hub`: the first day from `from` on, before `next_start` (`None`: to the end of the calendar), that has it left; `None` when no such day has it. Takes none: the `PickupSlot` holds the day, and `PickupSlot::confirm` takes it. A slot dropped takes nothing, so a step between the two that fails (the promise, in `dispatch`) leaves the hubs as they were. The search may add days to the hub, each with its full capacity: no room is used.
+    /** Finds room for `chargeable` in `hub`: the first day from `from` on, before `next_start` (`None`: to the end of the calendar), that has it left; `None` when no such day has it. Takes none: the `PickupSlot` holds the day, and `PickupSlot::book` takes it, after the promise. A slot dropped, or a promise that fails, takes nothing, so the hubs stay as they were. The search may add days to the hub, each with its full capacity: no room is used.
 
     A hub capacity.json does not list stops it with `UnlistedHubError`, before any room is taken. Why the days end before `next_start` is not the hub's to know: which hub serves which days is the caller's (`dispatch`).
     */
@@ -241,7 +241,7 @@ impl Used {
     }
 }
 
-/// The day an order is picked up: the first day from its order date on with room in its hub. Only a hub makes one, for the day it finds room, and the slot hands it over only on `PickupSlot::confirm`, once the room is taken. It reads as a `Date` (`From`), never the other way.
+/// The day an order is picked up: the first day from its order date on with room in its hub. Only a hub makes one, for the day it finds room, and the slot hands it over only on `PickupSlot::book`, once the room is taken. It reads as a `Date` (`From`), never the other way.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PickupDate(Date);
 
@@ -261,7 +261,7 @@ impl From<PickupDate> for Date {
 
 /** Room found for one parcel and not yet taken (`Hubs::find`). Dropping it takes nothing.
 
-It borrows the hubs, so nothing changes them while it lives: day `i` still has `g` left and its index still names it when `confirm` runs, and `confirm` cannot fail. `confirm` consumes it, so one find takes room once.
+It borrows the hubs, so nothing changes them while it lives: day `i` still has `g` left and its index still names it when `book` runs. `book` consumes it, so one find takes room once.
 */
 pub struct PickupSlot<'a> {
     used: &'a mut Used,
@@ -271,16 +271,29 @@ pub struct PickupSlot<'a> {
 }
 
 impl PickupSlot<'_> {
-    /// The day the parcel would be picked up, lent: an owned `PickupDate` comes only from `confirm`, once the room is taken.
-    pub fn pickup(&self) -> &PickupDate {
-        &self.pickup
-    }
-
-    /// Takes the room: the pickup.
-    pub fn confirm(self) -> PickupDate {
+    /// Works out the promise (the pickup plus transit, then plus the extra days for distance), then takes the room. The one call that takes room, and the promise comes first, so a promise past the calendar takes nothing.
+    pub fn book(self, transit: Days, extra_days: Days) -> Result<Booking, OutOfCalendarError> {
         let PickupSlot { used, i, g, pickup } = self;
+        let promised = PromisedDate(extra_days.after(transit.after(Date::from(&pickup))?)?); // before the write
         used.left.set(i, used.left.get(i) - g); // the search found at least `g`, and nothing has changed since
-        pickup
+        Ok(Booking { pickup, promised })
+    }
+}
+
+/// Room taken: the day the parcel is picked up and the day it is promised. Only `PickupSlot::book` makes one.
+pub struct Booking {
+    pub pickup: PickupDate,
+    pub promised: PromisedDate,
+}
+
+/// The day a parcel is promised to arrive: its pickup, plus transit, plus any extra days for distance. Only `PickupSlot::book` makes one, from a pickup; it reads as a `Date` (`From`), never the other way.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PromisedDate(Date);
+
+impl From<PromisedDate> for Date {
+    fn from(promised: PromisedDate) -> Date {
+        let PromisedDate(day) = promised;
+        day
     }
 }
 
@@ -309,11 +322,14 @@ pub(crate) mod tests {
             World { capacity: CapacitySchedule::collect(boards).unwrap(), hubs: Hubs::default() }
         }
 
-        /// `find` to the end of the calendar, then `confirm`: the pickup, or `None` when no day is left.
+        /// `find` to the end of the calendar, then `book` with no days to add: the pickup, or `None` when no day is left.
         fn take(&mut self, hub: Hub, g: u64, day: Date) -> Result<Option<Date>, DispatchError> {
             let World { capacity, hubs } = self;
-            let pickup_slot = hubs.find(capacity, hub, &grams(g), day, None)?;
-            Ok(pickup_slot.map(|pickup_slot| Date::from(pickup_slot.confirm())))
+            let Some(pickup_slot) = hubs.find(capacity, hub, &grams(g), day, None)? else {
+                return Ok(None);
+            };
+            let Booking { pickup, .. } = pickup_slot.book(Days(0), Days(0))?;
+            Ok(Some(Date::from(pickup)))
         }
     }
 
@@ -349,14 +365,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_slot_dropped_takes_nothing() {
+    fn a_promise_past_the_calendar_takes_nothing() {
         let mut world = World::new(shrinking());
         let day = date!(2025 - 06 - 26);
         {
             let World { capacity, hubs } = &mut world;
             let pickup_slot = hubs.find(capacity, motorbike(), &grams(60_000), day, None).unwrap().unwrap();
-            assert_eq!(pickup_slot.pickup(), &PickupDate(day));
-        } // the slot is dropped unconfirmed, as in `dispatch` when the promise fails
+            assert!(matches!(pickup_slot.book(Days(u32::MAX), Days(0)), Err(OutOfCalendarError)));
+        }
         assert_eq!(world.take(motorbike(), 60_000, day), Ok(Some(day)), "the whole day was still there");
         assert_eq!(world.take(motorbike(), 60_000, day), Ok(Some(date!(2025 - 06 - 27))), "and now it is taken");
     }
@@ -367,7 +383,8 @@ pub(crate) mod tests {
         let (day, next_start) = (date!(2025 - 06 - 26), date!(2025 - 06 - 27));
         let World { capacity, hubs } = &mut world;
         let first = hubs.find(capacity, motorbike(), &grams(60_000), day, Some(next_start)).unwrap().unwrap();
-        assert_eq!(Date::from(first.confirm()), day);
+        let Booking { pickup, .. } = first.book(Days(0), Days(0)).unwrap();
+        assert_eq!(Date::from(pickup), day);
         assert!(
             hubs.find(capacity, motorbike(), &grams(1), day, Some(next_start)).unwrap().is_none(),
             "06-27 has room, but is not searched"
