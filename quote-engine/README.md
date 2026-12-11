@@ -67,12 +67,28 @@ $ echo '{"order_id": "sale-0000002", "created_at": "2025-11-11", "weight_g": 287
 gzip -dc ../coding-challenge-4/load/orders-1m.jsonl.gz | ./run.sh ../coding-challenge-4/load/data > results.jsonl
 ```
 
+### In the browser (wasm)
+
+The same engine compiled to WebAssembly, as one HTML file with `coding-challenge-4/data` baked in. Fill in the form or paste a JSON line, press Send, and read the output line. Orders are kept in memory for the page only; Reset starts from empty hubs.
+
+```sh
+# once: the wasm target and the wasm-bindgen CLI at the version in Cargo.lock
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130
+
+quote-wasm/build.sh                  # writes quote-wasm/dist/quote-engine.html (needs python3)
+open quote-wasm/dist/quote-engine.html   # opens from disk, no server needed
+```
+
+Unlike the CLI, the page does not stop at a bad line: it shows the error and takes the next one.
+
 ## How to Test
 
 ```sh
 cargo test                                           # everything
 cargo test -p quote-service --test worked_examples   # examples/worked-examples.json, line by line
 scripts/test_stress.sh                               # timing on the load file and generated stress cases
+cd quote-wasm/e2e && uv run playwright install && uv run pytest   # the wasm page in Chromium, Firefox, WebKit (after build.sh)
 ```
 
 Types remove a class of tests (impossible combinations, null checks, unit mix-ups, skipped steps, double booking). The tests left cover what types cannot: values and arithmetic, which rejection wins, shortest route, first day with room, duplicates.
